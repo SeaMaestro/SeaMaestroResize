@@ -1,10 +1,43 @@
-# SeaMaestro
+# 🔱 SeaMaestro
 
-🔱 Multiformat image resizer and converter + Background remover (SeaMaestroCut.exe) for Windows.
+Multiformat image resizer and converter + background remover for Windows.
 A single static executable — no installer, no external DLLs, no MSVC runtime.
 Download, run, done.
 
 > Relax, SeaMaestro is doing the heavy lifting...
+
+Drop photos on `SeaMaestro.exe` and they are resized and converted.
+Drop a photo on `SeaMaestroCut.exe` and the background is gone.
+Rename the exe (`SeaMaestro_w800_webp.exe`) and those settings are baked in.
+
+<table>
+<tr>
+<td><img src="docs/Resize.gif" width="420" alt="Drop photos on SeaMaestro.exe, get converted files"></td>
+<td><img src="docs/Cut.gif" width="420" alt="Drop a photo on SeaMaestroCut.exe, background removed"></td>
+</tr>
+</table>
+
+## Download
+
+| Build | File | Size | What you get |
+|---|---|---|---|
+| Light | [SeaMaestro.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe) | ~35 MB | Resize, convert, PDF |
+| Cut | [SeaMaestroCut.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe) | ~285 MB | The same, plus background removal |
+
+One static exe. Nothing to install. Windows SmartScreen will warn on the first run: More info, then Run anyway. The binaries are unsigned; hashes and VirusTotal links are on the release page.
+
+## What it does not do
+
+- Windows only. No macOS or Linux build.
+- Not code-signed.
+- The Cut build is ~285 MB because the model is inside the exe.
+- No GUI. Drag-and-drop, a renamed exe, or the command line.
+
+## Merge to PDF
+
+Put `merge` in the exe name, or pass `--merge`. One PDF per folder, folder tree preserved.
+
+<img src="docs/Merge.gif" width="720" alt="A folder of images becomes one PDF">
 
 ## How it works
 
@@ -29,12 +62,14 @@ SeaMaestro.exe scans\ --format pdf --scan --merge  # documents -> one PDF
 type photo.jpg | SeaMaestro.exe --format webp > out.webp
 ```
 
+<details>
+<summary><b>Full reference — features, formats, every CLI flag, examples, PDF & merge, SVG, EXIF, languages, diagnostics, requirements, build from source</b></summary>
+
 ## Contents
 
 **The short version**
 
 - [How it works](#how-it-works)
-- [Which file to download](#which-file-to-download)
 
 **Reference**
 
@@ -52,15 +87,7 @@ type photo.jpg | SeaMaestro.exe --format webp > out.webp
 - [Build from source](#build-from-source)
 - [License](#license) · [Code signing policy](#code-signing-policy) · [Third-party codecs](#third-party-codecs) · [Author](#author)
 
-## Which file to download
-
-Take `SeaMaestro.exe` if you only need resize / convert / PDF. Take
-`SeaMaestroCut.exe` if you also want the background removed.
-
-| file | what it is | size |
-| --- | --- | --- |
-| `SeaMaestro.exe` | the resizer: resize, crop, smart scan, formats, PDF and merge | ~35 MB |
-| `SeaMaestroCut.exe` | the same resizer plus AI background cut (BEN2, DirectML GPU or CPU) | ~300 MB |
+## Cut build behaviour
 
 The cut build removes the background by default, and it is the **file name** that
 switches it on (`cut` inside `SeaMaestroCut.exe`). Renaming the light build to a
@@ -323,7 +350,7 @@ the very first run (see [Code signing policy](#code-signing-policy)).
 ## Build from source
 
 > Only needed if you want to compile SeaMaestro yourself. If you came for the
-> ready-made exe, use **How it works** and **Which file to download** at the top
+> ready-made exe, use **How it works** and **Download** at the top
 > of this page.
 
 Requirements:
@@ -394,6 +421,8 @@ Cut*, so the two builds can be told apart in Explorer.
 GitHub Actions builds both: run the `CI` workflow manually to get the two
 binaries with their SHA-256 in the job summary and as artifacts; pushing a `v*`
 tag creates a release with both files and `checksums.txt`.
+
+</details>
 
 ## License
 
