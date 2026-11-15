@@ -10,12 +10,13 @@ Drop photos on `SeaMaestro.exe` and they are resized and converted.
 Drop a photo on `SeaMaestroCut.exe` and the background is gone.
 Rename the exe (`SeaMaestro_w800_webp.exe`) and those settings are baked in.
 
-<table>
-<tr>
-<td><img src="docs/Resize.gif" width="420" alt="Drop photos on SeaMaestro.exe, get converted files"></td>
-<td><img src="docs/Cut.gif" width="420" alt="Drop a photo on SeaMaestroCut.exe, background removed"></td>
-</tr>
-</table>
+**`SeaMaestro.exe`** — resize and convert.
+
+<img src="docs/Resize.gif" width="720" alt="Drop photos on SeaMaestro.exe, get converted files">
+
+**`SeaMaestroCut.exe`** — the same, plus the background removed.
+
+<img src="docs/Cut.gif" width="720" alt="Drop a photo on SeaMaestroCut.exe, background removed">
 
 ## Download
 
