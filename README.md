@@ -64,7 +64,7 @@ type photo.jpg | SeaMaestro.exe --format webp > out.webp
 ```
 
 <details>
-<summary><b><u>Full reference — features, formats, every CLI flag, examples, PDF & merge, SVG, EXIF, languages, diagnostics, requirements, build from source</u></b></summary>
+<summary><b><ins>Full reference — features, formats, every CLI flag, examples, PDF & merge, SVG, EXIF, languages, diagnostics, requirements, build from source</ins></b></summary>
 
 ## Contents
 
