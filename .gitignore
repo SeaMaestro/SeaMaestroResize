@@ -16,3 +16,8 @@ vcpkg_installed/
 /.cargo/config.toml
 vector_tests/
 vector_tests/v3/*.pdf
+/bench/input/
+/bench/out/
+/bench/ImageMagick-*/
+/bench/*.7z
+/docs/habr-article.md
