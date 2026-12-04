@@ -29,6 +29,19 @@ One static exe. Nothing to install. Windows SmartScreen will warn on the first r
 
 Questions, feedback or a print-size result to share? [Open a discussion](https://github.com/SeaMaestro/SeaMaestroResize/discussions).
 
+## Benchmark
+
+64 phone JPEGs (433 MB total, including one ~16 MB photo) resized to 800 px wide, WebP quality 85. Warm OS cache, Intel Core Ultra 7 155H (16 cores / 22 threads), 32 GB RAM.
+
+| Scenario | SeaMaestro 2.5.6 | ImageMagick 7.1.2-36 |
+|---|---:|---:|
+| Single ~16 MB JPEG | **0.23 s** | 0.40 s |
+| 64 JPEGs (default run, median of 3) | **1.09 s** | 19.0 s |
+| 64 JPEGs (ImageMagick split across 8 processes) | — | 4.89 s |
+| Total output size | **5.9 MB** | 7.2 MB |
+
+ImageMagick (`Q8 x64 portable`, libwebp 1.6.0, OpenMP 2.0) runs `mogrify` sequentially by default; splitting the batch across 8 processes cuts it to 4.89 s (4.9–8.7 s across runs), still ~4.5× slower than SeaMaestro's built-in thread pool and scaled-IDCT JPEG fast path. Reproducible script and conditions are in [`bench/`](bench/).
+
 ## What it does not do
 
 - Windows only. No macOS or Linux build.
@@ -92,6 +105,7 @@ type photo.jpg | SeaMaestro.exe --format webp > out.webp
 
 - [How it works](#how-it-works)
 - [Print size in cm](#print-size-in-cm)
+- [Benchmark](#benchmark)
 
 **Reference**
 
