@@ -6,7 +6,7 @@ Download, run, done.
 
 > Relax, SeaMaestro is doing the heavy lifting...
 
-Drop photos on `SeaMaestro.exe` and they are resized and converted.
+Drop photos on `SeaMaestro.exe` and they are resized and converted — or fitted to a real print size in centimetres.
 Drop a photo on `SeaMaestroCut.exe` and the background is gone.
 Rename the exe (`SeaMaestro_w800_webp.exe`) and those settings are baked in.
 
@@ -22,10 +22,12 @@ Rename the exe (`SeaMaestro_w800_webp.exe`) and those settings are baked in.
 
 | Build | File | Size | What you get |
 |---|---|---|---|
-| Light | [SeaMaestro.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe) | ~35 MB | Resize, convert, PDF |
+| Light | [SeaMaestro.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe) | ~35 MB | Resize, convert, print sizes, PDF |
 | Cut | [SeaMaestroCut.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe) | ~285 MB | The same, plus background removal |
 
 One static exe. Nothing to install. Windows SmartScreen will warn on the first run: More info, then Run anyway. The binaries are unsigned; hashes and VirusTotal links are on the release page.
+
+Questions, feedback or a print-size result to share? [Open a discussion](https://github.com/SeaMaestro/SeaMaestroResize/discussions).
 
 ## What it does not do
 
@@ -39,6 +41,24 @@ One static exe. Nothing to install. Windows SmartScreen will warn on the first r
 Put `merge` in the exe name, or pass `--merge`. One PDF per folder, folder tree preserved.
 
 <img src="docs/Merge.gif" width="720" alt="A folder of images becomes one PDF">
+
+## Print size in cm
+
+Ask for the physical size instead of pixels: put `w20cm`, `h10cm` or
+`w20cm_h10cm` in the exe name, or pass the same tokens to `--size`. `--dpi`
+(default 300, range 1..10000) — or `dpi150` in the exe name — sets the print
+resolution.
+
+```text
+SeaMaestro.exe poster.jpg --size w20cm --dpi 150
+SeaMaestro_w20cm_h10cm.exe poster.jpg
+SeaMaestro.exe scan.jpg --size w20cm_h10cm --dpi 300 --format pdf
+```
+
+One side follows the image ratio; two sides give exactly that physical size with
+a centre crop. JPEG, PNG, TIFF and BMP carry the DPI in their headers; WebP,
+AVIF and JXL carry it in EXIF. PDF pages are exactly the requested size, and
+GIF, ICO and QOI have no DPI field — the banner says so once.
 
 ## How it works
 
@@ -71,6 +91,7 @@ type photo.jpg | SeaMaestro.exe --format webp > out.webp
 **The short version**
 
 - [How it works](#how-it-works)
+- [Print size in cm](#print-size-in-cm)
 
 **Reference**
 
@@ -109,6 +130,9 @@ inference runtime is never unpacked from the executable.
   - **High-quality upscale**: Lanczos3 resampling keeps raster enlargements crisp,
     and SVG/SVGZ are rasterized at the target size, so vector sources scale to
     any size without pixelation.
+- **Print sizes in centimetres**: `w20cm`, `h10cm` or `w20cm_h10cm` in the exe
+  name or `--size`, plus `--dpi` (default 300, range 1..10000). One side follows
+  the image ratio; two sides give exactly that physical size with a centre crop.
 - **Convert** between WebP, JPEG, AVIF, JXL, PNG, ICO, TIFF, QOI, BMP, GIF.
 - **PDF output** — `--format pdf` writes one PDF per input; `--merge` writes
   one PDF per folder and rebuilds the tree with **Path Compression**. Pages are
@@ -159,6 +183,10 @@ inference runtime is never unpacked from the executable.
 - EXIF is preserved only with `--exif`. It is read from `JPEG`, `PNG`,
   `WEBP`, `JXL`, `AVIF`, `HEIC/HEIF` and written to `JPEG`, `PNG`, `WEBP`,
   `JXL`, `AVIF`.
+- Print DPI is written to JPEG (JFIF), PNG (`pHYs`), TIFF (`XResolution` /
+  `YResolution`) and BMP (`PelsPerMeter`); WebP, AVIF and JXL carry it in EXIF.
+- GIF, ICO and QOI cannot store a DPI value. With a cm size the banner says so
+  once, and the file keeps the pixel dimensions only.
 
 ## CLI options & EXE rename
 
@@ -168,7 +196,8 @@ Tokens may be separated by `_`, `-`, or glued together.
 
 | CLI flag | EXE token | Description |
 | --- | --- | --- |
-| `--size 800` / `w800` / `h600` / `800x600` / `50pct` | same tokens | 800 = long edge, w800 = width, h600 = height, 800x600 = cover crop, 50pct = percentage |
+| `--size 800` / `w800` / `h600` / `800x600` / `50pct` / `w20cm` / `h10cm` / `w20cm_h10cm` | same tokens | 800 = long edge, w800 = width, h600 = height, 800x600 = cover crop, 50pct = percentage; w20cm/h10cm = one side in cm (the other follows the ratio); w20cm_h10cm = exactly 20×10 cm with a centre crop |
+| `--dpi <1..10000>` | `dpi150` | Print resolution used by cm sizes (default 300) |
 | `--quality <1..100>` | `q85` | Lossy quality, default 85 |
 | `--format webp\|jpg\|png\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token | Output format; jpeg by default, png with `cut` |
 | `--bw` | `bw`, `gray`, `grey`, `mono` | Grayscale |
@@ -222,6 +251,8 @@ sideways).
 SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg
 SeaMaestro.exe --size 1024x768 --format jpeg --progressive *.jpg
 SeaMaestro.exe --size 50pct --format avif photo.heic
+SeaMaestro.exe poster.jpg --size w20cm --dpi 150
+SeaMaestro.exe scan.jpg --size w20cm_h10cm --dpi 300 --format pdf
 SeaMaestro.exe --size 300 --format png --bw --output result.png photo.jpg
 SeaMaestro.exe --format pdf photo.jpg
 SeaMaestro.exe --merge vacation_folder
@@ -240,6 +271,10 @@ SeaMaestro.exe --merge --lossless --bw folder      → folder_Merged\ (FlateDeco
 
 `--merge` builds one document per folder; a folder that contains a single image
 simply produces a one-page PDF (it does not need the merge path).
+
+With a centimetre size the page is exactly that physical size: `--size w20cm_h10cm`
+gives a 200×100 mm page (566.929×283.465 pt), and merged pages follow the same
+rule. DPI changes the pixel count behind that page, not the page geometry.
 
 Single PDF keeps the normal output name, e.g. `photo_q85.pdf`.
 `--merge` rebuilds the folder tree next to the source: each folder becomes one
@@ -278,6 +313,8 @@ Notes:
 
 - `--sharpen` and cover-crop sizes (`WxH`) always rasterize SVG.
 - `--bw` stays vector: grayscale is applied natively to the PDF vector output.
+- A single cm side (`w20cm`) keeps the vector path. Two explicit sides
+  (`w20cm_h10cm`) use the cover-crop rule and rasterize the SVG, exactly like `WxH`.
 - Transparent gradient stops (`stop-opacity < 1`) rasterize the page.
 - Animations, scripting and other dynamic SVG features are not supported
   (static SVG subset only).
@@ -289,6 +326,11 @@ Default: EXIF is removed.
 `--exif` (old spelling `--keep-exif` still works): preserves EXIF (input: JPEG, PNG, WebP, AVIF, JXL, HEIC/HEIF;
 output: JPEG, PNG, WebP, AVIF, JXL); normalizes Orientation to 1 (the image
 is already auto-rotated) and updates pixel dimensions to the resized size.
+
+When a cm size is set and `--exif` is not used, WebP, AVIF and JXL receive a
+minimal three-tag EXIF (XResolution, YResolution, ResolutionUnit=Inch). No
+camera, GPS or other personal fields are copied; with `--exif`, the original
+tags survive and the resolution/dimensions are updated.
 
 ## Languages
 

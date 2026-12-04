@@ -1,3 +1,88 @@
+<!-- The first block (before the first ---) is published; create a separate Discussion for every release and put its URL in the Discussion section. -->
+
+## SeaMaestro v2.5.7
+
+## ✨ What's New
+
+**Print at a real size — centimetres are now a first-class size.** Put `w20cm`,
+`h10cm` or `w20cm_h10cm` in the exe name, or pass the same tokens to `--size`.
+`--dpi` (default 300, range 1..10000) turns the request into pixels: one side
+follows the photo's ratio, two sides give exactly that physical size with a
+centre crop. The same request works in the exe name
+(`SeaMaestro_w20cm_dpi150.exe`) and on the command line; `--size` always wins
+over a size baked into the name. Works in both builds.
+
+**DPI travels with the file.** JPEG (JFIF), PNG (pHYs), TIFF (X/YResolution)
+and BMP (PelsPerMeter) carry the requested resolution; WebP, AVIF and JXL carry
+it in EXIF. PDF pages are exactly the requested size — `w20cm_h10cm` is
+200×100 mm (566.929×283.465 pt) — including merged pages and vector SVG at
+`w20cm`. GIF, ICO and QOI cannot store DPI; the banner says so once and keeps
+the pixels.
+
+**`--exif` keeps privacy and print data separate.** Without it, no personal EXIF
+is copied; with it, camera tags survive, Orientation is normalised to 1, and the
+resolution/pixel dimensions are updated. When a print size is set without
+`--exif`, WebP/AVIF/JXL get only a minimal three-tag resolution EXIF — no camera,
+no GPS.
+
+## 🐛 Bug Fixes
+
+**Opaque RGBA WebP files no longer look corrupt.** The VP8X alpha flag used to
+follow the source image even when the encoder wrote a plain VP8 frame with no
+alpha channel, and strict readers rejected the file. The flag now follows the
+bytes actually written; transparent cut-outs keep `ALPH`/`VP8L`, and print DPI
+still lands after the frame data.
+
+**`w300_h300` in the exe name now actually cover-crops.** `h300` used to
+overwrite `w300` instead of combining the pair, so the example in the help did
+not match reality. The two tokens now produce exactly a 300×300 cover crop;
+`--size w800_h600` follows the same rule.
+
+**Glued settings in an exe name are parsed as written.** `l800`, `threads4`,
+`bgwhite` and one-to-five-digit `w`/`h` tokens now survive being glued
+together, so a name such as `SeaMaestro_l800_bgwhite.exe` does what it says.
+
+## 📦 The two files
+
+| file | what it is | size |
+| --- | --- | --- |
+| `SeaMaestro.exe` | resizer: resize, print sizes, PDF/merge, formats, crop/scan | ~35 MB |
+| `SeaMaestroCut.exe` | the same plus AI background cut (BEN2, DirectML or CPU) | ~300 MB |
+
+Both are self-contained. The cut build unpacks its inference runtime once into
+`%LOCALAPPDATA%\SeaMaestro\ort\`.
+
+## 💬 Discussion
+
+Questions, print-size feedback, ideas and bug reports are welcome in the open
+discussion:
+
+https://github.com/SeaMaestro/SeaMaestroResize/discussions/9
+
+## 🔔 Signing
+
+This release is **unsigned**. Windows SmartScreen may show an "Unknown
+publisher" warning on first run.
+
+SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
+SHA-256 (cut build, SeaMaestroCut.exe): TO_BE_FILLED
+Size: TO_BE_FILLED MB (PE executable, 64-bit)
+VirusTotal (light build): TO_BE_FILLED
+VirusTotal (cut build): TO_BE_FILLED
+
+The release contains two files: `SeaMaestro.exe` (resizer) and
+`SeaMaestroCut.exe` (resizer + background cut). The cut build writes its
+inference runtime into `%LOCALAPPDATA%\SeaMaestro\ort\` on first use; an
+unsigned executable that drops DLLs can trip antivirus heuristics — if the cut
+fails to start, check Windows Security → Protection history.
+
+## 📄 License
+
+MIT. See LICENSE and THIRD_PARTY_LICENSES.md.
+
+---
+
+
 ## SeaMaestro v2.5.6
 
 ## ✨ What's New
