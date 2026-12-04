@@ -5,7 +5,7 @@ use libjxl_sys::*;
 use crate::msg;
 use crate::Config;
 use crate::ImageFormat;
-use crate::metadata::{encode_tiff, normalize_exif, webp_embed_metadata};
+use crate::metadata::{encode_tiff, minimal_dpi_exif, normalize_exif, webp_embed_metadata};
 use crate::pdf::single_page_pdf;
 
 fn write_jpeg_exif(comp: &mut mozjpeg::compress::CompressStarted<Vec<u8>>, blob: &[u8]) {
@@ -103,6 +103,15 @@ pub(crate) fn encode_to_vec(img: &image::DynamicImage, config: &Config, icc: Opt
     } else if had_exif && exif.is_none() {
         eprintln!("{}", crate::msg().note_exif_rewrite_failed);
     }
+    let needs_exif_dpi = matches!(
+        config.format,
+        ImageFormat::WebP | ImageFormat::Avif | ImageFormat::Jxl
+    );
+    let exif = match (exif, print_dpi) {
+        (Some(blob), _) => Some(blob),
+        (None, Some(dpi)) if needs_exif_dpi => Some(minimal_dpi_exif(dpi)),
+        _ => None,
+    };
     let exif = exif.as_deref();
     let bytes = match config.format {
         ImageFormat::Jpeg => encode_jpeg_to_vec(img, config.quality, config.progressive, icc, exif),
@@ -326,7 +335,7 @@ fn encode_webp_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, ic
     let has_icc = icc.is_some_and(|p| !p.is_empty());
     let has_exif = exif.is_some_and(|e| !e.is_empty());
     if has_icc || has_exif {
-        webp_embed_metadata(bytes, icc, exif, w, h, img.color().has_alpha())
+        webp_embed_metadata(bytes, icc, exif, w, h)
     } else {
         Ok(bytes)
     }
@@ -1121,6 +1130,215 @@ mod dpi_tests {
         let again = png_with_phys(out, 300);
         assert_eq!(again.windows(4).filter(|w| w.starts_with(b"pHYs")).count(), 1);
     }
+
+    fn sample_rgb() -> image::DynamicImage {
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            64,
+            64,
+            image::Rgb([10, 20, 30]),
+        ))
+    }
+
+    fn print_config(format: crate::ImageFormat) -> crate::Config {
+        let mut c = config_default();
+        c.format = format;
+        c.print_w_cm = Some(20.0);
+        c.dpi = 300;
+        c
+    }
+
+    fn exif_dpi(blob: &[u8]) -> Option<(u32, u32, u32)> {
+        let e = exif::Reader::new().read_raw(blob.to_vec()).ok()?;
+        let x = e.get_field(exif::Tag::XResolution, exif::In::PRIMARY)?;
+        let y = e.get_field(exif::Tag::YResolution, exif::In::PRIMARY)?;
+        let unit = e
+            .get_field(exif::Tag::ResolutionUnit, exif::In::PRIMARY)?
+            .value
+            .get_uint(0)?;
+        let rats = |f: &exif::Field| match &f.value {
+            exif::Value::Rational(v) => v.first().map(|r| r.num),
+            _ => None,
+        };
+        Some((rats(x)?, rats(y)?, unit))
+    }
+
+    fn riff_chunks(bytes: &[u8]) -> Vec<(String, usize, usize)> {
+        let mut chunks = Vec::new();
+        let mut i = 12usize;
+        while i + 8 <= bytes.len() {
+            let name = String::from_utf8_lossy(&bytes[i..i + 4]).into_owned();
+            let size = u32::from_le_bytes([
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]) as usize;
+            let start = i + 8;
+            let end = start.saturating_add(size);
+            if end > bytes.len() {
+                break;
+            }
+            chunks.push((name, start, end));
+            i = end + (size & 1);
+        }
+        chunks
+    }
+
+    fn exif_with_make() -> Vec<u8> {
+        let make = b"SmokeCam\0";
+        let mut b = Vec::new();
+        b.extend_from_slice(b"II\x2a\x00");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&0x010Fu16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        b.extend_from_slice(&26u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(make);
+        b
+    }
+
+    #[test]
+    fn webp_print_size_writes_exif_after_the_frame() {
+        let img = sample_rgb();
+        let c = print_config(crate::ImageFormat::WebP);
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("webp");
+        let chunks = riff_chunks(&bytes);
+        let names: Vec<&str> = chunks.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names.first().copied(), Some("VP8X"));
+        let frame = chunks
+            .iter()
+            .position(|(n, _, _)| n == "VP8 " || n == "VP8L")
+            .expect("frame chunk");
+        let exif = chunks
+            .iter()
+            .position(|(n, _, _)| n == "EXIF")
+            .expect("exif chunk");
+        assert!(frame < exif, "EXIF must follow the frame data: {names:?}");
+        let (_, start, end) = chunks[exif];
+        assert_eq!(exif_dpi(&bytes[start..end]), Some((300, 300, 2)));
+    }
+
+    #[test]
+    fn webp_merges_the_print_dpi_into_source_exif() {
+        let img = sample_rgb();
+        let c = print_config(crate::ImageFormat::WebP);
+        let source = exif_with_make();
+        let bytes = super::encode_to_vec(&img, &c, None, Some(&source)).expect("webp");
+        let chunks = riff_chunks(&bytes);
+        let (_, start, end) = *chunks
+            .iter()
+            .find(|(n, _, _)| n == "EXIF")
+            .expect("exif chunk");
+        let blob = &bytes[start..end];
+        assert_eq!(exif_dpi(blob), Some((300, 300, 2)));
+        let e = exif::Reader::new().read_raw(blob.to_vec()).expect("readable");
+        let make = e
+            .get_field(exif::Tag::Make, exif::In::PRIMARY)
+            .expect("Make must survive");
+        assert!(make.display_value().to_string().contains("SmokeCam"));
+    }
+
+
+    #[test]
+    fn webp_odd_canvas_with_exif_decodes() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1181,
+            1181,
+            image::Rgb([10, 20, 30]),
+        ));
+        let c = print_config(crate::ImageFormat::WebP);
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("webp");
+        image::load_from_memory(&bytes).expect("the image crate must read an odd canvas with EXIF");
+    }
+
+    #[test]
+    fn webp_print_dpi_file_decodes_with_the_image_crate() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let c = print_config(crate::ImageFormat::WebP);
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("webp");
+        assert_eq!(bytes[20] & 0x10, 0, "an opaque RGBA source must not set the alpha flag");
+        image::load_from_memory(&bytes).expect("the image crate must read our WebP with EXIF");
+    }
+
+    #[test]
+    fn transparent_webp_keeps_alpha_and_print_dpi() {
+        for lossless in [false, true] {
+            let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                64,
+                64,
+                image::Rgba([10, 20, 30, 128]),
+            ));
+            let mut c = print_config(crate::ImageFormat::WebP);
+            c.lossless = lossless;
+            let bytes = super::encode_to_vec(&img, &c, None, None).expect("webp");
+            assert_ne!(
+                bytes[20] & 0x10,
+                0,
+                "the alpha flag must be set (lossless={lossless})"
+            );
+            let decoded = image::load_from_memory(&bytes).expect("the file must decode");
+            let alpha = decoded.to_rgba8().get_pixel(0, 0).0[3];
+            assert!(
+                alpha < 255,
+                "transparency must survive (lossless={lossless}), got alpha={alpha}"
+            );
+            let chunks = riff_chunks(&bytes);
+            let (_, start, end) = *chunks
+                .iter()
+                .find(|(n, _, _)| n == "EXIF")
+                .expect("exif chunk");
+            assert_eq!(exif_dpi(&bytes[start..end]), Some((300, 300, 2)));
+        }
+    }
+
+    #[test]
+    fn jxl_print_size_writes_exif() {
+        let img = sample_rgb();
+        let c = print_config(crate::ImageFormat::Jxl);
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("jxl");
+        let blob = crate::decode::jxl_exif(&bytes).expect("jxl exif");
+        assert_eq!(exif_dpi(&blob), Some((300, 300, 2)));
+    }
+
+    #[test]
+    fn avif_print_size_writes_exif() {
+        if !super::avx2_available() {
+            return;
+        }
+        let img = sample_rgb();
+        let c = print_config(crate::ImageFormat::Avif);
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("avif");
+        let (_, _, exif) = crate::decode::decode_avif(&bytes).expect("avif decode");
+        let blob = exif.expect("avif exif");
+        assert_eq!(exif_dpi(&blob), Some((300, 300, 2)));
+    }
+
+    #[test]
+    fn metadata_formats_stay_clean_without_a_print_size() {
+        let img = sample_rgb();
+        let mut c = config_default();
+        c.format = crate::ImageFormat::WebP;
+        let webp = super::encode_to_vec(&img, &c, None, None).expect("webp");
+        assert!(!webp.windows(4).any(|w| w == b"EXIF"));
+
+        c.format = crate::ImageFormat::Jxl;
+        let jxl = super::encode_to_vec(&img, &c, None, None).expect("jxl");
+        assert!(crate::decode::jxl_exif(&jxl).is_none());
+
+        if super::avx2_available() {
+            c.format = crate::ImageFormat::Avif;
+            let avif = super::encode_to_vec(&img, &c, None, None).expect("avif");
+            let (_, _, exif) = crate::decode::decode_avif(&avif).expect("avif decode");
+            assert!(exif.is_none());
+        }
+    }
+
 }
 
 #[cfg(test)]
