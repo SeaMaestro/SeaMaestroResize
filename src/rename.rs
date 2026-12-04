@@ -782,6 +782,57 @@ mod tests {
     }
 
     #[test]
+    fn cut_build_names_keep_print_settings_and_cut_format_default() {
+        for (stem, dpi, width) in [
+            ("SeaMaestroCut_w20cm", 300u32, 2362u32),
+            ("SeaMaestroCut_w20cm_dpi150", 150, 1181),
+        ] {
+            let mut c = Config::from_stem(stem).expect("valid cut stem");
+            assert!(c.cut, "{stem}: cut must be on");
+            assert_eq!(c.print_w_cm, Some(20.0), "{stem}");
+            assert_eq!(c.dpi, dpi, "{stem}");
+            assert!(
+                matches!(c.target_size, Some(Size::Width(w)) if w == width),
+                "{stem}: unexpected target size"
+            );
+            assert!(!names_format(&stem_tokens(stem)), "{stem}: no format is named");
+            cut_format_default(&mut c, false);
+            assert!(
+                matches!(c.format, ImageFormat::Png),
+                "{stem}: the cut build defaults to PNG"
+            );
+        }
+
+        let stem = "SeaMaestroCutw20cmjpg";
+        let mut c = Config::from_stem(stem).expect("valid glued cut stem");
+        assert!(c.cut, "{stem}: cut must be on");
+        assert_eq!(c.print_w_cm, Some(20.0), "{stem}");
+        assert!(matches!(c.target_size, Some(Size::Width(2362))), "{stem}");
+        assert!(names_format(&stem_tokens(stem)), "{stem}: JPEG is named");
+        cut_format_default(&mut c, true);
+        assert!(
+            matches!(c.format, ImageFormat::Jpeg),
+            "{stem}: the explicit JPEG must survive"
+        );
+
+        let stem = "SeaMaestroCut_w20cm_h10cm_webp";
+        let mut c = Config::from_stem(stem).expect("valid cut stem");
+        assert!(c.cut, "{stem}: cut must be on");
+        assert_eq!(c.print_w_cm, Some(20.0), "{stem}");
+        assert_eq!(c.print_h_cm, Some(10.0), "{stem}");
+        assert!(
+            matches!(c.target_size, Some(Size::Dimensions(2362, 1181))),
+            "{stem}: unexpected target size"
+        );
+        assert!(names_format(&stem_tokens(stem)), "{stem}: WebP is named");
+        cut_format_default(&mut c, true);
+        assert!(
+            matches!(c.format, ImageFormat::WebP),
+            "{stem}: the explicit WebP must survive"
+        );
+    }
+
+    #[test]
     fn centimetres_have_sane_bounds() {
         assert_eq!(parse_cm("20"), Some(20.0));
         assert_eq!(parse_cm("29.7"), Some(29.7));

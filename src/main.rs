@@ -2882,6 +2882,12 @@ fn banner(config: &Config) {
     if matches!(config.format, ImageFormat::Avif) && !crate::encode::avx2_available() {
         eprintln!("  {}", msg().warn_avif_no_avx2);
     }
+    if (config.print_w_cm.is_some() || config.print_h_cm.is_some())
+        && matches!(config.format, ImageFormat::Gif | ImageFormat::Ico | ImageFormat::Qoi)
+    {
+        let name = config.format.extension().to_uppercase();
+        eprintln!("  {}", m.note_dpi_not_kept.replacen("{}", &name, 1));
+    }
     eprintln!();
 }
 

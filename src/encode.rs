@@ -1113,6 +1113,23 @@ mod dpi_tests {
     }
 
     #[test]
+    fn formats_without_a_dpi_field_still_encode_with_a_print_size() {
+        let img = sample_rgb();
+        let cases: [(crate::ImageFormat, &[u8]); 3] = [
+            (crate::ImageFormat::Gif, b"GIF8".as_slice()),
+            (crate::ImageFormat::Ico, &[0u8, 0, 1, 0][..]),
+            (crate::ImageFormat::Qoi, b"qoif".as_slice()),
+        ];
+        for (format, magic) in cases {
+            let mut c = print_config(format);
+            c.print_h_cm = None;
+            let bytes = super::encode_to_vec(&img, &c, None, None)
+                .unwrap_or_else(|e| panic!("{format:?} must encode with a print size: {e}"));
+            assert!(bytes.starts_with(magic), "{format:?} output magic");
+        }
+    }
+
+    #[test]
     fn png_phys_is_inserted_once() {
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
