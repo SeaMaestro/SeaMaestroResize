@@ -129,6 +129,61 @@ mod tests {
             }
         }
     }
+
+    fn is_print_title(text: &str) -> bool {
+        [
+            "PRINT",
+            "ПЕЧАТЬ",
+            "ДРУК",
+            "DRUCK",
+            "IMPRESIÓN",
+            "IMPRESSION",
+            "ΕΚΤΥΠΩΣΗ",
+        ]
+        .iter()
+        .any(|title| text.starts_with(title))
+    }
+
+    #[test]
+    fn print_rows_fit_the_help_width_and_start_at_column_23() {
+        for code in ["en", "ru", "uk", "de", "es", "fr", "el", "fil"] {
+            let m = messages(Lang::from_code(code).expect("known language code"));
+            let mut in_print = false;
+            let mut rows = 0;
+            for row in m.help_table {
+                match *row {
+                    HelpRow::Title(text) => {
+                        in_print = is_print_title(text);
+                        if in_print {
+                            assert!(
+                                crate::help::text_width(text) <= 80,
+                                "[{code}] PRINT title is wider than 80: {text}"
+                            );
+                        }
+                    }
+                    HelpRow::Text(text) if in_print => {
+                        rows += 1;
+                        assert!(
+                            crate::help::text_width(text) <= 80,
+                            "[{code}] PRINT row is wider than 80: {text}"
+                        );
+                        let chars: Vec<char> = text.chars().collect();
+                        assert!(
+                            chars.len() > 23 && chars[22] == ' ' && chars[23] != ' ',
+                            "[{code}] PRINT description must start at column 23: {text}"
+                        );
+                        let desc_at = text.char_indices().nth(23).expect("23 characters").0;
+                        assert!(
+                            !text[desc_at..].contains("w20cm_h10cm"),
+                            "[{code}] the description still repeats the syntax: {text}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(rows, 5, "[{code}] PRINT must have exactly five rows");
+        }
+    }
 }
 
 pub const WEATHER_ICONS: [&str; 12] = [
@@ -672,11 +727,12 @@ pub const EN: Messages = Messages {
         HelpRow::Text("  800x600         cover crop — fills 800x600, centers subject"),
         HelpRow::Text("  50p / 50pct     scale to 50% of original"),
         HelpRow::Text("  0               keep original size (no resize)"),
-        HelpRow::Title("PRINT  (cm → pixels)"),
-        HelpRow::Text("  w20cm / h10cm   one side in cm, the other side follows"),
-        HelpRow::Text("  w20cm_h10cm     20×10 cm, center crop"),
-        HelpRow::Text("  --size w20cm    CLI form; w20cm_h10cm for both sides"),
-        HelpRow::Text("  dpi150 / --dpi N   print resolution (default 300)"),
+        HelpRow::Title("PRINT  (cm → pixels, 300 DPI default)"),
+        HelpRow::Text("  w20cm / h10cm        one side in cm, the other side follows"),
+        HelpRow::Text("  w20cm_h10cm          both sides: 20×10 cm, center crop"),
+        HelpRow::Text("  --size w20cm         one side from the CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   both sides from the CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     custom print resolution (1..10000)"),
         HelpRow::Title("PARAMETERS  (put in .exe name, separated by _ or glued)"),
         HelpRow::Pair("q85", "quality 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "output format"),
@@ -1087,11 +1143,12 @@ pub const RU: Messages = Messages {
         HelpRow::Text("  800x600         кадрирование — заполняет 800x600, по центру"),
         HelpRow::Text("  50p / 50pct     масштаб 50% от исходного"),
         HelpRow::Text("  0               оставить исходный размер (без ресайза)"),
-        HelpRow::Title("ПЕЧАТЬ  (см → пиксели)"),
-        HelpRow::Text("  w20cm / h10cm   одна сторона в см, вторая пропорционально"),
-        HelpRow::Text("  w20cm_h10cm     20×10 см, обрезка по центру"),
-        HelpRow::Text("  --size w20cm    то же из CLI; w20cm_h10cm — обе стороны"),
-        HelpRow::Text("  dpi150 / --dpi N   разрешение печати (по умолчанию 300)"),
+        HelpRow::Title("ПЕЧАТЬ  (см → пиксели, 300 DPI по умолчанию)"),
+        HelpRow::Text("  w20cm / h10cm        одна сторона в см, вторая пропорционально"),
+        HelpRow::Text("  w20cm_h10cm          обе стороны: 20×10 см, обрезка по центру"),
+        HelpRow::Text("  --size w20cm         одна сторона из CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   обе стороны из CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     другое разрешение печати (1..10000)"),
         HelpRow::Title("ПАРАМЕТРЫ  (в имени .exe, через _ или слитно)"),
         HelpRow::Pair("q85", "качество 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "формат вывода"),
@@ -1501,11 +1558,12 @@ pub const UK: Messages = Messages {
         HelpRow::Text("  800x600         кадрування — заповнює 800x600, по центру"),
         HelpRow::Text("  50p / 50pct     масштаб 50% від оригіналу"),
         HelpRow::Text("  0               залишити оригінальний розмір (без ресайзу)"),
-        HelpRow::Title("ДРУК  (см → пікселі)"),
-        HelpRow::Text("  w20cm / h10cm   одна сторона в см, друга пропорційно"),
-        HelpRow::Text("  w20cm_h10cm     20×10 см, обрізання по центру"),
-        HelpRow::Text("  --size w20cm    те саме з CLI; w20cm_h10cm — обидві сторони"),
-        HelpRow::Text("  dpi150 / --dpi N   роздільність друку (типово 300)"),
+        HelpRow::Title("ДРУК  (см → пікселі, 300 DPI типово)"),
+        HelpRow::Text("  w20cm / h10cm        одна сторона в см, друга пропорційно"),
+        HelpRow::Text("  w20cm_h10cm          обидві сторони: 20×10 см, обрізання по центру"),
+        HelpRow::Text("  --size w20cm         одна сторона з CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   обидві сторони з CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     інша роздільність друку (1..10000)"),
         HelpRow::Title("ПАРАМЕТРИ  (в імені .exe, через _ або разом)"),
         HelpRow::Pair("q85", "якість 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "формат виводу"),
@@ -1918,11 +1976,12 @@ pub const DE: Messages = Messages {
         HelpRow::Text("  800x600         Zuschnitt — füllt 800x600, Motiv zentriert"),
         HelpRow::Text("  50p / 50pct     50% der Originalgröße"),
         HelpRow::Text("  0               Originalgröße beibehalten (keine Größenänderung)"),
-        HelpRow::Title("DRUCK  (cm → Pixel)"),
-        HelpRow::Text("  w20cm / h10cm   eine Seite in cm, die andere proportional"),
-        HelpRow::Text("  w20cm_h10cm     20×10 cm, mittiger Zuschnitt"),
-        HelpRow::Text("  --size w20cm    dasselbe per CLI; w20cm_h10cm für beide Seiten"),
-        HelpRow::Text("  dpi150 / --dpi N   Druckauflösung (Standard: 300)"),
+        HelpRow::Title("DRUCK  (cm → Pixel, 300 DPI Standard)"),
+        HelpRow::Text("  w20cm / h10cm        eine Seite in cm, die andere proportional"),
+        HelpRow::Text("  w20cm_h10cm          beide Seiten: 20×10 cm, mittiger Zuschnitt"),
+        HelpRow::Text("  --size w20cm         eine Seite per CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   beide Seiten per CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     andere Druckauflösung (1..10000)"),
         HelpRow::Title("PARAMETER  (im .exe-Namen, getrennt durch _ oder verbunden)"),
         HelpRow::Pair("q85", "Qualität 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "Ausgabeformat"),
@@ -2335,11 +2394,12 @@ pub const ES: Messages = Messages {
         HelpRow::Text("  800x600         recorte — llena 800x600, centra el sujeto"),
         HelpRow::Text("  50p / 50pct     escala al 50% del original"),
         HelpRow::Text("  0               mantiene el tamaño original (sin redimensionar)"),
-        HelpRow::Title("IMPRESIÓN  (cm → píxeles)"),
-        HelpRow::Text("  w20cm / h10cm   un lado en cm, el otro proporcional"),
-        HelpRow::Text("  w20cm_h10cm     20×10 cm, recorte centrado"),
-        HelpRow::Text("  --size w20cm    lo mismo por CLI; w20cm_h10cm para ambos lados"),
-        HelpRow::Text("  dpi150 / --dpi N   resolución de impresión (300 por defecto)"),
+        HelpRow::Title("IMPRESIÓN  (cm → píxeles, 300 DPI por defecto)"),
+        HelpRow::Text("  w20cm / h10cm        un lado en cm, el otro proporcional"),
+        HelpRow::Text("  w20cm_h10cm          ambos lados: 20×10 cm, recorte centrado"),
+        HelpRow::Text("  --size w20cm         un lado desde la CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   ambos lados desde la CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     otra resolución de impresión (1..10000)"),
         HelpRow::Title("PARÁMETROS  (en el nombre .exe, separados por _ o juntos)"),
         HelpRow::Pair("q85", "calidad 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "formato de salida"),
@@ -2752,11 +2812,12 @@ pub const FR: Messages = Messages {
         HelpRow::Text("  800x600         recadrage — remplit 800x600, sujet centré"),
         HelpRow::Text("  50p / 50pct     échelle à 50 % de l'original"),
         HelpRow::Text("  0               conserver la taille originale (sans redimensionner)"),
-        HelpRow::Title("IMPRESSION  (cm → pixels)"),
-        HelpRow::Text("  w20cm / h10cm   un côté en cm, l'autre proportionnel"),
-        HelpRow::Text("  w20cm_h10cm     20×10 cm, recadrage centré"),
-        HelpRow::Text("  --size w20cm    idem en CLI ; w20cm_h10cm pour les deux côtés"),
-        HelpRow::Text("  dpi150 / --dpi N   résolution d'impression (300 par défaut)"),
+        HelpRow::Title("IMPRESSION  (cm → pixels, 300 DPI par défaut)"),
+        HelpRow::Text("  w20cm / h10cm        un côté en cm, l'autre proportionnel"),
+        HelpRow::Text("  w20cm_h10cm          les deux côtés : 20×10 cm, recadrage centré"),
+        HelpRow::Text("  --size w20cm         un côté depuis la CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   les deux côtés depuis la CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     autre résolution d'impression (1..10000)"),
         HelpRow::Title("PARAMÈTRES  (dans le nom .exe, séparés par _ ou collés)"),
         HelpRow::Pair("q85", "qualité 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "format de sortie"),
@@ -3169,11 +3230,12 @@ pub const EL: Messages = Messages {
         HelpRow::Text("  800x600         περικοπή — γεμίζει 800x600, κεντράρει το θέμα"),
         HelpRow::Text("  50p / 50pct     κλίμακα 50% του αρχικού"),
         HelpRow::Text("  0               διατήρηση αρχικού μεγέθους (χωρίς αλλαγή)"),
-        HelpRow::Title("ΕΚΤΥΠΩΣΗ  (cm → pixel)"),
-        HelpRow::Text("  w20cm / h10cm   μία πλευρά σε cm, η άλλη αναλογικά"),
-        HelpRow::Text("  w20cm_h10cm     20×10 cm, περικοπή κέντρου"),
-        HelpRow::Text("  --size w20cm    το ίδιο από CLI· w20cm_h10cm και για τις δύο πλευρές"),
-        HelpRow::Text("  dpi150 / --dpi N   ανάλυση εκτύπωσης (300 εξ ορισμού)"),
+        HelpRow::Title("ΕΚΤΥΠΩΣΗ  (cm → pixel, 300 DPI εξ ορισμού)"),
+        HelpRow::Text("  w20cm / h10cm        μία πλευρά σε cm, η άλλη αναλογικά"),
+        HelpRow::Text("  w20cm_h10cm          και οι δύο πλευρές: 20×10 cm, περικοπή κέντρου"),
+        HelpRow::Text("  --size w20cm         μία πλευρά από το CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   και οι δύο πλευρές από το CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     άλλη ανάλυση εκτύπωσης (1..10000)"),
         HelpRow::Title("ΠΑΡΑΜΕΤΡΟΙ  (στο όνομα .exe, με _ ή κολλητά)"),
         HelpRow::Pair("q85", "ποιότητα 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "μορφή εξόδου"),
@@ -3586,11 +3648,12 @@ pub const FIL: Messages = Messages {
         HelpRow::Text("  800x600         crop — pinupuno ang 800x600, nakasentro ang paksa"),
         HelpRow::Text("  50p / 50pct     i-scale sa 50% ng orihinal"),
         HelpRow::Text("  0               panatilihin ang orihinal na laki (walang resize)"),
-        HelpRow::Title("PRINT  (cm → pixels)"),
-        HelpRow::Text("  w20cm / h10cm   isang gilid sa cm, ang isa ay proporsyonal"),
-        HelpRow::Text("  w20cm_h10cm     20×10 cm, center crop"),
-        HelpRow::Text("  --size w20cm    pareho sa CLI; w20cm_h10cm para sa dalawang gilid"),
-        HelpRow::Text("  dpi150 / --dpi N   resolution ng print (300 bilang default)"),
+        HelpRow::Title("PRINT  (cm → pixels, 300 DPI default)"),
+        HelpRow::Text("  w20cm / h10cm        isang gilid sa cm, ang isa ay proporsyonal"),
+        HelpRow::Text("  w20cm_h10cm          dalawang gilid: 20×10 cm, center crop"),
+        HelpRow::Text("  --size w20cm         isang gilid mula sa CLI"),
+        HelpRow::Text("  --size w20cm_h10cm   dalawang gilid mula sa CLI"),
+        HelpRow::Text("  dpi150 / --dpi N     ibang resolution ng print (1..10000)"),
         HelpRow::Title("MGA PARAMETER  (sa pangalan ng .exe, hiwalay sa _ o dikit)"),
         HelpRow::Pair("q85", "kalidad 85  (1..100)"),
         HelpRow::Pair("webp/jpg/avif/", "format ng output"),
