@@ -9,7 +9,7 @@ use image::DynamicImage;
 use crate::encode::encode_pdf_jpeg;
 use crate::svg_pdf::{to_unicode_cmap, FontRes, ImageColorSpace, ShadingRes, VectorPage};
 use crate::Config;
-use crate::util::fmt_num;
+use crate::util::{fmt_num, fmt_num3, fmt_num6};
 
 const SRGB_CALRGB: &str = "[/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] /Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505] >>]";
 
@@ -26,11 +26,66 @@ pub(crate) enum PdfPage {
     Raster {
         width: u32,
         height: u32,
+        page_w: f64,
+        page_h: f64,
         gray: bool,
         dct: bool,
         data: Vec<u8>,
     },
     Vector(VectorPage),
+}
+
+const PT_PER_CM: f64 = 72.0 / 2.54;
+
+fn page_points(config: &Config, w_px: u32, h_px: u32) -> (f64, f64) {
+    let w = w_px.max(1) as f64;
+    let h = h_px.max(1) as f64;
+    match (config.print_w_cm, config.print_h_cm) {
+        (Some(cw), Some(ch)) => (cw * PT_PER_CM, ch * PT_PER_CM),
+        (Some(cw), None) => {
+            let pw = cw * PT_PER_CM;
+            (pw, pw * h / w)
+        }
+        (None, Some(ch)) => {
+            let ph = ch * PT_PER_CM;
+            (ph * w / h, ph)
+        }
+        (None, None) => (w, h),
+    }
+}
+
+fn scale_pattern_matrix(m: [f32; 6], sx: f64, sy: f64) -> [f32; 6] {
+    if (sx - 1.0).abs() < 1e-12 && (sy - 1.0).abs() < 1e-12 {
+        return m;
+    }
+    [
+        (m[0] as f64 * sx) as f32,
+        (m[1] as f64 * sy) as f32,
+        (m[2] as f64 * sx) as f32,
+        (m[3] as f64 * sy) as f32,
+        (m[4] as f64 * sx) as f32,
+        (m[5] as f64 * sy) as f32,
+    ]
+}
+
+impl PdfPage {
+    pub(crate) fn apply_print_page(&mut self, config: &Config) {
+        let (w, h) = match self {
+            PdfPage::Raster { width, height, .. } => (*width, *height),
+            PdfPage::Vector(vp) => (vp.width, vp.height),
+        };
+        let (page_w, page_h) = page_points(config, w, h);
+        match self {
+            PdfPage::Raster { page_w: pw, page_h: ph, .. } => {
+                *pw = page_w;
+                *ph = page_h;
+            }
+            PdfPage::Vector(vp) => {
+                vp.page_w = page_w;
+                vp.page_h = page_h;
+            }
+        }
+    }
 }
 
 impl PdfPage {
@@ -67,6 +122,7 @@ pub(crate) fn make_page(img: &DynamicImage, config: &Config) -> Result<PdfPage> 
         img
     };
     let (w, h) = (img.width(), img.height());
+    let (page_w, page_h) = page_points(config, w, h);
     let gray = img.as_luma8().is_some();
     if config.lossless {
         let raw: Vec<u8> = if let Some(g) = img.as_luma8() {
@@ -75,10 +131,10 @@ pub(crate) fn make_page(img: &DynamicImage, config: &Config) -> Result<PdfPage> 
             img.to_rgb8().into_raw()
         };
         let data = crate::util::deflate_zlib(&raw, 6);
-        Ok(PdfPage::Raster { width: w, height: h, gray, dct: false, data })
+        Ok(PdfPage::Raster { width: w, height: h, page_w, page_h, gray, dct: false, data })
     } else {
         let data = encode_pdf_jpeg(img, config.quality)?;
-        Ok(PdfPage::Raster { width: w, height: h, gray, dct: true, data })
+        Ok(PdfPage::Raster { width: w, height: h, page_w, page_h, gray, dct: true, data })
     }
 }
 
@@ -150,21 +206,26 @@ impl<W: Write> PdfSink<W> {
 
     pub(crate) fn write_page(&mut self, page: &PdfPage, _index: usize) -> Result<()> {
         match page {
-            PdfPage::Raster { width, height, gray, dct, data } => {
-                self.write_raster_page(*width, *height, *gray, *dct, data)
+            PdfPage::Raster { width, height, page_w, page_h, gray, dct, data } => {
+                self.write_raster_page(*width, *height, *page_w, *page_h, *gray, *dct, data)
             }
             PdfPage::Vector(vp) => self.write_vector_page(vp),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_raster_page(
         &mut self,
         width: u32,
         height: u32,
+        page_w: f64,
+        page_h: f64,
         gray: bool,
         dct: bool,
         data: &[u8],
     ) -> Result<()> {
+        let page_w = fmt_num3(page_w);
+        let page_h = fmt_num3(page_h);
         let page_id = self.alloc_id();
         self.page_ids.push(page_id);
         let content_id = self.alloc_id();
@@ -176,11 +237,11 @@ impl<W: Write> PdfSink<W> {
         self.begin_obj(page_id)?;
         self.raw(&format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << /Im {} 0 R >> >> /Contents {} 0 R >>\n",
-            width, height, image_id, content_id
+            page_w, page_h, image_id, content_id
         ))?;
         self.end_obj()?;
 
-        let content = format!("q\n{} 0 0 {} 0 0 cm\n/Im Do\nQ\n", width, height);
+        let content = format!("q\n{} 0 0 {} 0 0 cm\n/Im Do\nQ\n", page_w, page_h);
         let content_data = crate::util::deflate_zlib(content.as_bytes(), 6);
         self.begin_obj(content_id)?;
         self.raw(&format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", content_data.len()))?;
@@ -199,6 +260,8 @@ impl<W: Write> PdfSink<W> {
     }
 
     fn write_vector_page(&mut self, vp: &VectorPage) -> Result<()> {
+        let sx = vp.page_w / vp.width.max(1) as f64;
+        let sy = vp.page_h / vp.height.max(1) as f64;
         let mut gs_refs: Vec<(String, u32)> = Vec::new();
         for (name, fa, sa) in &vp.ext_gs {
             let id = self.alloc_id();
@@ -230,7 +293,7 @@ impl<W: Write> PdfSink<W> {
                 .map(|(_, i)| *i)
                 .ok_or_else(|| anyhow::anyhow!("shading '{}' not found", pat.shading))?;
             let shading = vp.shadings.iter().find(|s| s.name == pat.shading).unwrap();
-            let m = shading.matrix;
+            let m = scale_pattern_matrix(shading.matrix, sx, sy);
 
             let id = self.alloc_id();
             pat_refs.push((pat.name.clone(), id));
@@ -372,14 +435,31 @@ impl<W: Write> PdfSink<W> {
         self.page_ids.push(page_id);
         let content_id = self.alloc_id();
 
+        let page_w = fmt_num3(vp.page_w);
+        let page_h = fmt_num3(vp.page_h);
         self.begin_obj(page_id)?;
         self.raw(&format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources {} /Contents {} 0 R >>\n",
-            vp.width, vp.height, resources, content_id
+            page_w, page_h, resources, content_id
         ))?;
         self.end_obj()?;
 
-        let content_data = crate::util::deflate_zlib(&vp.content, 6);
+        let scaled;
+        let content: &[u8] = if (vp.page_w - vp.width as f64).abs() < 1e-9
+            && (vp.page_h - vp.height as f64).abs() < 1e-9
+        {
+            &vp.content
+        } else {
+            let sx = fmt_num6(vp.page_w / vp.width.max(1) as f64);
+            let sy = fmt_num6(vp.page_h / vp.height.max(1) as f64);
+            let mut out = Vec::with_capacity(vp.content.len() + 64);
+            out.extend_from_slice(format!("q\n{} 0 0 {} 0 0 cm\n", sx, sy).as_bytes());
+            out.extend_from_slice(&vp.content);
+            out.extend_from_slice(b"\nQ\n");
+            scaled = out;
+            &scaled
+        };
+        let content_data = crate::util::deflate_zlib(content, 6);
         self.begin_obj(content_id)?;
         self.raw(&format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", content_data.len()))?;
         self.bytes(&content_data)?;
@@ -576,5 +656,121 @@ impl PdfSink<BufWriter<File>> {
     pub(crate) fn create(path: &Path) -> Result<Self> {
         let f = File::create(path)?;
         Self::new(BufWriter::new(f))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{page_pdf, page_points, scale_pattern_matrix, single_page_pdf, PdfPage};
+    use crate::config_default;
+
+    fn cfg(w: Option<f64>, h: Option<f64>) -> crate::Config {
+        let mut c = config_default();
+        c.print_w_cm = w;
+        c.print_h_cm = h;
+        c
+    }
+
+    fn tiny_image() -> image::DynamicImage {
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30])))
+    }
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn inflated_streams(pdf: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while let Some(start) = find(&pdf[pos..], b"stream\n") {
+            let s = pos + start + b"stream\n".len();
+            let Some(end) = find(&pdf[s..], b"\nendstream") else {
+                break;
+            };
+            if let Ok(data) = crate::util::inflate_zlib(&pdf[s..s + end]) {
+                out.push(String::from_utf8_lossy(&data).into_owned());
+            }
+            pos = s + end + b"\nendstream".len();
+        }
+        out
+    }
+
+    #[test]
+    fn pattern_matrix_follows_the_page_scale() {
+        let m = [1.0, 0.0, 0.0, 1.0, 100.0, 50.0];
+        assert_eq!(
+            scale_pattern_matrix(m, 0.25, 0.5),
+            [0.25, 0.0, 0.0, 0.5, 25.0, 25.0]
+        );
+    }
+
+    #[test]
+    fn vector_pdf_scales_patterns_and_content() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs><rect width="100" height="50" fill="url(#g)"/></svg>"##;
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("svg");
+        let vp = crate::svg_pdf::build_vector_page(&tree, 2362, 1181, false).expect("vector");
+        let c = cfg(Some(20.0), Some(10.0));
+        let mut page = PdfPage::Vector(vp);
+        page.apply_print_page(&c);
+        let pdf = page_pdf(page).expect("pdf");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 566.929 283.465]"), "{text}");
+        assert!(text.contains("/Pattern"), "{text}");
+        assert!(text.contains("/Matrix [566.929"), "{text}");
+        let streams = inflated_streams(&pdf);
+        assert!(
+            streams.iter().any(|s| s.starts_with("q\n") && s.contains(" cm")),
+            "{streams:?}"
+        );
+    }
+
+    #[test]
+    fn page_points_uses_the_exact_size_the_user_asked_for() {
+        let c = cfg(Some(20.0), Some(10.0));
+        let (w, h) = page_points(&c, 2362, 1181);
+        assert!((w - 566.929).abs() < 0.001, "{w}");
+        assert!((h - 283.465).abs() < 0.001, "{h}");
+    }
+
+    #[test]
+    fn page_points_follows_the_image_ratio_for_a_single_side() {
+        let c = cfg(Some(20.0), None);
+        let (w, h) = page_points(&c, 1000, 500);
+        assert!((w - 566.929).abs() < 0.001, "{w}");
+        assert!((h - 283.465).abs() < 0.001, "{h}");
+    }
+
+    #[test]
+    fn page_points_keeps_pixels_as_points_without_a_print_size() {
+        let c = cfg(None, None);
+        assert_eq!(page_points(&c, 800, 600), (800.0, 600.0));
+    }
+
+    #[test]
+    fn raster_pdf_page_and_image_matrix_use_points() {
+        let c = cfg(Some(20.0), Some(10.0));
+        let pdf = single_page_pdf(&tiny_image(), &c).expect("pdf");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 566.929 283.465]"), "{text}");
+        let streams = inflated_streams(&pdf);
+        assert!(
+            streams.iter().any(|s| s.contains("566.929 0 0 283.465 0 0 cm")),
+            "{streams:?}"
+        );
+        assert!(text.contains("/Width 4 /Height 4"), "the image itself must stay 4x4");
+    }
+
+    #[test]
+    fn plain_pdf_keeps_the_old_pixel_page() {
+        let c = cfg(None, None);
+        let pdf = single_page_pdf(&tiny_image(), &c).expect("pdf");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 4 4]"), "{text}");
+        let streams = inflated_streams(&pdf);
+        assert!(
+            streams.iter().any(|s| s.contains("4 0 0 4 0 0 cm")),
+            "{streams:?}"
+        );
     }
 }

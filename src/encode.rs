@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use std::path::Path;
 use libavif_sys::*;
 use libjxl_sys::*;
 
@@ -88,8 +87,13 @@ pub(crate) fn avif_threads() -> usize {
 }
 
 pub(crate) fn encode_to_vec(img: &image::DynamicImage, config: &Config, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
+    let print_dpi = if config.print_w_cm.is_some() || config.print_h_cm.is_some() {
+        Some(config.dpi.max(1))
+    } else {
+        None
+    };
     let had_exif = exif.is_some_and(|blob| !blob.is_empty());
-    let exif = exif.and_then(|blob| normalize_exif(blob.to_vec(), img.width(), img.height()));
+    let exif = exif.and_then(|blob| normalize_exif(blob.to_vec(), img.width(), img.height(), print_dpi));
     let carries_exif = matches!(
         config.format,
         ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Avif | ImageFormat::Png | ImageFormat::Jxl
@@ -100,22 +104,141 @@ pub(crate) fn encode_to_vec(img: &image::DynamicImage, config: &Config, icc: Opt
         eprintln!("{}", crate::msg().note_exif_rewrite_failed);
     }
     let exif = exif.as_deref();
-    match config.format {
+    let bytes = match config.format {
         ImageFormat::Jpeg => encode_jpeg_to_vec(img, config.quality, config.progressive, icc, exif),
         ImageFormat::WebP => encode_webp_to_vec(img, config.quality, config.lossless, icc, exif),
         ImageFormat::Avif => encode_avif_to_vec(img, config.quality, icc, exif),
         ImageFormat::Png => encode_png_to_vec(img, icc, exif),
         ImageFormat::Ico => encode_ico_to_vec(img),
-        ImageFormat::Tiff => encode_tiff_to_vec(img, icc),
+        ImageFormat::Tiff => encode_tiff_to_vec(img, icc, print_dpi),
         ImageFormat::Qoi => encode_qoi_to_vec(img),
         ImageFormat::Bmp => encode_bmp_to_vec(img),
         ImageFormat::Gif => encode_gif_to_vec(img),
         ImageFormat::Jxl => encode_jxl_to_vec(img, config.quality, config.lossless, icc, exif),
         ImageFormat::Pdf => single_page_pdf(img, config),
+    }?;
+    match print_dpi {
+        Some(dpi) => Ok(embed_print_dpi(bytes, config.format, dpi)),
+        None => Ok(bytes),
     }
-}pub(crate) fn encode_bmp(img: &image::DynamicImage, out: &Path) -> Result<()> {
-    img.save_with_format(out, image::ImageFormat::Bmp)?;
-    Ok(())
+}
+
+fn embed_print_dpi(bytes: Vec<u8>, format: ImageFormat, dpi: u32) -> Vec<u8> {
+    match format {
+        ImageFormat::Jpeg => jpeg_with_density(bytes, dpi),
+        ImageFormat::Png => png_with_phys(bytes, dpi),
+        ImageFormat::Bmp => bmp_with_ppm(bytes, dpi),
+        _ => bytes,
+    }
+}
+
+fn jpeg_with_density(mut bytes: Vec<u8>, dpi: u32) -> Vec<u8> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return bytes;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() && bytes[pos] == 0xFF {
+        let marker = bytes[pos + 1];
+        if marker == 0xFF {
+            pos += 1;
+            continue;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            pos += 2;
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if len < 2 || pos + 2 + len > bytes.len() {
+            break;
+        }
+        if marker == 0xE0 && len >= 16 && bytes[pos + 4..pos + 9] == *b"JFIF\0" {
+            let d = dpi.min(u16::MAX as u32) as u16;
+            let body = pos + 4;
+            bytes[body + 7] = 1;
+            bytes[body + 8..body + 10].copy_from_slice(&d.to_be_bytes());
+            bytes[body + 10..body + 12].copy_from_slice(&d.to_be_bytes());
+            return bytes;
+        }
+        pos += 2 + len;
+    }
+    let d = dpi.min(u16::MAX as u32) as u16;
+    let mut app0 = Vec::with_capacity(18);
+    app0.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+    app0.extend_from_slice(b"JFIF\0");
+    app0.extend_from_slice(&[1, 1, 1]);
+    app0.extend_from_slice(&d.to_be_bytes());
+    app0.extend_from_slice(&d.to_be_bytes());
+    app0.extend_from_slice(&[0, 0]);
+    let mut out = Vec::with_capacity(bytes.len() + app0.len());
+    out.extend_from_slice(&bytes[..2]);
+    out.extend_from_slice(&app0);
+    out.extend_from_slice(&bytes[2..]);
+    out
+}
+
+fn dpi_to_ppm(dpi: u32) -> u32 {
+    ((dpi as f64 / 0.0254).round() as u32).max(1)
+}
+
+fn png_with_phys(png: Vec<u8>, dpi: u32) -> Vec<u8> {
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 33 || &png[..8] != SIGNATURE {
+        return png;
+    }
+    let ppm = dpi_to_ppm(dpi);
+    let mut data = [0u8; 9];
+    data[..4].copy_from_slice(&ppm.to_be_bytes());
+    data[4..8].copy_from_slice(&ppm.to_be_bytes());
+    data[8] = 1;
+    let mut out = Vec::with_capacity(png.len() + 21);
+    out.extend_from_slice(&png[..33]);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"pHYs");
+    out.extend_from_slice(&data);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(b"pHYs");
+    hasher.update(&data);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
+    let mut pos = 33usize;
+    while pos + 8 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let Some(end) = pos.checked_add(12).and_then(|e| e.checked_add(len)) else {
+            out.extend_from_slice(&png[pos..]);
+            break;
+        };
+        if end > png.len() {
+            out.extend_from_slice(&png[pos..]);
+            break;
+        }
+        if &png[pos + 4..pos + 8] != b"pHYs" {
+            out.extend_from_slice(&png[pos..end]);
+        }
+        pos = end;
+    }
+    out
+}
+
+fn bmp_with_ppm(mut bytes: Vec<u8>, dpi: u32) -> Vec<u8> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return bytes;
+    }
+    let bi_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    if bi_size < 40 {
+        return bytes;
+    }
+    let Some(end) = 14usize.checked_add(bi_size) else {
+        return bytes;
+    };
+    if end > bytes.len() {
+        return bytes;
+    }
+    let ppm = dpi_to_ppm(dpi) as i32;
+    bytes[38..42].copy_from_slice(&ppm.to_le_bytes());
+    bytes[42..46].copy_from_slice(&ppm.to_le_bytes());
+    bytes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,15 +519,23 @@ fn encode_png_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, exif: Option
     Ok(buf.into_inner())
 }
 
-fn encode_tiff_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+fn rgb_compatible_icc(icc: Option<&[u8]>) -> Option<&[u8]> {
+    icc.filter(|p| p.len() >= 128 && &p[16..20] == b"RGB ")
+}
+
+fn encode_tiff_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, dpi: Option<u32>) -> Result<Vec<u8>> {
     if let Some(gray) = img.as_luma8() {
-        return encode_tiff(gray.width(), gray.height(), gray.as_raw(), 1, icc);
+        return encode_tiff(gray.width(), gray.height(), gray.as_raw(), 1, icc, dpi);
+    }
+    if img.as_luma_alpha8().is_some() {
+        let rgba = img.to_rgba8();
+        return encode_tiff(rgba.width(), rgba.height(), rgba.as_raw(), 4, rgb_compatible_icc(icc), dpi);
     }
     if let Some(rgb) = img.as_rgb8() {
-        return encode_tiff(rgb.width(), rgb.height(), rgb.as_raw(), 3, icc);
+        return encode_tiff(rgb.width(), rgb.height(), rgb.as_raw(), 3, icc, dpi);
     }
     if let Some(rgba) = img.as_rgba8() {
-        return encode_tiff(rgba.width(), rgba.height(), rgba.as_raw(), 4, icc);
+        return encode_tiff(rgba.width(), rgba.height(), rgba.as_raw(), 4, icc, dpi);
     }
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Tiff)?;
@@ -850,6 +981,145 @@ mod oxipng_probe {
             Ok(img) => img.to_rgba8() == *reference,
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod dpi_tests {
+    use super::{bmp_with_ppm, dpi_to_ppm, jpeg_with_density, png_with_phys};
+    use crate::config_default;
+
+    #[test]
+    fn jpeg_density_lands_in_the_jfif_header() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let out = jpeg_with_density(jpeg, 300);
+        assert_eq!(&out[..2], &[0xFF, 0xD8]);
+        assert_eq!(&out[2..4], &[0xFF, 0xE0]);
+        assert_eq!(&out[6..11], b"JFIF\0");
+        assert_eq!(out[13], 1, "units must be dots per inch");
+        assert_eq!(u16::from_be_bytes([out[14], out[15]]), 300);
+        assert_eq!(u16::from_be_bytes([out[16], out[17]]), 300);
+        assert_eq!(&out[20..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn tiff_writes_resolution_for_gray_alpha() {
+        let img = image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_pixel(
+            2,
+            2,
+            image::LumaA([128, 255]),
+        ));
+        let bytes = super::encode_tiff_to_vec(&img, None, Some(300)).expect("tiff");
+        let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)).expect("decoder");
+        match dec.get_tag(tiff::tags::Tag::XResolution).expect("xres") {
+            tiff::decoder::ifd::Value::Rational(n, d) => {
+                assert_eq!(n, 300);
+                assert_eq!(d, 1);
+            }
+            _ => panic!("XResolution must be a RATIONAL"),
+        }
+        let unit = dec
+            .get_tag_u32(tiff::tags::Tag::ResolutionUnit)
+            .expect("unit");
+        assert_eq!(unit, 2);
+    }
+
+    #[test]
+    fn gray_icc_is_dropped_when_converting_luma_alpha_to_rgba() {
+        let mut gray = vec![0u8; 128];
+        gray[16..20].copy_from_slice(b"GRAY");
+        assert!(super::rgb_compatible_icc(Some(&gray)).is_none());
+        let mut rgb = vec![0u8; 128];
+        rgb[16..20].copy_from_slice(b"RGB ");
+        assert!(super::rgb_compatible_icc(Some(&rgb)).is_some());
+    }
+
+    #[test]
+    fn dpi_to_ppm_matches_the_spec() {
+        assert_eq!(dpi_to_ppm(300), 11811);
+        assert_eq!(dpi_to_ppm(150), 5906);
+        assert_eq!(dpi_to_ppm(72), 2835);
+    }
+
+    #[test]
+    fn bmp_ppm_is_written_for_a_print_size() {
+        let mut c = config_default();
+        c.print_w_cm = Some(20.0);
+        c.print_h_cm = Some(10.0);
+        c.format = crate::ImageFormat::Bmp;
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([10, 20, 30]),
+        ));
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("bmp");
+        assert_eq!(&bytes[..2], b"BM");
+        let bi_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        assert!(bi_size >= 40, "BITMAPINFOHEADER expected, got {bi_size}");
+        assert_eq!(
+            i32::from_le_bytes([bytes[38], bytes[39], bytes[40], bytes[41]]),
+            11811
+        );
+        assert_eq!(
+            i32::from_le_bytes([bytes[42], bytes[43], bytes[44], bytes[45]]),
+            11811
+        );
+        let decoded = image::load_from_memory(&bytes).expect("bmp decodes");
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
+        assert_eq!(decoded.to_rgb8().get_pixel(0, 0).0, [10, 20, 30]);
+    }
+
+    #[test]
+    fn bmp_is_untouched_without_a_print_size() {
+        let mut c = config_default();
+        c.format = crate::ImageFormat::Bmp;
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([10, 20, 30]),
+        ));
+        let plain = super::encode_bmp_to_vec(&img).expect("bmp");
+        let bytes = super::encode_to_vec(&img, &c, None, None).expect("bmp");
+        assert_eq!(bytes, plain);
+
+        let tmp = std::env::temp_dir().join("sm_bmp_plain_test.bmp");
+        let _ = std::fs::remove_file(&tmp);
+        img.save_with_format(&tmp, image::ImageFormat::Bmp)
+            .expect("save bmp");
+        let saved = std::fs::read(&tmp).expect("read bmp");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(bytes, saved, "the old file path must produce the same bytes");
+    }
+
+    #[test]
+    fn bmp_with_ppm_ignores_short_and_core_headers() {
+        let short = vec![b'B', b'M', 0];
+        assert_eq!(bmp_with_ppm(short.clone(), 300), short);
+
+        let mut core = vec![0u8; 64];
+        core[..2].copy_from_slice(b"BM");
+        core[14..18].copy_from_slice(&12u32.to_le_bytes());
+        let before = core.clone();
+        assert_eq!(bmp_with_ppm(core, 300), before);
+    }
+
+    #[test]
+    fn png_phys_is_inserted_once() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&[0u8; 13]);
+        png.extend_from_slice(&[0u8; 4]);
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0u8; 4]);
+        let out = png_with_phys(png, 300);
+        assert_eq!(&out[37..41], b"pHYs");
+        assert_eq!(u32::from_be_bytes([out[41], out[42], out[43], out[44]]), 11811);
+        assert_eq!(out[49], 1, "unit must be metres");
+        let again = png_with_phys(out, 300);
+        assert_eq!(again.windows(4).filter(|w| w.starts_with(b"pHYs")).count(), 1);
     }
 }
 

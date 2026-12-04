@@ -25,6 +25,8 @@ use crate::util::fmt_num;
 pub(crate) struct VectorPage {
     pub width: u32,
     pub height: u32,
+    pub page_w: f64,
+    pub page_h: f64,
     pub content: Vec<u8>,
     pub ext_gs: Vec<(String, f32, f32)>,
     pub shadings: Vec<ShadingRes>,
@@ -160,6 +162,8 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
     Some(VectorPage {
         width: target_w.max(1),
         height: target_h.max(1),
+        page_w: target_w.max(1) as f64,
+        page_h: target_h.max(1) as f64,
         content: out.into_bytes(),
         ext_gs,
         shadings,

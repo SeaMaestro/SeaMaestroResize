@@ -199,7 +199,7 @@ use fast_image_resize::{IntoImageView, ResizeOptions, Resizer};
 use rayon::prelude::*;
 use unicode_width::UnicodeWidthStr;
 use indicatif::{ProgressBar, ProgressStyle};
-use encode::{encode_bmp, encode_to_vec, set_avif_threads};
+use encode::{encode_to_vec, set_avif_threads};
 use decode::{
     decode_image, is_heif, is_raw_bytes, looks_like_svg, mem_budget, parse_svg,
     probe_dims, raster_need, JxlPrepared, MemPermit,
@@ -253,6 +253,7 @@ fn cli_command() -> clap::Command {
     }
     cmd = cmd
         .mut_arg("size", |a| a.help(m.size_help).help_heading(m.h_resize))
+        .mut_arg("dpi", |a| a.help(m.dpi_help).help_heading(m.h_print))
         .mut_arg("quality", |a| a.help(m.quality_help).help_heading(m.h_resize))
         .mut_arg("format", |a| a.help(m.format_help).help_heading(m.h_resize))
         .mut_arg("bw", |a| a.help(m.bw_help).help_heading(m.h_resize))
@@ -349,8 +350,11 @@ enum EpChoice {
     SeaMaestro_w300_h300_png_bw.exe   → 300×300 cover crop, PNG, grayscale"
 )]
 struct Cli {
-    #[arg(long, help_heading = "RESIZE", verbatim_doc_comment)]
+    #[arg(long, help_heading = "RESIZE")]
     size: Option<String>,
+    #[arg(long, default_value_t = 300, help_heading = "PRINT",
+          help = "DPI written into the file when a print size in cm is used: w20cm, h10cm (default 300)")]
+    dpi: u32,
     #[arg(long, default_value_t = 85, help_heading = "RESIZE")]
     quality: u8,
     #[arg(long, value_enum, help_heading = "RESIZE")]
@@ -441,6 +445,9 @@ pub(crate) struct Config {
     pub(crate) profile: bool,
     pub(crate) bg_color: Option<String>,
     pub(crate) preview_dir: Option<String>,
+    pub(crate) dpi: u32,
+    pub(crate) print_w_cm: Option<f64>,
+    pub(crate) print_h_cm: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -450,6 +457,132 @@ enum Size {
     LongEdge(u32),
     Dimensions(u32, u32),
     Percent(f64),
+}
+
+fn cm_to_px(cm: f64, dpi: u32) -> u32 {
+    let px = (cm / 2.54 * dpi as f64).round();
+    if px.is_finite() && px >= 1.0 {
+        px as u32
+    } else {
+        1
+    }
+}
+
+pub(crate) fn resolve_print(config: &mut Config) -> Result<()> {
+    if config.print_w_cm.is_none() && config.print_h_cm.is_none() {
+        return Ok(());
+    }
+    let dpi = config.dpi.max(1);
+    let size = match (config.print_w_cm, config.print_h_cm) {
+        (Some(w), Some(h)) => Size::Dimensions(cm_to_px(w, dpi), cm_to_px(h, dpi)),
+        (Some(w), None) => Size::Width(cm_to_px(w, dpi)),
+        (None, Some(h)) => Size::Height(cm_to_px(h, dpi)),
+        (None, None) => return Ok(()),
+    };
+    config.target_size = Some(size);
+    Ok(())
+}
+
+fn is_size_token(part: &str) -> bool {
+    let t = part.to_lowercase();
+    if let Some(rest) = t.strip_prefix('w').or_else(|| t.strip_prefix('h')) {
+        if let Some(num) = rest.strip_suffix("cm") {
+            return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.');
+        }
+        return rest.parse::<u32>().map(|v| v > 0).unwrap_or(false);
+    }
+    if let Some(rest) = t.strip_prefix('l') {
+        return rest.parse::<u32>().map(|v| v > 0).unwrap_or(false);
+    }
+    if let Some((w, h)) = t.split_once('x') {
+        return w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok();
+    }
+    if let Some(num) = t
+        .strip_suffix("pct")
+        .or_else(|| t.strip_suffix('p'))
+        .or_else(|| t.strip_suffix('%'))
+    {
+        return num.parse::<f64>().map(|v| v > 0.0 && v <= 200.0).unwrap_or(false);
+    }
+    t.parse::<u32>().map(|v| v > 0).unwrap_or(false)
+}
+
+fn expand_size_part(part: &str) -> Option<Vec<String>> {
+    if is_size_token(part) {
+        return Some(vec![part.to_string()]);
+    }
+    let mut rest = part;
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (token, next) = rename::try_match_at_start(rest)?;
+        if !is_size_token(token) {
+            return None;
+        }
+        out.push(token.to_string());
+        rest = next;
+    }
+    if out.len() > 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn apply_size_spec(config: &mut Config, spec: &str) -> Result<bool> {
+    let mut scratch = config.clone();
+    scratch.target_size = None;
+    scratch.print_w_cm = None;
+    scratch.print_h_cm = None;
+    let mut parts: Vec<String> = Vec::new();
+    for part in spec.split(['_', ',', ';', ' ']).filter(|p| !p.is_empty()) {
+        match expand_size_part(part) {
+            Some(mut expanded) => parts.append(&mut expanded),
+            None => return Ok(false),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(false);
+    }
+    let mut applied = false;
+    for part in parts {
+        let lower = part.to_lowercase();
+        if lower.starts_with('w') && lower.ends_with("cm") && scratch.print_w_cm.is_some() {
+            return Ok(false);
+        }
+        if lower.starts_with('h') && lower.ends_with("cm") && scratch.print_h_cm.is_some() {
+            return Ok(false);
+        }
+        let before = scratch.target_size.clone();
+        if !try_apply_single(&mut scratch, &part) {
+            return Ok(false);
+        }
+        let part_is_w = lower.starts_with('w');
+        let part_is_h = lower.starts_with('h');
+        if before.is_some() && scratch.target_size.is_some() {
+            let paired = match (&before, &scratch.target_size) {
+                (Some(Size::Width(_)), Some(Size::Dimensions(_, _))) => part_is_h,
+                (Some(Size::Height(_)), Some(Size::Dimensions(_, _))) => part_is_w,
+                _ => false,
+            };
+            if !paired {
+                if scratch.print_w_cm.is_some() || scratch.print_h_cm.is_some() {
+                    anyhow::bail!("{}", msg().err_print_with_size);
+                }
+                return Ok(false);
+            }
+        }
+        applied = true;
+    }
+    if applied
+        && (scratch.print_w_cm.is_some() || scratch.print_h_cm.is_some())
+        && scratch.target_size.is_some()
+    {
+        anyhow::bail!("{}", msg().err_print_with_size);
+    }
+    if applied {
+        *config = scratch;
+    }
+    Ok(applied)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
@@ -628,6 +761,9 @@ pub(crate) fn config_default() -> Config {
         profile: false,
         bg_color: None,
         preview_dir: None,
+        dpi: 300,
+        print_w_cm: None,
+        print_h_cm: None,
     }
 }
 
@@ -635,15 +771,17 @@ fn run() -> Result<Config> {
     let args = normalize_oneline_args(env::args().collect());
 
     let detected = detect_cli_lang(&args).unwrap_or_else(|| {
-        let by_stem = env::current_exe()
+        let stem = env::current_exe()
             .ok()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .map(|stem| lang::Lang::detect(&stem))
-            .unwrap_or(lang::Lang::En);
+            .unwrap_or_default();
+        let by_stem = lang::Lang::detect(&stem);
         if matches!(by_stem, lang::Lang::En) {
             Config::from_exe_name()
                 .map(|c| c.lang)
-                .unwrap_or(lang::Lang::En)
+                .unwrap_or_else(|_| {
+                    rename::lang_from_glued_stem(&stem).unwrap_or(lang::Lang::En)
+                })
         } else {
             by_stem
         }
@@ -660,12 +798,26 @@ fn run() -> Result<Config> {
                 set_lang(l);
             }
         }
-        let mut config = Config::from_exe_name().unwrap_or_else(|_| config_default());
+        let mut config = match env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        {
+            Some(stem) => Config::from_stem(&stem)?,
+            None => config_default(),
+        };
         config.lang = detected;
 
         let vs = |name: &str| {
             matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
         };
+
+        if vs("dpi") {
+            if cli.dpi < 1 || cli.dpi > 10_000 {
+                anyhow::bail!("{}", msg().err_dpi_range.replacen("{}", &cli.dpi.to_string(), 1));
+            }
+            config.dpi = cli.dpi;
+        }
+        resolve_print(&mut config)?;
 
         if vs("quality") {
             config.quality = cli.quality;
@@ -758,6 +910,9 @@ fn run() -> Result<Config> {
             eprintln!("  {}", msg().note_drop_bg_white);
         }
         if let Some(ref s) = cli.size {
+            config.target_size = None;
+            config.print_w_cm = None;
+            config.print_h_cm = None;
             if s == "42" {
                 eprintln!("  {}", msg().the_answer);
                 config.target_size = Some(Size::Width(42));
@@ -768,11 +923,12 @@ fn run() -> Result<Config> {
                 config.target_size = None;
             } else if let Ok(w) = s.parse::<u32>() {
                 config.target_size = Some(Size::LongEdge(w));
-            } else if !try_apply_single(&mut config, s) {
+            } else if !apply_size_spec(&mut config, s)? {
                 eprintln!("  {}", msg().invalid_size.replacen("{}", s, 1));
                 process::exit(1);
             }
         }
+        resolve_print(&mut config)?;
 
         let entries = collect_input_files(&cli.files);
         let mut stdin_buf: Option<Vec<u8>> = None;
@@ -1588,14 +1744,14 @@ fn process_files(entries: &[InputEntry], config: &Config) {
                     }
 
                     let (in_meta, out_meta) = match &result {
-                        Ok(out_path) => (fs::metadata(input).ok(), fs::metadata(out_path).ok()),
+                        Ok((out_path, _)) => (fs::metadata(input).ok(), fs::metadata(out_path).ok()),
                         Err(_) => (None, None),
                     };
                     let in_size = in_meta.as_ref().map(|m| m.len()).unwrap_or(1);
                     let out_size = out_meta.as_ref().map(|m| m.len()).unwrap_or(1);
 
                     let formatted = match &result {
-                        Ok(out_path) => {
+                        Ok((out_path, _)) => {
                             let pct = (out_size as f64 / in_size as f64) * 100.0;
                             let remark = if pct < 20.0 { m.remark_great }
                             else if pct < 50.0 { m.remark_good }
@@ -1637,6 +1793,23 @@ fn process_files(entries: &[InputEntry], config: &Config) {
                         None => eprintln!("{}", formatted),
                     }
 
+                    if let Ok((_, Some(note))) = &result {
+                        let text = msg().note_upscale
+                            .replacen("{}", &note.w0.to_string(), 1)
+                            .replacen("{}", &note.h0.to_string(), 1)
+                            .replacen("{}", &note.tw.to_string(), 1)
+                            .replacen("{}", &note.th.to_string(), 1);
+                        let line = format!(
+                            "  {}  {}",
+                            input.file_name().unwrap_or_default().to_string_lossy(),
+                            text
+                        );
+                        match pb {
+                            Some(pb) => pb.println(line),
+                            None => eprintln!("{}", line),
+                        }
+                    }
+
                     if let Err(e) = &result {
                         let detail = format!("  MAYDAY! {} — {}", input.file_name().unwrap_or_default().to_string_lossy(), e);
                         match pb {
@@ -1658,7 +1831,7 @@ fn process_files(entries: &[InputEntry], config: &Config) {
                         stat_out.fetch_add(out_meta.len(), Ordering::Relaxed);
                     }
 
-                    let out_tuple = (input.clone(), result.map_err(|e| format!("{}", e)), current);
+                    let out_tuple = (input.clone(), result.map(|(p, _)| p).map_err(|e| format!("{}", e)), current);
                     let _ = tx.send((idx, out_tuple));
                 }
             });
@@ -1947,7 +2120,8 @@ fn grayscale_stage(img: image::DynamicImage, config: &Config) -> image::DynamicI
     image::DynamicImage::ImageRgba8(out)
 }
 
-fn apply_stages(mut img: image::DynamicImage, stages: &[Stage], raw: &[u8], orient: bool, config: &Config, preflight: &Preflight) -> image::DynamicImage {
+fn apply_stages(mut img: image::DynamicImage, stages: &[Stage], raw: &[u8], orient: bool, config: &Config, preflight: &Preflight) -> (image::DynamicImage, Option<UpscaleNote>) {
+    let mut upscale = None;
     for stage in stages {
         img = match stage {
             Stage::DepthDownscale => downscale_depth(img, config),
@@ -1957,7 +2131,11 @@ fn apply_stages(mut img: image::DynamicImage, stages: &[Stage], raw: &[u8], orie
                 if preflight.exact && img.width() == preflight.target.0 && img.height() == preflight.target.1 {
                     img
                 } else {
-                    apply_resize(img, config.target_size.as_ref().unwrap())
+                    let (next, note) = apply_resize(img, config.target_size.as_ref().unwrap());
+                    if upscale.is_none() {
+                        upscale = note;
+                    }
+                    next
                 }
             }
             Stage::Sharpen => sharpen_par(img, 3),
@@ -1965,7 +2143,7 @@ fn apply_stages(mut img: image::DynamicImage, stages: &[Stage], raw: &[u8], orie
             Stage::Scan => crate::scan::smart_scan(img),
         };
     }
-    img
+    (img, upscale)
 }
 
 fn ensure_dir(out: &Path) -> Result<()> {
@@ -2020,7 +2198,17 @@ fn passthrough_jpeg_pdf(raw: &[u8], config: &Config) -> Option<crate::pdf::PdfPa
         return None;
     }
     let (width, height, gray) = jpeg_sof_info(raw)?;
-    Some(crate::pdf::PdfPage::Raster { width, height, gray, dct: true, data: raw.to_vec() })
+    let mut page = crate::pdf::PdfPage::Raster {
+        width,
+        height,
+        page_w: width as f64,
+        page_h: height as f64,
+        gray,
+        dct: true,
+        data: raw.to_vec(),
+    };
+    page.apply_print_page(config);
+    Some(page)
 }
 
 fn additional_need(full: u64, held: Option<u64>) -> u64 {
@@ -2037,7 +2225,7 @@ fn run_pipeline(
     svg: Option<&crate::decode::ParsedSvg>,
     svg_render: Option<((u32, u32), bool)>,
     held: Option<&MemPermit<'_>>,
-) -> Result<Decoded> {
+) -> Result<(Decoded, Option<UpscaleNote>)> {
     let jxl = JxlPrepared::prepare(raw);
     // When the container is one we cannot measure, remember that the dimensions are unknown:
     // a fabricated 32768x32768 estimate must not decide the memory gate, otherwise files we
@@ -2088,6 +2276,7 @@ fn run_pipeline(
     let _permit = MemPermit { budget, need };
     let t_decode = std::time::Instant::now();
     let mut decoded = smart_decode(raw, config, path, svg, svg_render, &preflight, jxl)?;
+    let mut upscale = None;
     let decode_secs = t_decode.elapsed();
     let orient = !is_svg && !is_heif(raw);
     #[cfg(feature = "bg")]
@@ -2111,7 +2300,11 @@ fn run_pipeline(
     #[cfg(feature = "bg")]
     if resize_before_cut {
         decoded.img = downscale_depth(decoded.img, config);
-        decoded.img = apply_resize(decoded.img, config.target_size.as_ref().unwrap());
+        let (img, note) = apply_resize(decoded.img, config.target_size.as_ref().unwrap());
+        decoded.img = img;
+        if upscale.is_none() {
+            upscale = note;
+        }
     }
     #[cfg(feature = "bg")]
     if config.cut {
@@ -2137,7 +2330,11 @@ fn run_pipeline(
     #[cfg(feature = "bg")]
     let orient = orient && !cut_oriented;
     let t_effects = std::time::Instant::now();
-    decoded.img = apply_stages(decoded.img, &stages, raw, orient, config, &preflight);
+    let (img, note) = apply_stages(decoded.img, &stages, raw, orient, config, &preflight);
+    decoded.img = img;
+    if upscale.is_none() {
+        upscale = note;
+    }
     if config.profile {
         eprintln!(
             "  ⏱ decode {:.2} s | effects {:.2} s",
@@ -2145,7 +2342,7 @@ fn run_pipeline(
             t_effects.elapsed().as_secs_f64()
         );
     }
-    Ok(decoded)
+    Ok((decoded, upscale))
 }
 
 const MAX_INPUT_SIZE: u64 = 2 * 1024 * 1024 * 1024;
@@ -2169,7 +2366,7 @@ fn read_input(path: &Path) -> Result<(Vec<u8>, MemPermit<'static>)> {
     Ok((raw, permit))
 }
 
-fn process_image(input: &Path, config: &Config, final_path: &Path) -> Result<PathBuf> {
+fn process_image(input: &Path, config: &Config, final_path: &Path) -> Result<(PathBuf, Option<UpscaleNote>)> {
     let t_total = std::time::Instant::now();
     let (raw, file_permit) = read_input(input)?;
     let t_read = t_total.elapsed();
@@ -2198,18 +2395,20 @@ fn process_image(input: &Path, config: &Config, final_path: &Path) -> Result<Pat
             if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
                 apply_vector_bg(&mut vp, config);
                 ensure_dir(&out_path)?;
-                let bytes = crate::pdf::page_pdf(crate::pdf::PdfPage::Vector(vp))?;
+                let mut page = crate::pdf::PdfPage::Vector(vp);
+                page.apply_print_page(config);
+                let bytes = crate::pdf::page_pdf(page)?;
                 atomic_write(&out_path, &bytes)?;
                 if config.profile {
                     eprintln!("  ⏱ vector-pdf {:.2} s", t_total.elapsed().as_secs_f64());
                 }
-                return Ok(out_path);
+                return Ok((out_path, None));
             }
         }
     }
 
     let t_pipeline = std::time::Instant::now();
-    let decoded = run_pipeline(&raw, config, Some(input), svg.as_ref(), svg_render, Some(&file_permit))?;
+    let (decoded, upscale) = run_pipeline(&raw, config, Some(input), svg.as_ref(), svg_render, Some(&file_permit))?;
     let pipeline_secs = t_pipeline.elapsed();
     ensure_dir(&out_path)?;
     let t_encode = std::time::Instant::now();
@@ -2227,13 +2426,45 @@ fn process_image(input: &Path, config: &Config, final_path: &Path) -> Result<Pat
             t_total.elapsed().as_secs_f64()
         );
     }
-    Ok(out_path)
+    Ok((out_path, upscale))
 }
 
-// ── apply_resize ──────────────────────────────────────────────
-
-fn apply_resize(img: image::DynamicImage, size: &Size) -> image::DynamicImage {
+fn planned_dims(size: &Size, w: u32, h: u32) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
     match size {
+        Size::Width(tw) => (*tw, ((h as f64 * *tw as f64 / w as f64) as u32).max(1)),
+        Size::Height(th) => (((w as f64 * *th as f64 / h as f64) as u32).max(1), *th),
+        Size::Dimensions(tw, th) => (*tw, *th),
+        Size::LongEdge(n) => {
+            if w >= h {
+                (*n, ((h as f64 * *n as f64 / w as f64) as u32).max(1))
+            } else {
+                (((w as f64 * *n as f64 / h as f64) as u32).max(1), *n)
+            }
+        }
+        Size::Percent(p) => (((w as f64 * p) as u32).max(1), ((h as f64 * p) as u32).max(1)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UpscaleNote {
+    w0: u32,
+    h0: u32,
+    tw: u32,
+    th: u32,
+}
+
+type PdfTaskResult = Result<(crate::pdf::PdfPage, Option<UpscaleNote>), String>;
+
+fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, Option<UpscaleNote>) {
+    let (w0, h0) = (img.width().max(1), img.height().max(1));
+    let (tw, th) = planned_dims(size, w0, h0);
+    let note = if tw > w0 || th > h0 {
+        Some(UpscaleNote { w0, h0, tw, th })
+    } else {
+        None
+    };
+    let out = match size {
         Size::Width(tw) => {
             let h = ((img.height() as f64 * *tw as f64 / img.width() as f64) as u32).max(1);
             resize_dynamic(img, *tw, h, ResizeOptions::new())
@@ -2257,7 +2488,7 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> image::DynamicImage {
                 let mut dst = image::DynamicImage::new(*tw, *th, img.color());
                 let mut resizer = Resizer::new();
                 if resizer.resize(&img, &mut dst, &opts).is_ok() {
-                    return dst;
+                    return (dst, note);
                 }
             }
             let ratio = (*tw as f64 / img.width() as f64).max(*th as f64 / img.height() as f64);
@@ -2284,7 +2515,8 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> image::DynamicImage {
             let h = ((img.height() as f64 * p) as u32).max(1);
             resize_dynamic(img, w, h, ResizeOptions::new())
         }
-    }
+    };
+    (out, note)
 }
 
 fn svg_target_dims(native: (u32, u32), size: Option<&Size>) -> ((u32, u32), bool) {
@@ -2407,14 +2639,9 @@ fn unsharp_plane(buf: &mut [u8], w: usize, h: usize, ch: usize, threshold: i32) 
 // ── save_image ────────────────────────────────────────────────
 
 fn save_image(img: &image::DynamicImage, out: &Path, config: &Config, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<()> {
-    match config.format {
-        ImageFormat::Bmp => atomic_write_with(out, |tmp| encode_bmp(img, tmp)),
-        _ => {
-            let exif = if config.keep_exif { exif } else { None };
-            let bytes = encode_to_vec(img, config, icc, exif)?;
-            atomic_write(out, &bytes)
-        }
-    }
+    let exif = if config.keep_exif { exif } else { None };
+    let bytes = encode_to_vec(img, config, icc, exif)?;
+    atomic_write(out, &bytes)
 }
 
 fn temp_path(out: &Path) -> PathBuf {
@@ -2473,7 +2700,7 @@ fn process_bytes(raw: &[u8], config: &Config, held: Option<&MemPermit<'_>>) -> R
         .as_ref()
         .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
 
-    let decoded = run_pipeline(raw, config, None, svg.as_ref(), svg_render, held)?;
+    let (decoded, _) = run_pipeline(raw, config, None, svg.as_ref(), svg_render, held)?;
     let exif = if config.keep_exif { decoded.exif.as_deref() } else { None };
     encode_to_vec(&decoded.img, config, decoded.icc.as_deref(), exif)
 }
@@ -2524,6 +2751,25 @@ fn banner(config: &Config) {
         Some(Size::LongEdge(n)) => m.size_long_edge.replacen("{}", &n.to_string(), 1),
         Some(Size::Percent(p)) => m.size_percent.replacen("{:.0}", &format!("{:.0}", p * 100.0), 1),
         None => m.size_original.to_string(),
+    };
+    let size_str = match (config.print_w_cm, config.print_h_cm) {
+        (Some(w), Some(h)) => m
+            .size_cm_both
+            .replacen("{}", &crate::util::fmt_num3(w), 1)
+            .replacen("{}", &crate::util::fmt_num3(h), 1)
+            .replacen("{}", &config.dpi.to_string(), 1)
+            .replacen("{}", &size_str, 1),
+        (Some(w), None) => m
+            .size_cm_wide
+            .replacen("{}", &crate::util::fmt_num3(w), 1)
+            .replacen("{}", &config.dpi.to_string(), 1)
+            .replacen("{}", &size_str, 1),
+        (None, Some(h)) => m
+            .size_cm_tall
+            .replacen("{}", &crate::util::fmt_num3(h), 1)
+            .replacen("{}", &config.dpi.to_string(), 1)
+            .replacen("{}", &size_str, 1),
+        (None, None) => size_str,
     };
     let fmt_str = match config.format {
         ImageFormat::WebP if config.lossless => m.fmt_webp_lossless.to_string(),
@@ -3054,11 +3300,11 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
     }
 }
 
-fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<crate::pdf::PdfPage> {
+fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
     let (raw, file_permit) = read_input(&entry.file)?;
 
     if let Some(page) = passthrough_jpeg_pdf(&raw, config) {
-        return Ok(page);
+        return Ok((page, None));
     }
 
     let svg = if looks_like_svg(&raw) {
@@ -3072,13 +3318,15 @@ fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<crate::pdf:
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
             if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
                 apply_vector_bg(&mut vp, config);
-                return Ok(crate::pdf::PdfPage::Vector(vp));
+                let mut page = crate::pdf::PdfPage::Vector(vp);
+                page.apply_print_page(config);
+                return Ok((page, None));
             }
         }
     }
 
-    let decoded = run_pipeline(&raw, config, None, svg.as_ref(), svg_render, Some(&file_permit))?;
-    crate::pdf::make_page(&decoded.img, config)
+    let (decoded, upscale) = run_pipeline(&raw, config, None, svg.as_ref(), svg_render, Some(&file_permit))?;
+    Ok((crate::pdf::make_page(&decoded.img, config)?, upscale))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3155,7 +3403,7 @@ fn merge_group_to_pdf(
                         }
 
                         match &res {
-                            Ok(page) => {
+                            Ok((page, note)) => {
                                 let out_size = page.size_hint() as u64;
                                 let pct = (out_size as f64 / in_size as f64) * 100.0;
                                 let remark = if pct < 20.0 { m.remark_great }
@@ -3190,6 +3438,18 @@ fn merge_group_to_pdf(
                                     Some(pb) => pb.println(line),
                                     None => eprintln!("{}", line),
                                 }
+                                if let Some(note) = note {
+                                    let text = msg().note_upscale
+                                        .replacen("{}", &note.w0.to_string(), 1)
+                                        .replacen("{}", &note.h0.to_string(), 1)
+                                        .replacen("{}", &note.tw.to_string(), 1)
+                                        .replacen("{}", &note.th.to_string(), 1);
+                                    let line = format!("  {}  {}", name, text);
+                                    match pb {
+                                        Some(pb) => pb.println(line),
+                                        None => eprintln!("{}", line),
+                                    }
+                                }
                                 stat_in.fetch_add(in_size, Ordering::Relaxed);
                             }
                             Err(_) => {
@@ -3211,12 +3471,12 @@ fn merge_group_to_pdf(
             drop(tx);
         });
 
-        let mut results: Vec<(usize, Result<crate::pdf::PdfPage, String>)> = rx.into_iter().collect();
+        let mut results: Vec<(usize, PdfTaskResult)> = rx.into_iter().collect();
         results.sort_by_key(|(i, _)| *i);
 
         for (idx, res) in results {
             match res {
-                Ok(page) => {
+                Ok((page, _)) => {
                     if let Err(e) = sink.write_page(&page, written) {
                         drop(sink);
                         let _ = fs::remove_file(&tmp);
@@ -3481,3 +3741,169 @@ mod cli_tests {
         assert_eq!(super::fill_braces("no slots", &["a".to_string()]), "no slots");
     }
 }
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+
+    #[test]
+    fn cm_to_px_matches_the_default_dpi() {
+        assert_eq!(cm_to_px(20.0, 300), 2362);
+        assert_eq!(cm_to_px(30.0, 300), 3543);
+        assert_eq!(cm_to_px(10.0, 150), 591);
+        assert_eq!(cm_to_px(0.0, 300), 1);
+    }
+
+    #[test]
+    fn resolve_print_builds_dimensions_from_two_sides() {
+        let mut c = config_default();
+        c.print_w_cm = Some(20.0);
+        c.print_h_cm = Some(20.0);
+        resolve_print(&mut c).unwrap();
+        match c.target_size {
+            Some(Size::Dimensions(w, h)) => {
+                assert_eq!(w, 2362);
+                assert_eq!(h, 2362);
+            }
+            _ => panic!("expected Dimensions"),
+        }
+    }
+
+    #[test]
+    fn resolve_print_keeps_one_side_proportional() {
+        let mut c = config_default();
+        c.print_w_cm = Some(10.0);
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Width(w)) if w == 1181));
+
+        let mut c = config_default();
+        c.print_h_cm = Some(15.0);
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Height(h)) if h == 1772));
+    }
+
+    #[test]
+    fn size_argument_accepts_cm_tokens_for_both_sides() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w20cm_h10cm").unwrap());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Dimensions(2362, 1181))));
+    }
+
+    #[test]
+    fn size_argument_keeps_pixel_tokens() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w800").unwrap());
+        assert!(matches!(c.target_size, Some(Size::Width(800))));
+        assert!(c.print_w_cm.is_none());
+    }
+
+    #[test]
+    fn size_argument_accepts_fractional_centimetres() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w29.7cm").unwrap());
+        assert_eq!(c.print_w_cm, Some(29.7));
+    }
+
+    #[test]
+    fn size_argument_overrides_a_pixel_size_from_the_exe_name() {
+        let mut c = config_default();
+        c.target_size = Some(Size::Width(800));
+        assert!(apply_size_spec(&mut c, "w20cm").unwrap());
+        assert!(c.target_size.is_none());
+        assert_eq!(c.print_w_cm, Some(20.0));
+    }
+
+    #[test]
+    fn size_argument_keeps_the_long_edge_token() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "l800").unwrap());
+        assert!(matches!(c.target_size, Some(Size::LongEdge(800))));
+    }
+
+    #[test]
+    fn size_argument_rejects_non_size_words() {
+        let mut c = config_default();
+        assert!(!apply_size_spec(&mut c, "w20cm_png").unwrap());
+        assert!(!apply_size_spec(&mut c, "merge").unwrap());
+        assert!(!apply_size_spec(&mut c, "800_bw").unwrap());
+        assert!(c.print_w_cm.is_none());
+        assert!(matches!(c.format, ImageFormat::Jpeg));
+        assert!(c.target_size.is_none());
+    }
+
+    #[test]
+    fn size_argument_rejects_mixing_pixels_and_centimetres() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w20cm_800").is_err());
+        assert!(apply_size_spec(&mut c, "w800_h10cm").is_err());
+    }
+
+    #[test]
+    fn size_argument_combines_width_and_height_into_a_cover_crop() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w800_h600").unwrap());
+        assert!(matches!(c.target_size, Some(Size::Dimensions(800, 600))));
+    }
+
+    #[test]
+    fn size_argument_rejects_a_dimension_after_one_side() {
+        let mut c = config_default();
+        assert!(!apply_size_spec(&mut c, "w800_100x200").unwrap());
+        assert!(!apply_size_spec(&mut c, "h600_100x200").unwrap());
+    }
+
+    #[test]
+    fn size_argument_rejects_duplicate_centimetres() {
+        let mut c = config_default();
+        assert!(!apply_size_spec(&mut c, "w20cm_w30cm").unwrap());
+        assert!(!apply_size_spec(&mut c, "h10cm_h20cm").unwrap());
+    }
+
+    #[test]
+    fn size_argument_splits_glued_size_tokens() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w800h600").unwrap());
+        assert!(matches!(c.target_size, Some(Size::Dimensions(800, 600))));
+
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w20cmh10cm").unwrap());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+
+        let mut c = config_default();
+        assert!(!apply_size_spec(&mut c, "w20cmpng").unwrap());
+    }
+
+    #[test]
+    fn size_argument_accepts_uppercase_glued_tokens() {
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "W800H600").unwrap());
+        assert!(matches!(c.target_size, Some(Size::Dimensions(800, 600))));
+    }
+
+    #[test]
+    fn size_argument_overrides_a_print_size_from_the_exe_name() {
+        let mut c = config_default();
+        c.print_w_cm = Some(20.0);
+        c.target_size = Some(Size::Width(2362));
+        assert!(apply_size_spec(&mut c, "800").unwrap());
+        assert!(matches!(c.target_size, Some(Size::LongEdge(800))));
+        assert!(c.print_w_cm.is_none());
+    }
+
+    #[test]
+    fn resolve_print_is_idempotent_and_follows_dpi() {
+        let mut c = config_default();
+        c.print_w_cm = Some(20.0);
+        resolve_print(&mut c).unwrap();
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Width(2362))));
+        c.dpi = 150;
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Width(1181))));
+    }
+}
+

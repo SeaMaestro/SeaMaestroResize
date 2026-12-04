@@ -50,18 +50,38 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
     }
 
     if let Some(rest) = t.strip_prefix('w') {
+        if let Some(num) = rest.strip_suffix("cm") {
+            if let Some(cm) = parse_cm(num) {
+                config.print_w_cm = Some(cm);
+                return true;
+            }
+            return false;
+        }
         if let Ok(w) = rest.parse::<u32>() {
             if w > 0 {
-                config.target_size = Some(Size::Width(w));
+                config.target_size = Some(match config.target_size.take() {
+                    Some(Size::Height(h)) => Size::Dimensions(w, h),
+                    _ => Size::Width(w),
+                });
                 return true;
             }
         }
     }
 
     if let Some(rest) = t.strip_prefix('h') {
+        if let Some(num) = rest.strip_suffix("cm") {
+            if let Some(cm) = parse_cm(num) {
+                config.print_h_cm = Some(cm);
+                return true;
+            }
+            return false;
+        }
         if let Ok(h) = rest.parse::<u32>() {
             if h > 0 {
-                config.target_size = Some(Size::Height(h));
+                config.target_size = Some(match config.target_size.take() {
+                    Some(Size::Width(w)) => Size::Dimensions(w, h),
+                    _ => Size::Height(h),
+                });
                 return true;
             }
         }
@@ -108,6 +128,16 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
                 return true;
             }
         }
+    }
+
+    if let Some(rest) = t.strip_prefix("dpi") {
+        if let Ok(d) = rest.parse::<u32>() {
+            if (1..=10000).contains(&d) {
+                config.dpi = d;
+                return true;
+            }
+        }
+        return false;
     }
 
     if let Ok(n) = t.parse::<u32>() {
@@ -206,16 +236,10 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
 }
 
 impl Config {
-    pub(crate) fn from_exe_name() -> Result<Self> {
-        let exe_path = env::current_exe()?;
-        let stem = exe_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
-
+    pub(crate) fn from_stem(stem: &str) -> Result<Self> {
         let mut config = crate::config_default();
 
-        let tokens = stem_tokens(&stem);
+        let tokens = stem_tokens(stem);
 
         let mut ignored: Vec<String> = Vec::new();
         for token in &tokens {
@@ -231,14 +255,44 @@ impl Config {
             *guard = ignored;
         }
 
+        if (config.print_w_cm.is_some() || config.print_h_cm.is_some())
+            && config.target_size.is_some()
+        {
+            anyhow::bail!("{}", crate::msg().err_print_with_size);
+        }
+        crate::resolve_print(&mut config)?;
         Ok(config)
+    }
+
+    pub(crate) fn from_exe_name() -> Result<Self> {
+        let exe_path = env::current_exe()?;
+        let stem = exe_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        Self::from_stem(&stem)
     }
 }
 
 fn stem_tokens(stem: &str) -> Vec<String> {
-    let cleaned: String = stem
-        .chars()
-        .map(|c| if "_-.,; ".contains(c) { ' ' } else { c })
+    let chars: Vec<char> = stem.chars().collect();
+    let cleaned: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if c == '.'
+                && i > 0
+                && i + 1 < chars.len()
+                && chars[i - 1].is_ascii_digit()
+                && chars[i + 1].is_ascii_digit()
+            {
+                '.'
+            } else if "_-.,; ".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
 
     cleaned
@@ -261,6 +315,26 @@ pub(crate) fn apply_cut_format_default(config: &mut Config) {
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_default();
     cut_format_default(config, names_format(&stem_tokens(&stem)));
+}
+
+pub(crate) fn lang_from_glued_stem(stem: &str) -> Option<Lang> {
+    for token in stem_tokens(stem) {
+        let mut rest = token.as_str();
+        while !rest.is_empty() {
+            let Some((matched, next)) = try_match_at_start(rest) else {
+                break;
+            };
+            if let Some(lang) = Lang::from_code(matched) {
+                let glued_ok = next.is_empty()
+                    || next.starts_with(|c: char| c.is_ascii_digit() || "wWhHlLqQ".contains(c));
+                if glued_ok {
+                    return Some(lang);
+                }
+            }
+            rest = next;
+        }
+    }
+    None
 }
 
 fn cut_format_default(config: &mut Config, format_named: bool) {
@@ -291,7 +365,33 @@ fn names_format(tokens: &[String]) -> bool {
     false
 }
 
-fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
+pub(crate) const MIN_PRINT_CM: f64 = 0.1;
+pub(crate) const MAX_PRINT_CM: f64 = 1000.0;
+
+pub(crate) fn parse_cm(num: &str) -> Option<f64> {
+    let mut parts = num.split('.');
+    let int = parts.next()?;
+    let frac = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if int.is_empty() || int.len() > 5 || !int.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(f) = frac {
+        if f.is_empty() || f.len() > 3 || !f.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let v: f64 = num.parse().ok()?;
+    if (MIN_PRINT_CM..=MAX_PRINT_CM).contains(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
     let mut scratch = config.clone();
     if !apply_parts(&mut scratch, token) {
         return false;
@@ -327,18 +427,47 @@ fn apply_parts(config: &mut Config, token: &str) -> bool {
 }
 
 static Q_RE: OnceLock<Regex> = OnceLock::new();
+static CM_RE: OnceLock<Regex> = OnceLock::new();
+static W_BARE_RE: OnceLock<Regex> = OnceLock::new();
+static L_RE: OnceLock<Regex> = OnceLock::new();
+static DPI_RE: OnceLock<Regex> = OnceLock::new();
+static THREADS_RE: OnceLock<Regex> = OnceLock::new();
+static BG_RE: OnceLock<Regex> = OnceLock::new();
 static PCT_RE: OnceLock<Regex> = OnceLock::new();
 static DIMS_RE: OnceLock<Regex> = OnceLock::new();
 static BARE_RE: OnceLock<Regex> = OnceLock::new();
 
+fn get_cm_re() -> &'static Regex {
+    CM_RE.get_or_init(|| Regex::new(r"(?i)^[wh]\d{1,5}(?:\.\d{1,3})?cm").unwrap())
+}
 fn get_q_re() -> &'static Regex {
-    Q_RE.get_or_init(|| Regex::new(r"^q(\d{1,3})").unwrap())
+    Q_RE.get_or_init(|| Regex::new(r"(?i)^q(\d{1,3})").unwrap())
 }
 fn get_pct_re() -> &'static Regex {
-    PCT_RE.get_or_init(|| Regex::new(r"^(\d{1,3})(?:pct|p|%)").unwrap())
+    PCT_RE.get_or_init(|| Regex::new(r"(?i)^(\d{1,3})(?:pct|p|%)").unwrap())
 }
 fn get_dims_re() -> &'static Regex {
-    DIMS_RE.get_or_init(|| Regex::new(r"^(\d{1,5})x(\d{1,5})").unwrap())
+    DIMS_RE.get_or_init(|| Regex::new(r"(?i)^(\d{1,5})x(\d{1,5})").unwrap())
+}
+fn get_w_bare_re() -> &'static Regex {
+    W_BARE_RE.get_or_init(|| Regex::new(r"^(\d{1,5})").unwrap())
+}
+fn get_l_re() -> &'static Regex {
+    L_RE.get_or_init(|| Regex::new(r"(?i)^l\d{1,5}").unwrap())
+}
+fn get_dpi_re() -> &'static Regex {
+    DPI_RE.get_or_init(|| Regex::new(r"(?i)^dpi\d{1,5}").unwrap())
+}
+fn get_threads_re() -> &'static Regex {
+    THREADS_RE.get_or_init(|| Regex::new(r"(?i)^threads\d{1,3}").unwrap())
+}
+fn get_bg_re() -> &'static Regex {
+    BG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^bg(?:white|black|red|green|blue|yellow|cyan|magenta|gray|grey|none|transparent|#[0-9a-f]{6})",
+        )
+        .unwrap()
+    })
 }
 fn get_bare_re() -> &'static Regex {
     BARE_RE.get_or_init(|| Regex::new(r"^(\d{2,4})").unwrap())
@@ -356,9 +485,14 @@ const LANG_KEYWORDS_ORDERED: &[&str] = &[
     "de", "ru", "uk", "ua", "es", "fr", "el", "gr", "en", "tl",
 ];
 
-fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
     if s.is_empty() {
         return None;
+    }
+
+    if let Some(cap) = get_cm_re().captures(s) {
+        let m = cap.get(0).unwrap();
+        return Some((&s[..m.end()], &s[m.end()..]));
     }
 
     if let Some(cap) = get_pct_re().captures(s) {
@@ -376,17 +510,37 @@ fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
         return Some((&s[..m.end()], &s[m.end()..]));
     }
 
+    if let Some(cap) = get_l_re().captures(s) {
+        let m = cap.get(0).unwrap();
+        return Some((&s[..m.end()], &s[m.end()..]));
+    }
+
+    if let Some(cap) = get_dpi_re().captures(s) {
+        let m = cap.get(0).unwrap();
+        return Some((&s[..m.end()], &s[m.end()..]));
+    }
+
+    if let Some(cap) = get_threads_re().captures(s) {
+        let m = cap.get(0).unwrap();
+        return Some((&s[..m.end()], &s[m.end()..]));
+    }
+
+    if let Some(cap) = get_bg_re().captures(s) {
+        let m = cap.get(0).unwrap();
+        return Some((&s[..m.end()], &s[m.end()..]));
+    }
+
     let lower = s.to_lowercase();
 
-    if let Some(rest) = s.strip_prefix('w') {
-        if let Some(cap) = get_bare_re().captures(rest) {
+    if let Some(rest) = s.strip_prefix('w').or_else(|| s.strip_prefix('W')) {
+        if let Some(cap) = get_w_bare_re().captures(rest) {
             let m = cap.get(0).unwrap();
             return Some((&s[..1 + m.end()], &s[1 + m.end()..]));
         }
     }
 
-    if let Some(rest) = s.strip_prefix('h') {
-        if let Some(cap) = get_bare_re().captures(rest) {
+    if let Some(rest) = s.strip_prefix('h').or_else(|| s.strip_prefix('H')) {
+        if let Some(cap) = get_w_bare_re().captures(rest) {
             let m = cap.get(0).unwrap();
             return Some((&s[..1 + m.end()], &s[1 + m.end()..]));
         }
@@ -446,6 +600,9 @@ mod tests {
 
             bg_color: None,
             preview_dir: None,
+            dpi: 300,
+            print_w_cm: None,
+            print_h_cm: None,
         }
     }
 
@@ -553,5 +710,127 @@ mod tests {
         k.cut = false;
         cut_format_default(&mut k, false);
         assert!(matches!(k.format, ImageFormat::Jpeg));
+    }
+
+    #[test]
+    fn exe_token_w20_is_still_pixels() {
+        let mut c = config();
+        assert!(try_apply_single(&mut c, "w20"));
+        assert!(matches!(c.target_size, Some(Size::Width(20))));
+        assert!(c.print_w_cm.is_none());
+    }
+
+    #[test]
+    fn exe_token_with_cm_sets_print_size() {
+        let mut c = config();
+        assert!(try_apply_single(&mut c, "w20cm"));
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert!(c.target_size.is_none());
+
+        let mut c = config();
+        assert!(try_apply_single(&mut c, "H15CM"));
+        assert_eq!(c.print_h_cm, Some(15.0));
+        assert!(c.target_size.is_none());
+    }
+
+    #[test]
+    fn exe_tokens_both_sides_resolve_to_dimensions() {
+        let mut c = config();
+        assert!(try_apply_single(&mut c, "w20cm"));
+        assert!(try_apply_single(&mut c, "h10cm"));
+        crate::resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Dimensions(2362, 1181))));
+    }
+
+    #[test]
+    fn fractional_centimetres_survive_the_stem_split() {
+        assert_eq!(
+            stem_tokens("SeaMaestro_w29.7cm_h21cm"),
+            vec!["w29.7cm".to_string(), "h21cm".to_string()]
+        );
+    }
+
+    #[test]
+    fn glued_cm_tokens_decompose() {
+        assert_eq!(try_match_at_start("w20cmh10cm"), Some(("w20cm", "h10cm")));
+        let mut c = config();
+        assert!(decompose_and_apply(&mut c, "w20cmh10cm"));
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+    }
+
+    #[test]
+    fn width_and_height_tokens_combine_into_cover_crop() {
+        let mut c = config();
+        assert!(try_apply_single(&mut c, "w300"));
+        assert!(try_apply_single(&mut c, "h300"));
+        assert!(matches!(c.target_size, Some(Size::Dimensions(300, 300))));
+    }
+
+    #[test]
+    fn from_stem_builds_the_config_and_rejects_mixed_sizes() {
+        let c = Config::from_stem("SeaMaestro_q80_w800_png_bw").expect("valid stem");
+        assert_eq!(c.quality, 80);
+        assert!(matches!(c.target_size, Some(Size::Width(800))));
+        assert!(matches!(c.format, ImageFormat::Png));
+        assert!(c.grayscale);
+        assert!(Config::from_stem("SeaMaestro_w800_h10cm").is_err());
+
+        let c = Config::from_stem("SeaMaestro_w20cm_dpi150").expect("print stem");
+        assert_eq!(c.dpi, 150);
+        assert_eq!(c.print_w_cm, Some(20.0));
+    }
+
+    #[test]
+    fn centimetres_have_sane_bounds() {
+        assert_eq!(parse_cm("20"), Some(20.0));
+        assert_eq!(parse_cm("29.7"), Some(29.7));
+        assert_eq!(parse_cm("0.09"), None);
+        assert_eq!(parse_cm("0.1"), Some(0.1));
+        assert_eq!(parse_cm("1e-5"), None);
+        assert_eq!(parse_cm("1000.1"), None);
+        assert_eq!(parse_cm(".5"), None);
+        assert_eq!(parse_cm("20."), None);
+        assert_eq!(parse_cm("2.543"), Some(2.543));
+        assert_eq!(parse_cm("2.5432"), None);
+    }
+
+    #[test]
+    fn dpi_token_is_parsed_and_bounded() {
+        let mut c = config();
+        assert!(try_apply_single(&mut c, "dpi150"));
+        assert_eq!(c.dpi, 150);
+        assert!(!try_apply_single(&mut c, "dpi0"));
+        assert!(!try_apply_single(&mut c, "dpi10001"));
+    }
+
+    #[test]
+    fn glued_units_are_matched_at_the_start() {
+        assert_eq!(try_match_at_start("l800jpg"), Some(("l800", "jpg")));
+        assert_eq!(try_match_at_start("dpi150png"), Some(("dpi150", "png")));
+        assert_eq!(try_match_at_start("w8jpg"), Some(("w8", "jpg")));
+        assert_eq!(try_match_at_start("w10000jpg"), Some(("w10000", "jpg")));
+        assert_eq!(try_match_at_start("threads4png"), Some(("threads4", "png")));
+        assert_eq!(try_match_at_start("bgwhitepng"), Some(("bgwhite", "png")));
+    }
+
+    #[test]
+    fn glued_language_prefix_is_detected_even_when_the_name_is_invalid() {
+        assert_eq!(lang_from_glued_stem("SeaMaestro_ruw800h10cm"), Some(Lang::Ru));
+        assert_eq!(lang_from_glued_stem("SeaMaestro_de1920jpgq85"), Some(Lang::De));
+        assert_eq!(lang_from_glued_stem("SeaMaestro_w800"), None);
+    }
+
+    #[test]
+    fn gray_is_not_mistaken_for_greek_in_a_glued_name() {
+        assert_eq!(lang_from_glued_stem("SeaMaestro_gray_w800_h10cm"), None);
+        assert_eq!(lang_from_glued_stem("SeaMaestro_green_w800_h10cm"), None);
+        assert_eq!(lang_from_glued_stem("SeaMaestro_w800h10cmru"), Some(Lang::Ru));
+    }
+
+    #[test]
+    fn glued_size_tokens_accept_uppercase_letters() {
+        assert_eq!(try_match_at_start("W800H600"), Some(("W800", "H600")));
+        assert_eq!(try_match_at_start("W20CMH10CM"), Some(("W20CM", "H10CM")));
     }
 }

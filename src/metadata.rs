@@ -64,6 +64,7 @@ pub(crate) fn encode_tiff(
     pixels: &[u8],
     channels: u8,
     icc: Option<&[u8]>,
+    dpi: Option<u32>,
 ) -> Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
     {
@@ -76,6 +77,7 @@ pub(crate) fn encode_tiff(
                 if let Some(profile) = icc.filter(|p| !p.is_empty()) {
                     image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
                 }
+                write_tiff_dpi(image.encoder(), dpi)?;
                 image.write_data(pixels)?;
             }
             3 => {
@@ -83,6 +85,7 @@ pub(crate) fn encode_tiff(
                 if let Some(profile) = icc.filter(|p| !p.is_empty()) {
                     image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
                 }
+                write_tiff_dpi(image.encoder(), dpi)?;
                 image.write_data(pixels)?;
             }
             4 => {
@@ -90,12 +93,26 @@ pub(crate) fn encode_tiff(
                 if let Some(profile) = icc.filter(|p| !p.is_empty()) {
                     image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
                 }
+                write_tiff_dpi(image.encoder(), dpi)?;
                 image.write_data(pixels)?;
             }
             _ => return Err(anyhow::anyhow!("unsupported TIFF channel count: {}", channels)),
         }
     }
     Ok(buf.into_inner())
+}
+
+fn write_tiff_dpi<W: std::io::Write + std::io::Seek, K: tiff::encoder::TiffKind>(
+    encoder: &mut tiff::encoder::DirectoryEncoder<'_, W, K>,
+    dpi: Option<u32>,
+) -> Result<()> {
+    if let Some(dpi) = dpi {
+        let n = dpi.max(1);
+        encoder.write_tag(tiff::tags::Tag::XResolution, tiff::encoder::Rational { n, d: 1 })?;
+        encoder.write_tag(tiff::tags::Tag::YResolution, tiff::encoder::Rational { n, d: 1 })?;
+        encoder.write_tag(tiff::tags::Tag::ResolutionUnit, tiff::tags::ResolutionUnit::Inch)?;
+    }
+    Ok(())
 }
 
 fn write16(b: &mut [u8], off: usize, v: u16, little: bool) {
@@ -112,7 +129,7 @@ fn write32(b: &mut [u8], off: usize, v: u32, little: bool) {
     }
 }
 
-pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
+pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32, dpi: Option<u32>) -> Option<Vec<u8>> {
     let little = match blob.get(..2) {
         Some(b) if b == b"II" => true,
         Some(b) if b == b"MM" => false,
@@ -137,6 +154,30 @@ pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8
                     return None;
                 }
                 write16(&mut blob, e + 8, 1, little);
+            }
+            0x011A | 0x011B => {
+                if let Some(dpi) = dpi {
+                    if read16(&blob, e + 2, little)? == 5 && read32(&blob, e + 4, little)? == 1 {
+                        let off = read32(&blob, e + 8, little)? as usize;
+                        if off.checked_add(8)? <= blob.len() {
+                            write32(&mut blob, off, dpi, little);
+                            write32(&mut blob, off + 4, 1, little);
+                        }
+                    }
+                }
+            }
+            0x0128 => {
+                if dpi.is_some() {
+                    let typ = read16(&blob, e + 2, little)?;
+                    let count = read32(&blob, e + 4, little)?;
+                    if count == 1 {
+                        match typ {
+                            3 => write16(&mut blob, e + 8, 2, little),
+                            4 => write32(&mut blob, e + 8, 2, little),
+                            _ => {}
+                        }
+                    }
+                }
             }
             0x8769 => {
                 if read16(&blob, e + 2, little)? == 4 && read32(&blob, e + 4, little)? == 1 {
@@ -181,4 +222,52 @@ pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8
         }
     }
     Some(blob)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_exif;
+
+    fn exif_with_resolution(num: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"II\x2a\x00");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&0x011Au16.to_le_bytes());
+        b.extend_from_slice(&5u16.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&50u32.to_le_bytes());
+        b.extend_from_slice(&0x011Bu16.to_le_bytes());
+        b.extend_from_slice(&5u16.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&58u32.to_le_bytes());
+        b.extend_from_slice(&0x0128u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[3, 0, 0, 0]);
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&num.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&num.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn print_dpi_rewrites_the_exif_resolution() {
+        let out = normalize_exif(exif_with_resolution(72), 4, 4, Some(300)).expect("exif");
+        assert_eq!(crate::util::read32(&out, 50, true), Some(300));
+        assert_eq!(crate::util::read32(&out, 54, true), Some(1));
+        assert_eq!(crate::util::read32(&out, 58, true), Some(300));
+        assert_eq!(crate::util::read32(&out, 62, true), Some(1));
+        assert_eq!(crate::util::read16(&out, 42, true), Some(2));
+    }
+
+    #[test]
+    fn exif_resolution_is_untouched_without_a_print_dpi() {
+        let out = normalize_exif(exif_with_resolution(72), 4, 4, None).expect("exif");
+        assert_eq!(crate::util::read32(&out, 50, true), Some(72));
+        assert_eq!(crate::util::read32(&out, 58, true), Some(72));
+        assert_eq!(crate::util::read16(&out, 42, true), Some(3));
+    }
 }
