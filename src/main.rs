@@ -461,6 +461,7 @@ enum Size {
     Width(u32),
     Height(u32),
     LongEdge(u32),
+    MaxLongEdge(u32),
     Dimensions(u32, u32),
     Percent(f64),
 }
@@ -1761,6 +1762,11 @@ fn process_files(entries: &[InputEntry], config: &Config) {
         final_tasks.push((input.clone(), final_path));
     }
 
+    if let Some(max_bytes) = config.max_bytes {
+        process_files_with_max(&final_tasks, &output_base, config, max_bytes, max_workers, pb, start);
+        return;
+    }
+
     let task_idx = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let task_idx = &task_idx;
@@ -1938,6 +1944,1005 @@ fn process_files(entries: &[InputEntry], config: &Config) {
     }
 }
 
+// ── --max engine ──────────────────────────────────────────────
+
+#[derive(Clone)]
+struct StagedEntry {
+    input_path: PathBuf,
+    final_path: PathBuf,
+    staged_path: PathBuf,
+    in_bytes: u64,
+    out_bytes: u64,
+    out_w: u32,
+    out_h: u32,
+    current_quality: u8,
+    can_adjust_quality: bool,
+    can_resize: bool,
+    is_vector_pdf: bool,
+    upscale_note: Option<UpscaleNote>,
+    applied_cap: Option<u32>,
+}
+
+impl StagedEntry {
+    fn long_side(&self) -> u32 {
+        self.out_w.max(self.out_h)
+    }
+}
+
+#[derive(Clone)]
+enum TaskOutcome {
+    Ok(StagedEntry),
+    Err(String),
+}
+
+#[derive(Clone)]
+struct CandidateSet {
+    entries: Vec<TaskOutcome>,
+    out_total: u64,
+    applied_quality: Option<u8>,
+    applied_cap: Option<u32>,
+}
+
+struct MaxEngineResult {
+    entries: Vec<TaskOutcome>,
+    ok_count: usize,
+    error_count: usize,
+    in_total: u64,
+    out_total: u64,
+    max_bytes: u64,
+    limit_met: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    passes: usize,
+    applied_quality: Option<u8>,
+    applied_cap: Option<u32>,
+}
+
+fn capped_target_size(base: Option<&Size>, cap_long_side: u32) -> Option<Size> {
+    match base {
+        Some(Size::Dimensions(tw, th)) => {
+            let (w, h) = max_size::cap_dimensions(*tw, *th, cap_long_side);
+            Some(Size::Dimensions(w, h))
+        }
+        _ => Some(Size::MaxLongEdge(cap_long_side)),
+    }
+}
+
+fn finalize_staged_file(staged: &Path, final_path: &Path) -> Result<()> {
+    ensure_dir(final_path)?;
+    let src = fs_path(staged);
+    let dst = fs_path(final_path);
+    match fs::rename(&src, &dst) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            let cross_device = err.raw_os_error() == Some(17); // ERROR_NOT_SAME_DEVICE
+            #[cfg(not(windows))]
+            let cross_device = err.raw_os_error() == Some(libc::EXDEV);
+            if cross_device {
+                let tmp = temp_path(&dst);
+                if let Err(e) = fs::copy(&src, &tmp) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                if let Err(e) = fs::rename(&tmp, &dst) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                let _ = fs::remove_file(&src);
+                Ok(())
+            } else {
+                Err(err.into())
+            }
+        }
+    }
+}
+
+fn process_image_staged(
+    input: &Path,
+    final_path: &Path,
+    staged_path: &Path,
+    config: &Config,
+    applied_cap: Option<u32>,
+) -> Result<StagedEntry> {
+    if same_path(final_path, input) {
+        anyhow::bail!("{}", msg().err_overwrite.replacen("{}", &input.display().to_string(), 1));
+    }
+    if fs_path(final_path).is_dir() {
+        anyhow::bail!("{}", msg().err_output_is_dir.replacen("{}", &final_path.display().to_string(), 1));
+    }
+    let in_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let (raw, file_permit) = read_input(input)?;
+
+    let svg = if looks_like_svg(&raw) {
+        Some(parse_svg(&raw, Some(input))?)
+    } else {
+        None
+    };
+    let svg_render = svg
+        .as_ref()
+        .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
+
+    if !config.sharpen
+        && !config.scan
+        && !config.crop
+        && !config.cut
+        && matches!(config.format, ImageFormat::Pdf)
+    {
+        if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
+            if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
+                apply_vector_bg(&mut vp, config);
+                ensure_dir(staged_path)?;
+                let mut page = crate::pdf::PdfPage::Vector(vp);
+                page.apply_print_page(config);
+                let bytes = crate::pdf::page_pdf(page)?;
+                let out_bytes = bytes.len() as u64;
+                atomic_write(staged_path, &bytes)?;
+                return Ok(StagedEntry {
+                    input_path: input.to_path_buf(),
+                    final_path: final_path.to_path_buf(),
+                    staged_path: staged_path.to_path_buf(),
+                    in_bytes,
+                    out_bytes,
+                    out_w: tw,
+                    out_h: th,
+                    current_quality: config.quality,
+                    can_adjust_quality: false,
+                    can_resize: false,
+                    is_vector_pdf: true,
+                    upscale_note: None,
+                    applied_cap: None,
+                });
+            }
+        }
+    }
+
+    let (decoded, upscale) =
+        run_pipeline(&raw, config, Some(input), svg.as_ref(), svg_render, Some(&file_permit))?;
+    let out_w = decoded.img.width();
+    let out_h = decoded.img.height();
+    let exif = if config.keep_exif { decoded.exif.as_deref() } else { None };
+    let bytes = encode_to_vec(&decoded.img, config, decoded.icc.as_deref(), exif)?;
+    let out_bytes = bytes.len() as u64;
+    ensure_dir(staged_path)?;
+    atomic_write(staged_path, &bytes)?;
+
+    Ok(StagedEntry {
+        input_path: input.to_path_buf(),
+        final_path: final_path.to_path_buf(),
+        staged_path: staged_path.to_path_buf(),
+        in_bytes,
+        out_bytes,
+        out_w,
+        out_h,
+        current_quality: config.quality,
+        can_adjust_quality: max_size::quality_adjustment_allowed(config, false),
+        can_resize: true,
+        is_vector_pdf: false,
+        upscale_note: upscale,
+        applied_cap,
+    })
+}
+
+fn staged_file_path(staging_dir: &Path, pass_id: usize, task_idx: usize, ext: &str) -> PathBuf {
+    staging_dir.join(format!("p{}_{}.{}", pass_id, task_idx, ext))
+}
+
+fn sum_staged_bytes(entries: &[TaskOutcome]) -> u64 {
+    entries
+        .iter()
+        .filter_map(|o| match o {
+            TaskOutcome::Ok(e) => Some(e.out_bytes),
+            TaskOutcome::Err(_) => None,
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+fn reencode_subset(
+    base: &CandidateSet,
+    pass_id: usize,
+    staging_dir: &Path,
+    ext: &str,
+    plan: &[(usize, Config, Option<u32>)],
+    max_workers: usize,
+    pb: &Option<ProgressBar>,
+) -> CandidateSet {
+    if plan.is_empty() {
+        return base.clone();
+    }
+    set_avif_threads(plan.len(), max_workers);
+    if let Some(ref pb) = pb {
+        pb.set_length(plan.len() as u64);
+        pb.set_position(0);
+    }
+    let next_idx = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let next_idx = &next_idx;
+    let workers = max_workers.min(plan.len()).max(1);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            s.spawn(move || loop {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                if i >= plan.len() {
+                    break;
+                }
+                let (task_idx, ref file_cfg, applied_cap) = plan[i];
+                if let TaskOutcome::Ok(ref prev) = base.entries[task_idx] {
+                    let staged_path = staged_file_path(staging_dir, pass_id, task_idx, ext);
+                    let res = run_safely(|| {
+                        process_image_staged(
+                            &prev.input_path,
+                            &prev.final_path,
+                            &staged_path,
+                            file_cfg,
+                            applied_cap,
+                        )
+                    });
+                    if let Some(ref pb) = pb {
+                        pb.inc(1);
+                    }
+                    let _ = tx.send((task_idx, res));
+                }
+            });
+        }
+        drop(tx);
+    });
+
+    let mut entries = base.entries.clone();
+    for (task_idx, res) in rx {
+        if let Ok(entry) = res {
+            entries[task_idx] = TaskOutcome::Ok(entry);
+        }
+    }
+    let out_total = sum_staged_bytes(&entries);
+    CandidateSet {
+        entries,
+        out_total,
+        applied_quality: base.applied_quality,
+        applied_cap: base.applied_cap,
+    }
+}
+
+fn is_better_reduction(cand: &CandidateSet, best: &CandidateSet, max_bytes: u64) -> bool {
+    let cand_fits = cand.out_total <= max_bytes;
+    let best_fits = best.out_total <= max_bytes;
+    match (cand_fits, best_fits) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => cand.out_total < best.out_total,
+    }
+}
+
+fn run_max_engine(
+    final_tasks: &[(PathBuf, PathBuf)],
+    staging_dir: &Path,
+    config: &Config,
+    max_bytes: u64,
+    max_workers: usize,
+    pb: &Option<ProgressBar>,
+) -> MaxEngineResult {
+    let ext = config.format.extension();
+    let total = final_tasks.len();
+
+    // ── Stage 1 (Pass 0): normal parallel pass into staging ────
+    set_avif_threads(total, max_workers);
+    if let Some(ref pb) = pb {
+        pb.set_length(total as u64);
+        pb.set_position(0);
+    }
+    let task_idx = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task_idx = &task_idx;
+    let workers = max_workers.min(total).max(1);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            s.spawn(move || loop {
+                let idx = task_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let (input, final_path) = &final_tasks[idx];
+                let staged_path = staged_file_path(staging_dir, 0, idx, ext);
+                let res = run_safely(|| {
+                    process_image_staged(input, final_path, &staged_path, config, None)
+                })
+                .map_err(|e| format!("{}", e));
+                if let Some(ref pb) = pb {
+                    pb.inc(1);
+                }
+                let _ = tx.send((idx, res));
+            });
+        }
+        drop(tx);
+    });
+
+    let mut pass0_raw: Vec<(usize, Result<StagedEntry, String>)> = rx.into_iter().collect();
+    pass0_raw.sort_by_key(|(idx, _)| *idx);
+    let entries0: Vec<TaskOutcome> = pass0_raw
+        .into_iter()
+        .map(|(_, r)| match r {
+            Ok(e) => TaskOutcome::Ok(e),
+            Err(err) => TaskOutcome::Err(err),
+        })
+        .collect();
+    let out_total_0 = sum_staged_bytes(&entries0);
+    let ok_count_0 = entries0.iter().filter(|o| matches!(o, TaskOutcome::Ok(_))).count();
+
+    let mut best = CandidateSet {
+        entries: entries0,
+        out_total: out_total_0,
+        applied_quality: None,
+        applied_cap: None,
+    };
+    let mut current = best.clone();
+    let mut passes = 1usize;
+
+    // ── Stage 4: adaptive quality reduction + fast jump ────────
+    let mut fast_jump_to_floor: Option<u8> = None;
+
+    if ok_count_0 > 0 && best.out_total > max_bytes {
+        if let Some(floor) = max_size::quality_floor(config.format) {
+            let adj_bytes_0: u64 = current
+                .entries
+                .iter()
+                .filter_map(|o| match o {
+                    TaskOutcome::Ok(e) if e.can_adjust_quality && e.current_quality > floor => {
+                        Some(e.out_bytes)
+                    }
+                    _ => None,
+                })
+                .fold(0u64, u64::saturating_add);
+            let fixed_q_0 = current.out_total.saturating_sub(adj_bytes_0);
+            let q0 = config.quality;
+
+            match max_size::plan_initial_quality_step(q0, floor, adj_bytes_0, fixed_q_0, max_bytes) {
+                max_size::QualityPlan::Skip => {}
+                max_size::QualityPlan::FastJumpToResize { floor } => {
+                    fast_jump_to_floor = Some(floor);
+                }
+                max_size::QualityPlan::TryQuality(q1) => {
+                    let plan1: Vec<(usize, Config, Option<u32>)> = current
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, o)| match o {
+                            TaskOutcome::Ok(e) if e.can_adjust_quality && e.current_quality > q1 => {
+                                let mut fc = config.clone();
+                                fc.quality = q1;
+                                Some((idx, fc, None))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+
+                    if !plan1.is_empty() {
+                        let mut cand1 = reencode_subset(
+                            &current,
+                            passes,
+                            staging_dir,
+                            ext,
+                            &plan1,
+                            max_workers,
+                            pb,
+                        );
+                        passes += 1;
+                        cand1.applied_quality = Some(q1);
+                        if is_better_reduction(&cand1, &best, max_bytes) {
+                            best = cand1.clone();
+                        }
+                        current = cand1;
+
+                        if current.out_total <= max_bytes {
+                            // Midpoint bounce-back if a jump to floor significantly underfilled.
+                            if q1 == floor {
+                                if let Some(q_mid) = max_size::plan_midpoint_quality(
+                                    q0,
+                                    floor,
+                                    current.out_total,
+                                    max_bytes,
+                                ) {
+                                    let plan_mid: Vec<(usize, Config, Option<u32>)> = current
+                                        .entries
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, o)| match o {
+                                            TaskOutcome::Ok(e)
+                                                if e.can_adjust_quality && e.current_quality != q_mid =>
+                                            {
+                                                let mut fc = config.clone();
+                                                fc.quality = q_mid;
+                                                Some((idx, fc, None))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    if !plan_mid.is_empty() {
+                                        let mut cand_mid = reencode_subset(
+                                            &current,
+                                            passes,
+                                            staging_dir,
+                                            ext,
+                                            &plan_mid,
+                                            max_workers,
+                                            pb,
+                                        );
+                                        passes += 1;
+                                        cand_mid.applied_quality = Some(q_mid);
+                                        if cand_mid.out_total <= max_bytes {
+                                            best = cand_mid;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if q1 > floor {
+                            // Attempt 2 in Stage 4 (at most 2 quality passes total).
+                            let adj_bytes_1: u64 = current
+                                .entries
+                                .iter()
+                                .filter_map(|o| match o {
+                                    TaskOutcome::Ok(e)
+                                        if e.can_adjust_quality && e.current_quality > floor =>
+                                    {
+                                        Some(e.out_bytes)
+                                    }
+                                    _ => None,
+                                })
+                                .fold(0u64, u64::saturating_add);
+                            let fixed_q_1 = current.out_total.saturating_sub(adj_bytes_1);
+                            match max_size::plan_second_quality_step(
+                                q0,
+                                adj_bytes_0,
+                                q1,
+                                adj_bytes_1,
+                                fixed_q_1,
+                                floor,
+                                max_bytes,
+                            ) {
+                                max_size::QualityPlan::Skip => {}
+                                max_size::QualityPlan::FastJumpToResize { floor } => {
+                                    fast_jump_to_floor = Some(floor);
+                                }
+                                max_size::QualityPlan::TryQuality(q2) => {
+                                    let plan2: Vec<(usize, Config, Option<u32>)> = current
+                                        .entries
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, o)| match o {
+                                            TaskOutcome::Ok(e)
+                                                if e.can_adjust_quality && e.current_quality > q2 =>
+                                            {
+                                                let mut fc = config.clone();
+                                                fc.quality = q2;
+                                                Some((idx, fc, None))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    if !plan2.is_empty() {
+                                        let mut cand2 = reencode_subset(
+                                            &current,
+                                            passes,
+                                            staging_dir,
+                                            ext,
+                                            &plan2,
+                                            max_workers,
+                                            pb,
+                                        );
+                                        passes += 1;
+                                        cand2.applied_quality = Some(q2);
+                                        if is_better_reduction(&cand2, &best, max_bytes) {
+                                            best = cand2.clone();
+                                        }
+                                        current = cand2;
+                                        if current.out_total > max_bytes && q2 > floor {
+                                            fast_jump_to_floor = Some(floor);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Stage 5: resolution capping (`cap_long_side`) ──────────
+    if ok_count_0 > 0 && best.out_total > max_bytes {
+        let size_items: Vec<max_size::SizeItem> = current
+            .entries
+            .iter()
+            .filter_map(|o| match o {
+                TaskOutcome::Ok(e) => {
+                    let q_factor = match fast_jump_to_floor {
+                        Some(fq) if e.can_adjust_quality && e.current_quality > fq => {
+                            max_size::estimate_quality_factor(config.format, e.current_quality, fq)
+                        }
+                        _ => 1.0,
+                    };
+                    Some(max_size::SizeItem {
+                        out_bytes: e.out_bytes,
+                        long_side: e.long_side(),
+                        can_resize: e.can_resize,
+                        quality_factor: q_factor,
+                    })
+                }
+                TaskOutcome::Err(_) => None,
+            })
+            .collect();
+
+        let cap1 = max_size::plan_cap_long_side(&size_items, max_bytes, max_size::CAP_SAFETY_MARGIN);
+        let mut any_resized_1 = false;
+        let plan_r1: Vec<(usize, Config, Option<u32>)> = current
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, o)| match o {
+                TaskOutcome::Ok(e) => {
+                    let needs_resize = cap1.is_some_and(|cap| e.can_resize && e.long_side() > cap);
+                    let needs_quality = fast_jump_to_floor
+                        .is_some_and(|fq| e.can_adjust_quality && e.current_quality > fq);
+                    if !needs_resize && !needs_quality {
+                        return None;
+                    }
+                    let mut fc = config.clone();
+                    if let Some(fq) = fast_jump_to_floor {
+                        if e.can_adjust_quality {
+                            fc.quality = fq.min(e.current_quality);
+                        }
+                    } else if e.can_adjust_quality {
+                        fc.quality = e.current_quality;
+                    }
+                    let applied_cap = if needs_resize {
+                        let cap = cap1.unwrap();
+                        fc.target_size = capped_target_size(config.target_size.as_ref(), cap);
+                        any_resized_1 = true;
+                        Some(cap)
+                    } else {
+                        None
+                    };
+                    Some((idx, fc, applied_cap))
+                }
+                TaskOutcome::Err(_) => None,
+            })
+            .collect();
+
+        if !plan_r1.is_empty() {
+            let mut cand_r1 = reencode_subset(
+                &current,
+                passes,
+                staging_dir,
+                ext,
+                &plan_r1,
+                max_workers,
+                pb,
+            );
+            passes += 1;
+            cand_r1.applied_quality = fast_jump_to_floor.or(current.applied_quality);
+            cand_r1.applied_cap = if any_resized_1 { cap1 } else { current.applied_cap };
+            if is_better_reduction(&cand_r1, &best, max_bytes) {
+                best = cand_r1.clone();
+            }
+            current = cand_r1;
+
+            // At most 1 corrective pass if still over max_bytes and above MIN_LONG_SIDE.
+            if best.out_total > max_bytes {
+                if let Some(prev_cap) = cap1.filter(|&c| c > max_size::MIN_LONG_SIDE) {
+                    let size_items_2: Vec<max_size::SizeItem> = current
+                        .entries
+                        .iter()
+                        .filter_map(|o| match o {
+                            TaskOutcome::Ok(e) => Some(max_size::SizeItem {
+                                out_bytes: e.out_bytes,
+                                long_side: e.long_side(),
+                                can_resize: e.can_resize,
+                                quality_factor: 1.0,
+                            }),
+                            TaskOutcome::Err(_) => None,
+                        })
+                        .collect();
+
+                    if let Some(mut cap2) = max_size::plan_cap_long_side(
+                        &size_items_2,
+                        max_bytes,
+                        max_size::CAP_CORRECTIVE_MARGIN,
+                    ) {
+                        if cap2 >= prev_cap {
+                            cap2 = max_size::MIN_LONG_SIDE;
+                        }
+                        let mut any_resized_2 = false;
+                        let plan_r2: Vec<(usize, Config, Option<u32>)> = current
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, o)| match o {
+                                TaskOutcome::Ok(e) if e.can_resize && e.long_side() > cap2 => {
+                                    let mut fc = config.clone();
+                                    if e.can_adjust_quality {
+                                        fc.quality = e.current_quality;
+                                    }
+                                    fc.target_size =
+                                        capped_target_size(config.target_size.as_ref(), cap2);
+                                    any_resized_2 = true;
+                                    Some((idx, fc, Some(cap2)))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+
+                        if !plan_r2.is_empty() {
+                            let mut cand_r2 = reencode_subset(
+                                &current,
+                                passes,
+                                staging_dir,
+                                ext,
+                                &plan_r2,
+                                max_workers,
+                                pb,
+                            );
+                            passes += 1;
+                            cand_r2.applied_quality = current.applied_quality;
+                            cand_r2.applied_cap =
+                                if any_resized_2 { Some(cap2) } else { current.applied_cap };
+                            if is_better_reduction(&cand_r2, &best, max_bytes) {
+                                best = cand_r2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Finalization: move winning staged files into place ─────
+    let mut final_entries = Vec::with_capacity(best.entries.len());
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+    let mut in_total = 0u64;
+    let mut out_total = 0u64;
+
+    for outcome in best.entries {
+        match outcome {
+            TaskOutcome::Ok(entry) => match finalize_staged_file(&entry.staged_path, &entry.final_path) {
+                Ok(()) => {
+                    ok_count += 1;
+                    in_total = in_total.saturating_add(entry.in_bytes);
+                    out_total = out_total.saturating_add(entry.out_bytes);
+                    final_entries.push(TaskOutcome::Ok(entry));
+                }
+                Err(err) => {
+                    error_count += 1;
+                    final_entries.push(TaskOutcome::Err(format!("{}", err)));
+                }
+            },
+            TaskOutcome::Err(err) => {
+                error_count += 1;
+                final_entries.push(TaskOutcome::Err(err));
+            }
+        }
+    }
+
+    let limit_met = ok_count > 0 && out_total <= max_bytes;
+    MaxEngineResult {
+        entries: final_entries,
+        ok_count,
+        error_count,
+        in_total,
+        out_total,
+        max_bytes,
+        limit_met,
+        passes,
+        applied_quality: best.applied_quality,
+        applied_cap: best.applied_cap,
+    }
+}
+
+fn write_final_preview(entry: &StagedEntry, config: &Config) -> Result<()> {
+    if entry.is_vector_pdf {
+        return Ok(());
+    }
+    let stem = entry
+        .input_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if config.format == ImageFormat::Pdf {
+        let mut fc = config.clone();
+        if let Some(cap) = entry.applied_cap {
+            fc.target_size = capped_target_size(config.target_size.as_ref(), cap);
+        }
+        let (raw, file_permit) = read_input(&entry.input_path)?;
+        let svg = if looks_like_svg(&raw) {
+            Some(parse_svg(&raw, Some(&entry.input_path))?)
+        } else {
+            None
+        };
+        let svg_render = svg
+            .as_ref()
+            .map(|s| svg_target_dims((s.width, s.height), fc.target_size.as_ref()));
+        let (decoded, _) = run_pipeline(
+            &raw,
+            &fc,
+            Some(&entry.input_path),
+            svg.as_ref(),
+            svg_render,
+            Some(&file_permit),
+        )?;
+        write_preview(&decoded.img, config, &stem)
+    } else {
+        let (raw, _permit) = read_input(&entry.final_path)?;
+        let (img, _, _) = decode_image(&raw, Some(&entry.final_path), None, None)?;
+        write_preview(&img, config, &stem)
+    }
+}
+
+fn format_max_detail(applied_quality: Option<u8>, applied_cap: Option<u32>) -> String {
+    match (applied_quality, applied_cap) {
+        (Some(q), Some(cap)) => format!(" (q{}, ≤{}px)", q, cap),
+        (Some(q), None) => format!(" (q{})", q),
+        (None, Some(cap)) => format!(" (≤{}px)", cap),
+        (None, None) => String::new(),
+    }
+}
+
+fn process_files_with_max(
+    final_tasks: &[(PathBuf, PathBuf)],
+    output_base: &Path,
+    config: &Config,
+    max_bytes: u64,
+    max_workers: usize,
+    pb: Option<ProgressBar>,
+    start: std::time::Instant,
+) {
+    let m = msg();
+    let total = final_tasks.len();
+
+    let staging_anchor = if let Some(ref out) = config.output {
+        if config.output_is_dir {
+            PathBuf::from(out)
+        } else {
+            Path::new(out)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
+    } else if !output_base.as_os_str().is_empty() {
+        output_base.to_path_buf()
+    } else {
+        PathBuf::from(".")
+    };
+
+    let staging = match max_size::StagingDir::create_near(&staging_anchor) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            eprintln!("  {} {:#}", m.mayday_captain, err);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let outcome = run_max_engine(
+        final_tasks,
+        staging.path(),
+        config,
+        max_bytes,
+        max_workers,
+        &pb,
+    );
+
+    if let Some(pb) = pb {
+        pb.finish_and_clear();
+    }
+    drop(staging);
+
+    let has_preview = config
+        .preview_dir
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let mut errors = outcome.error_count;
+
+    // Final per-file log (once) and optional --preview (once).
+    for (idx, item) in outcome.entries.iter().enumerate() {
+        let current = idx + 1;
+        let (input, _) = &final_tasks[idx];
+        match item {
+            TaskOutcome::Ok(entry) => {
+                let in_size = entry.in_bytes.max(1);
+                let out_size = entry.out_bytes;
+                let pct = (out_size as f64 / in_size as f64) * 100.0;
+                let remark = if pct < 20.0 {
+                    m.remark_great
+                } else if pct < 50.0 {
+                    m.remark_good
+                } else if pct < 80.0 {
+                    m.remark_ok
+                } else if pct < 100.0 {
+                    m.remark_bail
+                } else {
+                    m.remark_gain
+                };
+                let change_pct = ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
+                let diff_str = if out_size < in_size {
+                    m.diff_down
+                        .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
+                        .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                } else {
+                    m.diff_up
+                        .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
+                        .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                };
+                let formatted = fill_braces(
+                    m.file_line,
+                    &[
+                        current.to_string(),
+                        total.to_string(),
+                        short_name(&input.file_name().unwrap_or_default().to_string_lossy(), 28),
+                        short_name(
+                            &entry.final_path.file_name().unwrap_or_default().to_string_lossy(),
+                            28,
+                        ),
+                        human_size(entry.in_bytes),
+                        human_size(out_size),
+                        diff_str,
+                        remark.to_string(),
+                    ],
+                );
+                eprintln!("{}", formatted);
+
+                if let Some(note) = entry.upscale_note {
+                    let text = m
+                        .note_upscale
+                        .replacen("{}", &note.w0.to_string(), 1)
+                        .replacen("{}", &note.h0.to_string(), 1)
+                        .replacen("{}", &note.tw.to_string(), 1)
+                        .replacen("{}", &note.th.to_string(), 1);
+                    eprintln!(
+                        "  {}  {}",
+                        input.file_name().unwrap_or_default().to_string_lossy(),
+                        text
+                    );
+                }
+
+                if has_preview {
+                    if let Err(err) = run_safely(|| write_final_preview(entry, config)) {
+                        eprintln!(
+                            "  MAYDAY! {} — {}",
+                            input.file_name().unwrap_or_default().to_string_lossy(),
+                            err
+                        );
+                        errors += 1;
+                    }
+                }
+            }
+            TaskOutcome::Err(err) => {
+                let formatted = m
+                    .file_error
+                    .replacen("{}", &current.to_string(), 1)
+                    .replacen("{}", &total.to_string(), 1)
+                    .replacen(
+                        "{}",
+                        &short_name(&input.file_name().unwrap_or_default().to_string_lossy(), 28),
+                        1,
+                    );
+                eprintln!("{}", formatted);
+                eprintln!(
+                    "  MAYDAY! {} — {}",
+                    input.file_name().unwrap_or_default().to_string_lossy(),
+                    err
+                );
+            }
+        }
+        if config.shanty {
+            eprintln!("  {}", next_shanty());
+        }
+    }
+
+    for (input, _) in final_tasks {
+        let fl = input
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        if let Some(idx) = easter_index(&fl) {
+            eprintln!("  {}", m.easter[idx]);
+        }
+    }
+
+    let in_total = outcome.in_total;
+    let out_total = outcome.out_total;
+
+    eprintln!("\n  ═══════════════════════════════════════════════");
+    eprintln!(
+        "  {}",
+        m.voyage_complete
+            .replacen("{}", &total.to_string(), 1)
+            .replacen("{}", &format_elapsed(start.elapsed()), 1)
+    );
+    if errors > 0 {
+        eprintln!("  {}", m.voyage_errors.replacen("{}", &errors.to_string(), 1));
+    }
+
+    let (diff_str, pct_total, arrow) = if in_total > out_total {
+        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
+        (
+            m.cargo_discharged
+                .replacen("{}", &human_size(in_total - out_total), 1),
+            pct,
+            "↑",
+        )
+    } else if out_total > in_total {
+        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
+        (
+            m.cargo_took_on
+                .replacen("{}", &human_size(out_total - in_total), 1),
+            pct,
+            "↓",
+        )
+    } else {
+        (String::new(), 0.0, "=")
+    };
+
+    if in_total == out_total {
+        eprintln!(
+            "  {}",
+            m.cargo_line_nochange
+                .replacen("{}", &human_size(in_total), 1)
+                .replacen("{}", &human_size(out_total), 1)
+        );
+    } else {
+        eprintln!(
+            "  {}",
+            m.cargo_line
+                .replacen("{}", &human_size(in_total), 1)
+                .replacen("{}", &human_size(out_total), 1)
+                .replacen("{}", &diff_str, 1)
+                .replacen("{}", arrow, 1)
+                .replacen("{:.0}", &format!("{:.0}", pct_total), 1)
+        );
+    }
+
+    if outcome.ok_count > 0 {
+        let actual_dec = max_size::format_max_decimal(out_total);
+        let limit_dec = max_size::format_max_decimal(outcome.max_bytes);
+        let detail = format_max_detail(outcome.applied_quality, outcome.applied_cap);
+        if outcome.limit_met {
+            eprintln!(
+                "{}{}",
+                m.max_summary_ok
+                    .replacen("{}", &actual_dec, 1)
+                    .replacen("{}", &limit_dec, 1),
+                detail
+            );
+        } else {
+            eprintln!(
+                "{}{}",
+                m.max_summary_exceeded
+                    .replacen("{}", &actual_dec, 1)
+                    .replacen("{}", &limit_dec, 1),
+                detail
+            );
+            eprintln!("{}", m.warn_max_unreachable.replacen("{}", &limit_dec, 1));
+        }
+    }
+
+    eprintln!(
+        "  {}",
+        m.output_label
+            .replacen("{}", &output_base.display().to_string(), 1)
+    );
+    eprintln!("  {}", random_funny_message());
+    if errors > 0 || !outcome.limit_met {
+        HAD_ERRORS.store(true, Ordering::Relaxed);
+    }
+}
+
 // ── build_suffix ──────────────────────────────────────────────
 
 fn is_lossless_mode(config: &Config) -> bool {
@@ -1953,7 +2958,7 @@ fn build_suffix(config: &Config) -> String {
     if let Some(ref size) = config.target_size {
         match size {
             Size::Width(w) => parts.push(format!("w{}", w)),
-            Size::LongEdge(n) => parts.push(format!("l{}", n)),
+            Size::LongEdge(n) | Size::MaxLongEdge(n) => parts.push(format!("l{}", n)),
             Size::Height(h) => parts.push(format!("h{}", h)),
             Size::Dimensions(w, h) => parts.push(format!("{}x{}", w, h)),
             Size::Percent(p) => parts.push(format!("p{:.0}", p * 100.0)),
@@ -2039,7 +3044,8 @@ fn preflight(raw: &[u8], config: &Config, is_svg: bool, native: (u32, u32)) -> P
         native
     };
     let ((tw, th), exact) = svg_target_dims(logical, config.target_size.as_ref());
-    let dct_n = if !is_svg && is_jpeg_bytes(raw) && (tw < logical.0 || th < logical.1) {
+    let skip_dct = matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan);
+    let dct_n = if !is_svg && !skip_dct && is_jpeg_bytes(raw) && (tw < logical.0 || th < logical.1) {
         let s = (tw as f64 / logical.0 as f64).max(th as f64 / logical.1 as f64);
         let n = (s * 8.0).ceil() as u32;
         if n > 0 && n < 8 { Some(n) } else { None }
@@ -2494,6 +3500,15 @@ fn planned_dims(size: &Size, w: u32, h: u32) -> (u32, u32) {
                 (((w as f64 * *n as f64 / h as f64) as u32).max(1), *n)
             }
         }
+        Size::MaxLongEdge(n) => {
+            if *n >= w.max(h) {
+                (w, h)
+            } else if w >= h {
+                (*n, ((h as f64 * *n as f64 / w as f64) as u32).max(1))
+            } else {
+                (((w as f64 * *n as f64 / h as f64) as u32).max(1), *n)
+            }
+        }
         Size::Percent(p) => (((w as f64 * p) as u32).max(1), ((h as f64 * p) as u32).max(1)),
     }
 }
@@ -2562,6 +3577,17 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, 
                 resize_dynamic(img, w, *n, ResizeOptions::new())
             }
         }
+        Size::MaxLongEdge(n) => {
+            if *n >= img.width().max(img.height()) {
+                img
+            } else if img.width() >= img.height() {
+                let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
+                resize_dynamic(img, *n, h, ResizeOptions::new())
+            } else {
+                let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
+                resize_dynamic(img, w, *n, ResizeOptions::new())
+            }
+        }
         Size::Percent(p) => {
             let w = ((img.width() as f64 * p) as u32).max(1);
             let h = ((img.height() as f64 * p) as u32).max(1);
@@ -2585,6 +3611,17 @@ fn svg_target_dims(native: (u32, u32), size: Option<&Size>) -> ((u32, u32), bool
         }
         Some(Size::LongEdge(n)) => {
             if *n == nw.max(nh) {
+                ((nw, nh), true)
+            } else if nw >= nh {
+                let h = ((nh as f64 * *n as f64 / nw as f64) as u32).max(1);
+                ((*n, h), true)
+            } else {
+                let w = ((nw as f64 * *n as f64 / nh as f64) as u32).max(1);
+                ((w, *n), true)
+            }
+        }
+        Some(Size::MaxLongEdge(n)) => {
+            if *n >= nw.max(nh) {
                 ((nw, nh), true)
             } else if nw >= nh {
                 let h = ((nh as f64 * *n as f64 / nw as f64) as u32).max(1);
@@ -2808,7 +3845,7 @@ fn banner(config: &Config) {
         Some(Size::Dimensions(w, h)) => m.size_crop
             .replacen("{}", &w.to_string(), 1)
             .replacen("{}", &h.to_string(), 1),
-        Some(Size::LongEdge(n)) => m.size_long_edge.replacen("{}", &n.to_string(), 1),
+        Some(Size::LongEdge(n)) | Some(Size::MaxLongEdge(n)) => m.size_long_edge.replacen("{}", &n.to_string(), 1),
         Some(Size::Percent(p)) => m.size_percent.replacen("{:.0}", &format!("{:.0}", p * 100.0), 1),
         None => m.size_original.to_string(),
     };
@@ -4160,6 +5197,287 @@ mod max_tests {
 
         c.quality = 75;
         assert_eq!(banner_quality_value(&c, m_en), "75");
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "seamaestro_max_it_{}_{}_{:08x}",
+                tag,
+                std::process::id(),
+                fastrand::u32(..)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_noisy_png(path: &Path, w: u32, h: u32, seed: u64) {
+        let mut img = image::RgbImage::new(w, h);
+        let mut state = seed | 1;
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n1 = ((state >> 33) & 0xFF) as u8;
+            let n2 = ((state >> 25) & 0xFF) as u8;
+            let n3 = ((state >> 17) & 0xFF) as u8;
+            let gx = ((x * 255) / w.max(1)) as u8;
+            let gy = ((y * 255) / h.max(1)) as u8;
+            *px = image::Rgb([
+                gx.wrapping_add(n1 / 2),
+                gy.wrapping_add(n2 / 2),
+                gx.wrapping_add(gy).wrapping_add(n3 / 2),
+            ]);
+        }
+        img.save_with_format(path, image::ImageFormat::Png).unwrap();
+    }
+
+    fn measure_jpeg_size(input: &Path, cfg: &Config) -> u64 {
+        let tmp = TempTestDir::new("measure");
+        let staged = tmp.path().join("m.jpg");
+        let final_p = tmp.path().join("f.jpg");
+        process_image_staged(input, &final_p, &staged, cfg, None)
+            .unwrap()
+            .out_bytes
+    }
+
+    fn run_engine_in_dir(
+        dir: &Path,
+        tasks: &[(PathBuf, PathBuf)],
+        cfg: &Config,
+        max_bytes: u64,
+    ) -> MaxEngineResult {
+        let staging = max_size::StagingDir::create_near(dir).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let res = run_max_engine(tasks, &staging_path, cfg, max_bytes, 2, &None);
+        drop(staging);
+        assert!(!staging_path.exists(), "staging dir must be cleaned up on drop");
+        res
+    }
+
+    #[test]
+    fn max_engine_fits_on_first_pass_with_zero_extra_passes() {
+        let dir = TempTestDir::new("pass1");
+        let input = dir.path().join("photo.png");
+        let output = dir.path().join("out").join("photo_max2mb.jpg");
+        make_noisy_png(&input, 900, 700, 101);
+
+        let mut cfg = config_default();
+        cfg.max_bytes = Some(2_000_000);
+
+        let res = run_engine_in_dir(dir.path(), &[(input, output.clone())], &cfg, 2_000_000);
+        assert!(res.limit_met);
+        assert_eq!(res.passes, 1, "must finish in a single pass with zero overhead");
+        assert_eq!(res.ok_count, 1);
+        assert_eq!(res.error_count, 0);
+        assert_eq!(res.applied_quality, None);
+        assert_eq!(res.applied_cap, None);
+        assert!(res.out_total <= 2_000_000);
+        assert_eq!(fs::metadata(&output).unwrap().len(), res.out_total);
+
+        let decoded = image::open(&output).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (900, 700));
+    }
+
+    #[test]
+    fn max_engine_fits_via_quality_reduction_without_resizing() {
+        let dir = TempTestDir::new("quality_only");
+        let input = dir.path().join("photo.png");
+        let output = dir.path().join("out").join("photo_out.jpg");
+        make_noisy_png(&input, 1000, 800, 202);
+
+        let mut cfg85 = config_default();
+        cfg85.quality = 85;
+        let size_85 = measure_jpeg_size(&input, &cfg85);
+
+        let mut cfg60 = config_default();
+        cfg60.quality = 60;
+        let size_60 = measure_jpeg_size(&input, &cfg60);
+        assert!(size_60 < size_85, "q60 ({size_60}) must be smaller than q85 ({size_85})");
+
+        let limit = (size_85 + size_60) / 2;
+        let mut cfg = config_default();
+        cfg.max_bytes = Some(limit);
+
+        let res = run_engine_in_dir(dir.path(), &[(input, output.clone())], &cfg, limit);
+        assert!(res.limit_met, "expected quality drop alone to fit {} <= {}", res.out_total, limit);
+        assert!(res.out_total <= limit);
+        assert!(res.applied_quality.is_some_and(|q| (60..85).contains(&q)));
+        assert_eq!(res.applied_cap, None, "must not downscale when quality drop suffices");
+        assert!(res.passes <= 3, "expected at most 2 quality passes after pass 0, got {}", res.passes);
+
+        let decoded = image::open(&output).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1000, 800));
+    }
+
+    #[test]
+    fn max_engine_explicit_quality_never_drops_quality_and_only_resizes() {
+        let dir = TempTestDir::new("explicit_q");
+        let input = dir.path().join("photo.png");
+        let output = dir.path().join("out").join("photo_out.jpg");
+        make_noisy_png(&input, 1400, 1000, 303);
+
+        let mut cfg = config_default();
+        cfg.quality = 85;
+        cfg.quality_explicit = true;
+        let size_85 = measure_jpeg_size(&input, &cfg);
+        let limit = size_85 / 2;
+        cfg.max_bytes = Some(limit);
+
+        let res = run_engine_in_dir(dir.path(), &[(input, output.clone())], &cfg, limit);
+        assert!(res.limit_met, "expected resize to fit {} <= {}", res.out_total, limit);
+        assert!(res.out_total <= limit);
+        assert_eq!(res.applied_quality, None, "explicit quality must never be lowered");
+        assert!(res.applied_cap.is_some_and(|c| (500..1400).contains(&c)));
+
+        let decoded = image::open(&output).unwrap();
+        let long = decoded.width().max(decoded.height());
+        assert!((max_size::MIN_LONG_SIDE..1400).contains(&long));
+        assert!(long <= res.applied_cap.unwrap());
+    }
+
+    #[test]
+    fn max_engine_mixed_batch_keeps_small_images_untouched_and_shrinks_large_ones() {
+        let dir = TempTestDir::new("mixed_batch");
+        let small_in = dir.path().join("small.png");
+        let large_in = dir.path().join("large.png");
+        let small_out = dir.path().join("out").join("small.jpg");
+        let large_out = dir.path().join("out").join("large.jpg");
+        make_noisy_png(&small_in, 550, 400, 404);
+        make_noisy_png(&large_in, 1800, 1200, 505);
+
+        let mut cfg = config_default();
+        cfg.quality = 85;
+        cfg.quality_explicit = true;
+        let small_sz = measure_jpeg_size(&small_in, &cfg);
+        let large_sz = measure_jpeg_size(&large_in, &cfg);
+        // Target lets the 550px image stay untouched while shrinking the 1800px image.
+        let limit = small_sz + large_sz * 45 / 100;
+        cfg.max_bytes = Some(limit);
+
+        let tasks = vec![
+            (small_in, small_out.clone()),
+            (large_in, large_out.clone()),
+        ];
+        let res = run_engine_in_dir(dir.path(), &tasks, &cfg, limit);
+        assert!(res.limit_met, "mixed batch must fit: {} <= {}", res.out_total, limit);
+        assert_eq!(res.ok_count, 2);
+        assert!(res.out_total <= limit);
+
+        let small_dec = image::open(&small_out).unwrap();
+        assert_eq!(
+            (small_dec.width(), small_dec.height()),
+            (550, 400),
+            "small image below cap_long_side must not be resized"
+        );
+
+        let large_dec = image::open(&large_out).unwrap();
+        let large_long = large_dec.width().max(large_dec.height());
+        assert!((550..1800).contains(&large_long), "large image must shrink, got {large_long}");
+    }
+
+    #[test]
+    fn max_engine_unreachable_limit_saves_smallest_result_and_marks_exceeded() {
+        let dir = TempTestDir::new("unreachable");
+        let input = dir.path().join("photo.png");
+        let output = dir.path().join("out").join("photo_out.jpg");
+        make_noisy_png(&input, 1200, 900, 606);
+
+        let mut cfg = config_default();
+        let baseline = measure_jpeg_size(&input, &cfg);
+        let limit = 1_000; // 1 KB — impossible
+        cfg.max_bytes = Some(limit);
+
+        let res = run_engine_in_dir(dir.path(), &[(input, output.clone())], &cfg, limit);
+        assert!(!res.limit_met, "1 KB limit must report limit_met == false");
+        assert_eq!(res.ok_count, 1);
+        assert_eq!(res.error_count, 0);
+        assert!(res.out_total > limit);
+        assert!(
+            res.out_total < baseline,
+            "must save smallest achieved result ({}) rather than heavy pass 0 ({})",
+            res.out_total,
+            baseline
+        );
+        assert_eq!(fs::metadata(&output).unwrap().len(), res.out_total);
+        assert_eq!(res.applied_quality, Some(60));
+        assert_eq!(res.applied_cap, Some(max_size::MIN_LONG_SIDE));
+
+        let decoded = image::open(&output).unwrap();
+        assert_eq!(
+            decoded.width().max(decoded.height()),
+            max_size::MIN_LONG_SIDE,
+            "must clamp downscale at MIN_LONG_SIDE = 500"
+        );
+    }
+
+    #[test]
+    fn max_engine_preserves_cover_crop_aspect_handles_single_pdf_and_corrupt_sibling() {
+        // 1. Cover-crop Size::Dimensions(1200, 600) preserves 2:1 aspect when capped.
+        let dir = TempTestDir::new("extras");
+        let input = dir.path().join("square.png");
+        let out_crop = dir.path().join("out").join("cropped.jpg");
+        make_noisy_png(&input, 1400, 1400, 707);
+
+        let mut cfg = config_default();
+        cfg.target_size = Some(Size::Dimensions(1200, 600));
+        cfg.quality = 85;
+        cfg.quality_explicit = true;
+        let base_crop_sz = measure_jpeg_size(&input, &cfg);
+        let limit = base_crop_sz / 2;
+        cfg.max_bytes = Some(limit);
+
+        let res = run_engine_in_dir(dir.path(), &[(input.clone(), out_crop.clone())], &cfg, limit);
+        assert!(res.limit_met);
+        let dec = image::open(&out_crop).unwrap();
+        assert!(dec.width() < 1200 && dec.width() >= max_size::MIN_LONG_SIDE);
+        assert!(
+            (dec.width() as i32 - dec.height() as i32 * 2).abs() <= 2,
+            "2:1 cover-crop aspect ratio must be preserved, got {}x{}",
+            dec.width(),
+            dec.height()
+        );
+
+        // 2. Single-file --format pdf works with --max.
+        let out_pdf = dir.path().join("out").join("single.pdf");
+        let mut pdf_cfg = config_default();
+        pdf_cfg.format = ImageFormat::Pdf;
+        pdf_cfg.max_bytes = Some(80_000);
+        let res_pdf = run_engine_in_dir(dir.path(), &[(input.clone(), out_pdf.clone())], &pdf_cfg, 80_000);
+        assert!(res_pdf.limit_met, "single PDF must fit: {} <= 80000", res_pdf.out_total);
+        let pdf_bytes = fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "output must be a valid PDF");
+
+        // 3. Corrupt sibling fails without breaking optimization of valid file.
+        let corrupt = dir.path().join("broken.jpg");
+        fs::write(&corrupt, b"not a valid image at all").unwrap();
+        let out_valid = dir.path().join("out").join("valid_only.jpg");
+        let out_broken = dir.path().join("out").join("broken.jpg");
+        let mut mix_cfg = config_default();
+        mix_cfg.max_bytes = Some(150_000);
+        let res_mix = run_engine_in_dir(
+            dir.path(),
+            &[(input, out_valid.clone()), (corrupt, out_broken.clone())],
+            &mix_cfg,
+            150_000,
+        );
+        assert_eq!(res_mix.ok_count, 1);
+        assert_eq!(res_mix.error_count, 1);
+        assert!(res_mix.limit_met);
+        assert!(out_valid.exists());
+        assert!(!out_broken.exists());
     }
 }
 
