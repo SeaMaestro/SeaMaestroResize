@@ -1566,6 +1566,23 @@ fn write_preview(img: &image::DynamicImage, config: &Config, stem: &str) -> Resu
     Ok(())
 }
 
+fn make_progress_bar(total: usize, is_cut: bool) -> Option<ProgressBar> {
+    if !std::io::stderr().is_terminal() {
+        return None;
+    }
+    let pb = ProgressBar::new(total as u64);
+    pb.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}",
+        )
+        .unwrap()
+        .progress_chars("█▓▒░ "),
+    );
+    pb.enable_steady_tick(std::time::Duration::from_millis(100));
+    pb.set_message(if is_cut { msg().progress_cutting } else { msg().progress_resizing });
+    Some(pb)
+}
+
 fn process_all(entries: Vec<InputEntry>, config: &Config) {
     #[cfg(all(feature = "bg", target_os = "windows"))]
     if config.cut {
@@ -1575,8 +1592,32 @@ fn process_all(entries: Vec<InputEntry>, config: &Config) {
             eprintln!("{err:#}");
         }
     }
+    let total = entries.len();
     let pools = partition_into_pools(entries);
     HAD_ERRORS.store(false, Ordering::Relaxed);
+    if let Some(max_bytes) = config.max_bytes {
+        if pools.len() > 1 {
+            if config.merge && total > 1 {
+                let all_entries: Vec<InputEntry> =
+                    pools.into_iter().flat_map(|p| p.entries).collect();
+                process_merge_with_max(&all_entries, config, max_bytes);
+                return;
+            }
+            let start = std::time::Instant::now();
+            let (final_tasks, output_bases) = plan_multi_pool_tasks(&pools, config);
+            let total = final_tasks.len();
+            if total == 0 {
+                captain_log(0);
+                return;
+            }
+            let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            set_avif_threads(total, cpus);
+            captain_log(total);
+            let pb = make_progress_bar(total, config.cut);
+            process_files_with_max(&final_tasks, &output_bases, config, max_bytes, cpus, pb, start);
+            return;
+        }
+    }
     for pool in &pools {
         process_files(&pool.entries, config);
     }
@@ -1603,19 +1644,12 @@ fn fill_braces(template: &str, args: &[String]) -> String {
     out
 }
 
-fn process_files(entries: &[InputEntry], config: &Config) {
+fn plan_pool_tasks(
+    entries: &[InputEntry],
+    config: &Config,
+    used_paths: &mut HashSet<String>,
+) -> (Vec<(PathBuf, PathBuf)>, PathBuf) {
     let total = entries.len();
-    if total == 0 { captain_log(0); return; }
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let max_workers = if config.cut { cut_workers(entries, config, cpus) } else { cpus };
-    set_avif_threads(total, max_workers);
-
-    if config.merge && total > 1 {
-        process_merge(entries, config);
-        return;
-    }
-
-    let start = std::time::Instant::now();
     let grouped = group_by_root(entries);
     let single_file_mode = total == 1 && entries[0].direct_file;
     let multi_root = grouped.len() > 1;
@@ -1631,16 +1665,16 @@ fn process_files(entries: &[InputEntry], config: &Config) {
     };
 
     // 1. Флаг: перетащили несколько файлов россыпью (Сценарий 2)
-    let loose_files = !single_file_mode 
-        && !any_removable 
-        && grouped.len() == 1 
+    let loose_files = !single_file_mode
+        && !any_removable
+        && grouped.len() == 1
         && entries.iter().all(|e| e.direct_file);
 
     // 2. Флаг: перетащили одну плоскую папку (Сценарий 3)
-    let flat_single_folder = !single_file_mode 
-        && !any_removable 
-        && !loose_files 
-        && grouped.len() == 1 
+    let flat_single_folder = !single_file_mode
+        && !any_removable
+        && !loose_files
+        && grouped.len() == 1
         && {
             let (_, files) = grouped.iter().next().unwrap();
             !files.iter().any(|(_, rel)| rel.components().count() > 1)
@@ -1705,30 +1739,7 @@ fn process_files(entries: &[InputEntry], config: &Config) {
         unified_base.unwrap_or_default()
     };
 
-    captain_log(total);
-    let m = msg();
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let pb: Option<ProgressBar> = if stderr_is_tty {
-        let pb = ProgressBar::new(total as u64);
-        pb.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}",
-            )
-            .unwrap()
-            .progress_chars("█▓▒░ "),
-        );
-        pb.enable_steady_tick(std::time::Duration::from_millis(100));
-        pb.set_message(if config.cut { msg().progress_cutting } else { msg().progress_resizing });
-        Some(pb)
-    } else {
-        None
-    };
-    let progress = Arc::new(AtomicUsize::new(0));
-    let stat_in = Arc::new(AtomicU64::new(0));
-    let stat_out = Arc::new(AtomicU64::new(0));
-
     let mut disk_check_cache: HashMap<PathBuf, bool> = HashMap::new();
-    let mut used_paths: HashSet<String> = HashSet::new();
     let mut final_tasks: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(tasks.len());
     for (input, output_dir, rel) in &tasks {
         let check_disk = *disk_check_cache.entry(output_dir.clone()).or_insert_with(|| {
@@ -1762,10 +1773,58 @@ fn process_files(entries: &[InputEntry], config: &Config) {
         final_tasks.push((input.clone(), final_path));
     }
 
-    if let Some(max_bytes) = config.max_bytes {
-        process_files_with_max(&final_tasks, &output_base, config, max_bytes, max_workers, pb, start);
+    (final_tasks, output_base)
+}
+
+fn plan_multi_pool_tasks(
+    pools: &[Pool],
+    config: &Config,
+) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) {
+    let mut used_paths: HashSet<String> = HashSet::new();
+    let mut all_tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut output_bases: Vec<PathBuf> = Vec::new();
+    let mut seen_bases: HashSet<String> = HashSet::new();
+    for pool in pools {
+        if pool.entries.is_empty() {
+            continue;
+        }
+        let (mut pool_tasks, base) = plan_pool_tasks(&pool.entries, config, &mut used_paths);
+        all_tasks.append(&mut pool_tasks);
+        if !base.as_os_str().is_empty() && seen_bases.insert(path_key(&base)) {
+            output_bases.push(base);
+        }
+    }
+    (all_tasks, output_bases)
+}
+
+fn process_files(entries: &[InputEntry], config: &Config) {
+    let total = entries.len();
+    if total == 0 { captain_log(0); return; }
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let max_workers = if config.cut { cut_workers(entries, config, cpus) } else { cpus };
+    set_avif_threads(total, max_workers);
+
+    if config.merge && total > 1 {
+        process_merge(entries, config);
         return;
     }
+
+    let start = std::time::Instant::now();
+    let mut used_paths: HashSet<String> = HashSet::new();
+    let (final_tasks, output_base) = plan_pool_tasks(entries, config, &mut used_paths);
+
+    captain_log(total);
+    let m = msg();
+    let pb = make_progress_bar(total, config.cut);
+
+    if let Some(max_bytes) = config.max_bytes {
+        process_files_with_max(&final_tasks, &[output_base], config, max_bytes, max_workers, pb, start);
+        return;
+    }
+
+    let progress = Arc::new(AtomicUsize::new(0));
+    let stat_in = Arc::new(AtomicU64::new(0));
+    let stat_out = Arc::new(AtomicU64::new(0));
 
     let task_idx = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2076,7 +2135,7 @@ fn process_image_staged(
                 page.apply_print_page(config);
                 let bytes = crate::pdf::page_pdf(page)?;
                 let out_bytes = bytes.len() as u64;
-                atomic_write(staged_path, &bytes)?;
+                fs::write(fs_path(staged_path), &bytes)?;
                 return Ok(StagedEntry {
                     input_path: input.to_path_buf(),
                     final_path: final_path.to_path_buf(),
@@ -2104,7 +2163,7 @@ fn process_image_staged(
     let bytes = encode_to_vec(&decoded.img, config, decoded.icc.as_deref(), exif)?;
     let out_bytes = bytes.len() as u64;
     ensure_dir(staged_path)?;
-    atomic_write(staged_path, &bytes)?;
+    fs::write(fs_path(staged_path), &bytes)?;
 
     Ok(StagedEntry {
         input_path: input.to_path_buf(),
@@ -2679,18 +2738,47 @@ fn write_final_preview(entry: &StagedEntry, config: &Config) -> Result<()> {
     }
 }
 
-fn format_max_detail(applied_quality: Option<u8>, applied_cap: Option<u32>) -> String {
-    match (applied_quality, applied_cap) {
-        (Some(q), Some(cap)) => format!(" (q{}, ≤{}px)", q, cap),
-        (Some(q), None) => format!(" (q{})", q),
-        (None, Some(cap)) => format!(" (≤{}px)", cap),
-        (None, None) => String::new(),
+fn format_max_summary_lines(
+    m: &lang::Messages,
+    out_total: u64,
+    max_bytes: u64,
+    limit_met: bool,
+    applied_quality: Option<u8>,
+    applied_cap: Option<u32>,
+) -> Vec<String> {
+    let limit_dec = max_size::format_max_decimal(max_bytes);
+    let actual_dec = max_size::format_max_decimal(out_total);
+    let mut details: Vec<String> = Vec::new();
+    if let Some(q) = applied_quality {
+        details.push(m.max_detail_quality.replacen("{}", &q.to_string(), 1));
+    }
+    if let Some(cap) = applied_cap {
+        details.push(m.max_detail_side.replacen("{}", &cap.to_string(), 1));
+    }
+    if limit_met {
+        let base = fill_braces(m.max_summary_ok, &[limit_dec, actual_dec]);
+        let line = if details.is_empty() {
+            base
+        } else {
+            format!("{} ({})", base, details.join(", "))
+        };
+        vec![line]
+    } else {
+        let base = fill_braces(m.max_summary_exceeded, &[limit_dec, actual_dec]);
+        let over_dec = max_size::format_max_decimal(out_total.saturating_sub(max_bytes));
+        let over_str = m.max_over_limit.replacen("{}", &over_dec, 1);
+        let line = if details.is_empty() {
+            format!("{} ({})", base, over_str)
+        } else {
+            format!("{} ({}; {})", base, over_str, details.join(", "))
+        };
+        vec![line, m.warn_max_unreachable.to_string()]
     }
 }
 
 fn process_files_with_max(
     final_tasks: &[(PathBuf, PathBuf)],
-    output_base: &Path,
+    output_bases: &[PathBuf],
     config: &Config,
     max_bytes: u64,
     max_workers: usize,
@@ -2710,8 +2798,8 @@ fn process_files_with_max(
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."))
         }
-    } else if !output_base.as_os_str().is_empty() {
-        output_base.to_path_buf()
+    } else if let Some(first) = output_bases.iter().find(|p| !p.as_os_str().is_empty()) {
+        first.clone()
     } else {
         PathBuf::from(".")
     };
@@ -2909,34 +2997,30 @@ fn process_files_with_max(
     }
 
     if outcome.ok_count > 0 {
-        let actual_dec = max_size::format_max_decimal(out_total);
-        let limit_dec = max_size::format_max_decimal(outcome.max_bytes);
-        let detail = format_max_detail(outcome.applied_quality, outcome.applied_cap);
-        if outcome.limit_met {
-            eprintln!(
-                "{}{}",
-                m.max_summary_ok
-                    .replacen("{}", &actual_dec, 1)
-                    .replacen("{}", &limit_dec, 1),
-                detail
-            );
-        } else {
-            eprintln!(
-                "{}{}",
-                m.max_summary_exceeded
-                    .replacen("{}", &actual_dec, 1)
-                    .replacen("{}", &limit_dec, 1),
-                detail
-            );
-            eprintln!("{}", m.warn_max_unreachable.replacen("{}", &limit_dec, 1));
+        for line in format_max_summary_lines(
+            m,
+            out_total,
+            outcome.max_bytes,
+            outcome.limit_met,
+            outcome.applied_quality,
+            outcome.applied_cap,
+        ) {
+            eprintln!("{}", line);
         }
     }
 
-    eprintln!(
-        "  {}",
-        m.output_label
-            .replacen("{}", &output_base.display().to_string(), 1)
-    );
+    let mut printed_bases = HashSet::new();
+    for base in output_bases {
+        if !base.as_os_str().is_empty() && printed_bases.insert(path_key(base)) {
+            eprintln!(
+                "  {}",
+                m.output_label.replacen("{}", &base.display().to_string(), 1)
+            );
+        }
+    }
+    if printed_bases.is_empty() {
+        eprintln!("  {}", m.output_label.replacen("{}", "", 1));
+    }
     eprintln!("  {}", random_funny_message());
     if errors > 0 || !outcome.limit_met {
         HAD_ERRORS.store(true, Ordering::Relaxed);
@@ -4040,10 +4124,10 @@ fn format_elapsed(d: std::time::Duration) -> String {
 }
 
 fn human_size(bytes: u64) -> String {
-    if bytes < 1024 { format!("{} B", bytes) }
-    else if bytes < 1024*1024 { format!("{:.1} KB", bytes as f64 / 1024.0) }
-    else if bytes < 1024*1024*1024 { format!("{:.1} MB", bytes as f64 / (1024.0*1024.0)) }
-    else { format!("{:.2} GB", bytes as f64 / (1024.0*1024.0*1024.0)) }
+    if bytes < 1_000 { format!("{} B", bytes) }
+    else if bytes < 1_000_000 { format!("{:.1} KB", bytes as f64 / 1_000.0) }
+    else if bytes < 1_000_000_000 { format!("{:.1} MB", bytes as f64 / 1_000_000.0) }
+    else { format!("{:.2} GB", bytes as f64 / 1_000_000_000.0) }
 }
 
 // ── short_name ─────────────────────────────────────────────────
@@ -4264,6 +4348,11 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
     let total = entries.len();
     if total == 0 { captain_log(0); return; }
 
+    if let Some(max_bytes) = config.max_bytes {
+        process_merge_with_max(entries, config, max_bytes);
+        return;
+    }
+
     let start = std::time::Instant::now();
     let mut by_root: std::collections::BTreeMap<PathBuf, Vec<&InputEntry>> = std::collections::BTreeMap::new();
     for e in entries {
@@ -4406,15 +4495,15 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
     }
 }
 
-fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
-    let (raw, file_permit) = read_input(&entry.file)?;
+fn process_one_to_pdf_path(path: &Path, config: &Config) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
+    let (raw, file_permit) = read_input(path)?;
 
     if let Some(page) = passthrough_jpeg_pdf(&raw, config) {
         return Ok((page, None));
     }
 
     let svg = if looks_like_svg(&raw) {
-        Some(parse_svg(&raw, Some(&entry.file))?)
+        Some(parse_svg(&raw, Some(path))?)
     } else { None };
     let svg_render = svg
         .as_ref()
@@ -4433,6 +4522,10 @@ fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<(crate::pdf
 
     let (decoded, upscale) = run_pipeline(&raw, config, None, svg.as_ref(), svg_render, Some(&file_permit))?;
     Ok((crate::pdf::make_page(&decoded.img, config)?, upscale))
+}
+
+fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
+    process_one_to_pdf_path(&entry.file, config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4654,6 +4747,1371 @@ fn unique_merge_pdf(out_dir: &Path, rel: &str, config: &Config) -> PathBuf {
     candidate
 }
 
+// ── --max Merge engine ────────────────────────────────────────
+
+struct MergeGroupSpec {
+    final_path: PathBuf,
+    display_name: String,
+    ordered_files: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+struct StagedPdfPage {
+    input_path: PathBuf,
+    in_bytes: u64,
+    out_bytes: u64,
+    width: u32,
+    height: u32,
+    page_w: f64,
+    page_h: f64,
+    gray: bool,
+    dct: bool,
+    stream_offset: Option<u64>,
+    stream_len: Option<usize>,
+    prev_pdf_path: PathBuf,
+    current_quality: u8,
+    can_adjust_quality: bool,
+    can_resize: bool,
+    is_vector_pdf: bool,
+    upscale_note: Option<UpscaleNote>,
+}
+
+impl StagedPdfPage {
+    fn long_side(&self) -> u32 {
+        self.width.max(self.height)
+    }
+}
+
+#[derive(Clone)]
+enum MergePageOutcome {
+    Ok(StagedPdfPage),
+    Err(String),
+}
+
+#[derive(Clone)]
+struct StagedPdfGroup {
+    final_path: PathBuf,
+    display_name: String,
+    staged_pdf_path: Option<PathBuf>,
+    pdf_bytes: u64,
+    pages: Vec<MergePageOutcome>,
+}
+
+#[derive(Clone)]
+struct MergeCandidateSet {
+    groups: Vec<StagedPdfGroup>,
+    out_total: u64,
+    applied_quality: Option<u8>,
+    applied_cap: Option<u32>,
+}
+
+struct MaxMergeResult {
+    groups: Vec<StagedPdfGroup>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ok_pages: usize,
+    ok_pdfs: usize,
+    error_list: Vec<(String, String)>,
+    in_total: u64,
+    out_total: u64,
+    max_bytes: u64,
+    limit_met: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    passes: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    reused_pdfs: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    reused_pages: usize,
+    applied_quality: Option<u8>,
+    applied_cap: Option<u32>,
+}
+
+fn unique_merge_pdf_reserved(
+    out_dir: &Path,
+    rel: &str,
+    config: &Config,
+    used: &mut HashSet<String>,
+) -> PathBuf {
+    let collides = |p: &Path| fs_path(p).exists() || used.contains(&path_key(p));
+    let suffix = if config.keep_names { String::new() } else { build_suffix(config) };
+    let base = out_dir.join(format!("{}_Merged{}.pdf", rel, suffix));
+    if !collides(&base) {
+        used.insert(path_key(&base));
+        return base;
+    }
+    let (y, mo, d, h, mi, s) = local_now();
+    let stamp = format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, mi, s);
+    let mut candidate = out_dir.join(format!("{}_Merged{}_{}.pdf", rel, suffix, stamp));
+    let mut guard = 0u32;
+    while collides(&candidate) {
+        candidate = out_dir.join(format!(
+            "{}_Merged{}_{}_{}.pdf",
+            rel,
+            suffix,
+            stamp,
+            fastrand::u32(100..999)
+        ));
+        guard += 1;
+        if guard > 100 {
+            break;
+        }
+    }
+    used.insert(path_key(&candidate));
+    candidate
+}
+
+fn plan_merge_groups(
+    entries: &[InputEntry],
+    config: &Config,
+) -> (Vec<MergeGroupSpec>, Option<PathBuf>, HashMap<PathBuf, PathBuf>) {
+    let mut by_root: std::collections::BTreeMap<PathBuf, Vec<&InputEntry>> =
+        std::collections::BTreeMap::new();
+    for e in entries {
+        by_root.entry(e.root.clone()).or_default().push(e);
+    }
+
+    let global_out_dir = config.output.as_ref().map(PathBuf::from);
+    let mut base_to_unique: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut used_pdf_paths: HashSet<String> = HashSet::new();
+    let mut specs: Vec<MergeGroupSpec> = Vec::new();
+
+    for (root, root_entries) in &by_root {
+        let out_dir = if let Some(out) = &global_out_dir {
+            out.clone()
+        } else {
+            let any_removable = is_on_removable_drive(root);
+            let is_loose = root_entries.iter().all(|e| e.direct_file);
+            let base_dir = if any_removable {
+                exe_dir().join("SeaMaestroMerged")
+            } else if is_loose {
+                root.join("SeaMaestroMerged")
+            } else {
+                root.parent().unwrap_or(root).join("SeaMaestroMerged")
+            };
+            base_to_unique
+                .entry(base_dir.clone())
+                .or_insert_with(|| unique_output_dir(&base_dir))
+                .clone()
+        };
+
+        let groups = group_by_parent(root_entries);
+        let plans = merge_path_plans(&groups, root, &out_dir);
+
+        for (idx, dir, name) in plans {
+            let final_path = unique_merge_pdf_reserved(&dir, &name, config, &mut used_pdf_paths);
+            let display_name = final_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let mut ordered: Vec<PathBuf> = groups[idx].files.iter().map(|e| e.file.clone()).collect();
+            ordered.sort_by_key(|p| path_key(p));
+            specs.push(MergeGroupSpec {
+                final_path,
+                display_name,
+                ordered_files: ordered,
+            });
+        }
+    }
+
+    (specs, global_out_dir, base_to_unique)
+}
+
+fn staged_merge_pdf_path(staging_dir: &Path, pass_id: usize, group_idx: usize) -> PathBuf {
+    staging_dir.join(format!("m_p{}_g{}.pdf", pass_id, group_idx))
+}
+
+fn page_meta_from_written(
+    input_path: &Path,
+    in_bytes: u64,
+    page: &crate::pdf::PdfPage,
+    wp: crate::pdf::WrittenPage,
+    pdf_path: &Path,
+    config: &Config,
+    upscale: Option<UpscaleNote>,
+) -> StagedPdfPage {
+    match page {
+        crate::pdf::PdfPage::Raster {
+            width,
+            height,
+            page_w,
+            page_h,
+            gray,
+            dct,
+            data,
+        } => StagedPdfPage {
+            input_path: input_path.to_path_buf(),
+            in_bytes,
+            out_bytes: data.len() as u64,
+            width: *width,
+            height: *height,
+            page_w: *page_w,
+            page_h: *page_h,
+            gray: *gray,
+            dct: *dct,
+            stream_offset: wp.raster_stream.map(|(o, _)| o),
+            stream_len: wp.raster_stream.map(|(_, l)| l),
+            prev_pdf_path: pdf_path.to_path_buf(),
+            current_quality: config.quality,
+            can_adjust_quality: max_size::quality_adjustment_allowed(config, false),
+            can_resize: true,
+            is_vector_pdf: false,
+            upscale_note: upscale,
+        },
+        crate::pdf::PdfPage::Vector(vp) => StagedPdfPage {
+            input_path: input_path.to_path_buf(),
+            in_bytes,
+            out_bytes: wp.bytes_written,
+            width: vp.width,
+            height: vp.height,
+            page_w: vp.page_w,
+            page_h: vp.page_h,
+            gray: false,
+            dct: false,
+            stream_offset: None,
+            stream_len: None,
+            prev_pdf_path: pdf_path.to_path_buf(),
+            current_quality: config.quality,
+            can_adjust_quality: false,
+            can_resize: false,
+            is_vector_pdf: true,
+            upscale_note: None,
+        },
+    }
+}
+
+fn read_pdf_stream(
+    cache: &mut HashMap<PathBuf, fs::File>,
+    path: &Path,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    use std::io::Seek;
+    let file = match cache.entry(path.to_path_buf()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let f = fs::File::open(fs_path(path))?;
+            e.insert(f)
+        }
+    };
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn build_staged_merge_group(
+    spec: &MergeGroupSpec,
+    group_idx: usize,
+    staging_dir: &Path,
+    config: &Config,
+    pb: &Option<ProgressBar>,
+) -> StagedPdfGroup {
+    let staged_pdf = staged_merge_pdf_path(staging_dir, 0, group_idx);
+    let staged_fs = fs_path(&staged_pdf);
+
+    let fail_all = |err: String| StagedPdfGroup {
+        final_path: spec.final_path.clone(),
+        display_name: spec.display_name.clone(),
+        staged_pdf_path: None,
+        pdf_bytes: 0,
+        pages: spec
+            .ordered_files
+            .iter()
+            .map(|_| MergePageOutcome::Err(err.clone()))
+            .collect(),
+    };
+
+    let mut sink = match crate::pdf::PdfSink::create(&staged_fs) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_file(&staged_fs);
+            return fail_all(format!("{:#}", e));
+        }
+    };
+    if let Err(e) = sink.write_catalog() {
+        drop(sink);
+        let _ = fs::remove_file(&staged_fs);
+        return fail_all(format!("{:#}", e));
+    }
+
+    let group_total = spec.ordered_files.len();
+    let chunk = merge_chunk_len(group_total, config);
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut pages_out: Vec<MergePageOutcome> = Vec::with_capacity(group_total);
+    let mut written = 0usize;
+
+    let mut offset = 0usize;
+    while offset < group_total {
+        let end = (offset + chunk).min(group_total);
+        let slice = &spec.ordered_files[offset..end];
+        let chunk_workers = if config.cut { 1 } else { cpus.min(slice.len()).max(1) };
+        set_avif_threads(group_total, chunk_workers);
+        let task_idx = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task_idx = &task_idx;
+
+        std::thread::scope(|s| {
+            for _ in 0..chunk_workers {
+                let tx = tx.clone();
+                s.spawn(move || loop {
+                    let local = task_idx.fetch_add(1, Ordering::Relaxed);
+                    if local >= slice.len() {
+                        break;
+                    }
+                    let path = &slice[local];
+                    let in_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    let res = run_safely(|| process_one_to_pdf_path(path, config))
+                        .map_err(|e| format!("{:#}", e));
+                    if let Some(ref pb) = pb {
+                        pb.inc(1);
+                    }
+                    let _ = tx.send((offset + local, in_size, res));
+                });
+            }
+            drop(tx);
+        });
+
+        let mut results: Vec<(usize, u64, PdfTaskResult)> = rx.into_iter().collect();
+        results.sort_by_key(|(i, _, _)| *i);
+
+        for (idx, in_size, res) in results {
+            match res {
+                Ok((page, upscale)) => match sink.write_page(&page, written) {
+                    Ok(wp) => {
+                        let meta = page_meta_from_written(
+                            &spec.ordered_files[idx],
+                            in_size,
+                            &page,
+                            wp,
+                            &staged_pdf,
+                            config,
+                            upscale,
+                        );
+                        pages_out.push(MergePageOutcome::Ok(meta));
+                        written += 1;
+                    }
+                    Err(e) => {
+                        drop(sink);
+                        let _ = fs::remove_file(&staged_fs);
+                        return fail_all(format!("{:#}", e));
+                    }
+                },
+                Err(e) => {
+                    pages_out.push(MergePageOutcome::Err(e));
+                }
+            }
+        }
+        offset = end;
+    }
+
+    if written == 0 {
+        drop(sink);
+        let _ = fs::remove_file(&staged_fs);
+        return StagedPdfGroup {
+            final_path: spec.final_path.clone(),
+            display_name: spec.display_name.clone(),
+            staged_pdf_path: None,
+            pdf_bytes: 0,
+            pages: pages_out,
+        };
+    }
+
+    let pdf_bytes = match sink.finish(written) {
+        Ok(size) => size,
+        Err(e) => {
+            drop(sink);
+            let _ = fs::remove_file(&staged_fs);
+            return fail_all(format!("{:#}", e));
+        }
+    };
+    drop(sink);
+
+    StagedPdfGroup {
+        final_path: spec.final_path.clone(),
+        display_name: spec.display_name.clone(),
+        staged_pdf_path: Some(staged_pdf),
+        pdf_bytes,
+        pages: pages_out,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_staged_merge_group(
+    prev: &StagedPdfGroup,
+    group_idx: usize,
+    pass_id: usize,
+    staging_dir: &Path,
+    base_config: &Config,
+    page_plans: &[Option<Config>],
+    pb: &Option<ProgressBar>,
+) -> Result<(StagedPdfGroup, usize, usize)> {
+    if prev.staged_pdf_path.is_none() {
+        return Ok((prev.clone(), 0, 0));
+    }
+    if page_plans.iter().all(|p| p.is_none()) {
+        let reused_pages = prev
+            .pages
+            .iter()
+            .filter(|o| matches!(o, MergePageOutcome::Ok(_)))
+            .count();
+        return Ok((prev.clone(), 1, reused_pages));
+    }
+
+    let new_pdf = staged_merge_pdf_path(staging_dir, pass_id, group_idx);
+    let new_fs = fs_path(&new_pdf);
+
+    let mut sink = crate::pdf::PdfSink::create(&new_fs)?;
+    if let Err(e) = sink.write_catalog() {
+        drop(sink);
+        let _ = fs::remove_file(&new_fs);
+        return Err(e);
+    }
+
+    let group_total = prev.pages.len();
+    let chunk = merge_chunk_len(group_total, base_config);
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut new_pages: Vec<MergePageOutcome> = Vec::with_capacity(group_total);
+    let mut file_cache: HashMap<PathBuf, fs::File> = HashMap::new();
+    let mut written = 0usize;
+    let mut reused_pages = 0usize;
+
+    let mut offset = 0usize;
+    while offset < group_total {
+        let end = (offset + chunk).min(group_total);
+        let mut work: Vec<(usize, PathBuf, Config)> = Vec::new();
+        for (idx, (outcome, plan)) in prev
+            .pages
+            .iter()
+            .zip(page_plans.iter())
+            .enumerate()
+            .take(end)
+            .skip(offset)
+        {
+            if let MergePageOutcome::Ok(ref p) = outcome {
+                if let Some(ref fc) = plan {
+                    work.push((idx, p.input_path.clone(), fc.clone()));
+                } else if p.is_vector_pdf || p.stream_offset.is_none() || p.stream_len.is_none() {
+                    work.push((idx, p.input_path.clone(), base_config.clone()));
+                }
+            }
+        }
+
+        let mut fresh: HashMap<usize, (PdfTaskResult, Config)> = HashMap::new();
+        if !work.is_empty() {
+            let chunk_workers = if base_config.cut { 1 } else { cpus.min(work.len()).max(1) };
+            set_avif_threads(work.len(), chunk_workers);
+            let task_idx = AtomicUsize::new(0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let task_idx = &task_idx;
+            let work_ref = &work;
+
+            std::thread::scope(|s| {
+                for _ in 0..chunk_workers {
+                    let tx = tx.clone();
+                    s.spawn(move || loop {
+                        let i = task_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= work_ref.len() {
+                            break;
+                        }
+                        let (page_idx, ref path, ref fc) = work_ref[i];
+                        let res = run_safely(|| process_one_to_pdf_path(path, fc))
+                            .map_err(|e| format!("{:#}", e));
+                        if let Some(ref pb) = pb {
+                            pb.inc(1);
+                        }
+                        let _ = tx.send((page_idx, res, fc.clone()));
+                    });
+                }
+                drop(tx);
+            });
+
+            for (page_idx, res, fc) in rx {
+                fresh.insert(page_idx, (res, fc));
+            }
+        }
+
+        for idx in offset..end {
+            match &prev.pages[idx] {
+                MergePageOutcome::Err(e) => {
+                    new_pages.push(MergePageOutcome::Err(e.clone()));
+                }
+                MergePageOutcome::Ok(prev_p) => {
+                    if let Some((res, fc)) = fresh.remove(&idx) {
+                        match res {
+                            Ok((page, upscale)) => {
+                                let wp = match sink.write_page(&page, written) {
+                                    Ok(wp) => wp,
+                                    Err(e) => {
+                                        drop(sink);
+                                        let _ = fs::remove_file(&new_fs);
+                                        return Err(e);
+                                    }
+                                };
+                                let meta = page_meta_from_written(
+                                    &prev_p.input_path,
+                                    prev_p.in_bytes,
+                                    &page,
+                                    wp,
+                                    &new_pdf,
+                                    &fc,
+                                    upscale,
+                                );
+                                new_pages.push(MergePageOutcome::Ok(meta));
+                                written += 1;
+                                continue;
+                            }
+                            Err(e) => {
+                                // Fallback to previous valid raster stream if available, else abort rebuild.
+                                if let (Some(off), Some(len)) = (prev_p.stream_offset, prev_p.stream_len) {
+                                    let data = match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
+                                        Ok(d) => d,
+                                        Err(io_e) => {
+                                            drop(sink);
+                                            let _ = fs::remove_file(&new_fs);
+                                            return Err(io_e);
+                                        }
+                                    };
+                                    let page = crate::pdf::PdfPage::Raster {
+                                        width: prev_p.width,
+                                        height: prev_p.height,
+                                        page_w: prev_p.page_w,
+                                        page_h: prev_p.page_h,
+                                        gray: prev_p.gray,
+                                        dct: prev_p.dct,
+                                        data,
+                                    };
+                                    let wp = match sink.write_page(&page, written) {
+                                        Ok(wp) => wp,
+                                        Err(io_e) => {
+                                            drop(sink);
+                                            let _ = fs::remove_file(&new_fs);
+                                            return Err(io_e);
+                                        }
+                                    };
+                                    let mut kept = prev_p.clone();
+                                    kept.prev_pdf_path = new_pdf.clone();
+                                    kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
+                                    kept.stream_len = wp.raster_stream.map(|(_, l)| l);
+                                    new_pages.push(MergePageOutcome::Ok(kept));
+                                    written += 1;
+                                    reused_pages += 1;
+                                    continue;
+                                } else {
+                                    drop(sink);
+                                    let _ = fs::remove_file(&new_fs);
+                                    anyhow::bail!("{}", e);
+                                }
+                            }
+                        }
+                    }
+
+                    // Unchanged raster page: reuse compressed stream directly from prev_pdf_path.
+                    let (Some(off), Some(len)) = (prev_p.stream_offset, prev_p.stream_len) else {
+                        drop(sink);
+                        let _ = fs::remove_file(&new_fs);
+                        anyhow::bail!("missing raster stream offset for reused page");
+                    };
+                    let data = match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            drop(sink);
+                            let _ = fs::remove_file(&new_fs);
+                            return Err(e);
+                        }
+                    };
+                    let page = crate::pdf::PdfPage::Raster {
+                        width: prev_p.width,
+                        height: prev_p.height,
+                        page_w: prev_p.page_w,
+                        page_h: prev_p.page_h,
+                        gray: prev_p.gray,
+                        dct: prev_p.dct,
+                        data,
+                    };
+                    let wp = match sink.write_page(&page, written) {
+                        Ok(wp) => wp,
+                        Err(e) => {
+                            drop(sink);
+                            let _ = fs::remove_file(&new_fs);
+                            return Err(e);
+                        }
+                    };
+                    let mut kept = prev_p.clone();
+                    kept.prev_pdf_path = new_pdf.clone();
+                    kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
+                    kept.stream_len = wp.raster_stream.map(|(_, l)| l);
+                    new_pages.push(MergePageOutcome::Ok(kept));
+                    written += 1;
+                    reused_pages += 1;
+                }
+            }
+        }
+        offset = end;
+    }
+
+    drop(file_cache);
+    let pdf_bytes = match sink.finish(written) {
+        Ok(size) => size,
+        Err(e) => {
+            drop(sink);
+            let _ = fs::remove_file(&new_fs);
+            return Err(e);
+        }
+    };
+    drop(sink);
+
+    Ok((
+        StagedPdfGroup {
+            final_path: prev.final_path.clone(),
+            display_name: prev.display_name.clone(),
+            staged_pdf_path: Some(new_pdf),
+            pdf_bytes,
+            pages: new_pages,
+        },
+        0,
+        reused_pages,
+    ))
+}
+
+fn rebuild_merge_candidate(
+    base: &MergeCandidateSet,
+    pass_id: usize,
+    staging_dir: &Path,
+    base_config: &Config,
+    group_plans: &[Vec<Option<Config>>],
+    pb: &Option<ProgressBar>,
+) -> (MergeCandidateSet, usize, usize) {
+    let mut work_count = 0u64;
+    for (g, plans) in base.groups.iter().zip(group_plans.iter()) {
+        if g.staged_pdf_path.is_none() || plans.iter().all(|p| p.is_none()) {
+            continue;
+        }
+        for (page, plan) in g.pages.iter().zip(plans.iter()) {
+            if let MergePageOutcome::Ok(p) = page {
+                if plan.is_some() || p.is_vector_pdf || p.stream_offset.is_none() {
+                    work_count += 1;
+                }
+            }
+        }
+    }
+    if let Some(ref pb) = pb {
+        pb.set_length(work_count.max(1));
+        pb.set_position(0);
+    }
+
+    let mut groups = Vec::with_capacity(base.groups.len());
+    let mut reused_pdfs = 0usize;
+    let mut reused_pages = 0usize;
+    for (g_idx, (prev_g, plans)) in base.groups.iter().zip(group_plans.iter()).enumerate() {
+        match rebuild_staged_merge_group(
+            prev_g,
+            g_idx,
+            pass_id,
+            staging_dir,
+            base_config,
+            plans,
+            pb,
+        ) {
+            Ok((new_g, rp_pdf, rp_pages)) => {
+                reused_pdfs += rp_pdf;
+                reused_pages += rp_pages;
+                groups.push(new_g);
+            }
+            Err(_) => {
+                // Keep previous valid staged PDF on unexpected rebuild error.
+                groups.push(prev_g.clone());
+            }
+        }
+    }
+    let out_total = groups.iter().map(|g| g.pdf_bytes).fold(0u64, u64::saturating_add);
+    (
+        MergeCandidateSet {
+            groups,
+            out_total,
+            applied_quality: base.applied_quality,
+            applied_cap: base.applied_cap,
+        },
+        reused_pdfs,
+        reused_pages,
+    )
+}
+
+fn is_better_merge_reduction(
+    cand: &MergeCandidateSet,
+    best: &MergeCandidateSet,
+    max_bytes: u64,
+) -> bool {
+    let cand_fits = cand.out_total <= max_bytes;
+    let best_fits = best.out_total <= max_bytes;
+    match (cand_fits, best_fits) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => cand.out_total < best.out_total,
+    }
+}
+
+fn merge_adjustable_bytes(set: &MergeCandidateSet, floor: u8) -> u64 {
+    set.groups
+        .iter()
+        .flat_map(|g| g.pages.iter())
+        .filter_map(|o| match o {
+            MergePageOutcome::Ok(p) if p.can_adjust_quality && p.current_quality > floor => {
+                Some(p.out_bytes)
+            }
+            _ => None,
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+fn merge_size_items(set: &MergeCandidateSet, fast_jump_to_floor: Option<u8>) -> Vec<max_size::SizeItem> {
+    let mut items = Vec::new();
+    for g in &set.groups {
+        if g.staged_pdf_path.is_none() {
+            continue;
+        }
+        let mut pages_sum = 0u64;
+        for o in &g.pages {
+            if let MergePageOutcome::Ok(p) = o {
+                pages_sum = pages_sum.saturating_add(p.out_bytes);
+                let q_factor = match fast_jump_to_floor {
+                    Some(fq) if p.can_adjust_quality && p.current_quality > fq => {
+                        max_size::estimate_quality_factor(ImageFormat::Pdf, p.current_quality, fq)
+                    }
+                    _ => 1.0,
+                };
+                items.push(max_size::SizeItem {
+                    out_bytes: p.out_bytes,
+                    long_side: p.long_side(),
+                    can_resize: p.can_resize,
+                    quality_factor: q_factor,
+                });
+            }
+        }
+        let pdf_overhead = g.pdf_bytes.saturating_sub(pages_sum);
+        if pdf_overhead > 0 {
+            items.push(max_size::SizeItem {
+                out_bytes: pdf_overhead,
+                long_side: 0,
+                can_resize: false,
+                quality_factor: 1.0,
+            });
+        }
+    }
+    items
+}
+
+fn run_max_merge_engine(
+    specs: &[MergeGroupSpec],
+    staging_dir: &Path,
+    config: &Config,
+    max_bytes: u64,
+    pb: &Option<ProgressBar>,
+) -> MaxMergeResult {
+    let total_files: usize = specs.iter().map(|s| s.ordered_files.len()).sum();
+    if let Some(ref pb) = pb {
+        pb.set_length(total_files.max(1) as u64);
+        pb.set_position(0);
+    }
+
+    // ── Stage 1 (Pass 0): build all PDFs into staging ──────────
+    let mut groups0 = Vec::with_capacity(specs.len());
+    for (g_idx, spec) in specs.iter().enumerate() {
+        groups0.push(build_staged_merge_group(spec, g_idx, staging_dir, config, pb));
+    }
+    let out_total_0 = groups0.iter().map(|g| g.pdf_bytes).fold(0u64, u64::saturating_add);
+    let ok_pdfs_0 = groups0.iter().filter(|g| g.staged_pdf_path.is_some()).count();
+
+    let mut best = MergeCandidateSet {
+        groups: groups0,
+        out_total: out_total_0,
+        applied_quality: None,
+        applied_cap: None,
+    };
+    let mut current = best.clone();
+    let mut passes = 1usize;
+    let mut total_reused_pdfs = 0usize;
+    let mut total_reused_pages = 0usize;
+
+    // ── Stage 4: adaptive quality reduction + fast jump ────────
+    let mut fast_jump_to_floor: Option<u8> = None;
+
+    if ok_pdfs_0 > 0 && best.out_total > max_bytes {
+        if let Some(floor) = max_size::quality_floor(ImageFormat::Pdf) {
+            let adj_bytes_0 = merge_adjustable_bytes(&current, floor);
+            let fixed_q_0 = current.out_total.saturating_sub(adj_bytes_0);
+            let q0 = config.quality;
+
+            match max_size::plan_initial_quality_step(q0, floor, adj_bytes_0, fixed_q_0, max_bytes) {
+                max_size::QualityPlan::Skip => {}
+                max_size::QualityPlan::FastJumpToResize { floor } => {
+                    fast_jump_to_floor = Some(floor);
+                }
+                max_size::QualityPlan::TryQuality(q1) => {
+                    let plans1: Vec<Vec<Option<Config>>> = current
+                        .groups
+                        .iter()
+                        .map(|g| {
+                            g.pages
+                                .iter()
+                                .map(|o| match o {
+                                    MergePageOutcome::Ok(p)
+                                        if p.can_adjust_quality && p.current_quality > q1 =>
+                                    {
+                                        let mut fc = config.clone();
+                                        fc.quality = q1;
+                                        Some(fc)
+                                    }
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .collect();
+
+                    if plans1.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
+                        let (mut cand1, rp_pdf, rp_pages) = rebuild_merge_candidate(
+                            &current,
+                            passes,
+                            staging_dir,
+                            config,
+                            &plans1,
+                            pb,
+                        );
+                        passes += 1;
+                        total_reused_pdfs += rp_pdf;
+                        total_reused_pages += rp_pages;
+                        cand1.applied_quality = Some(q1);
+                        if is_better_merge_reduction(&cand1, &best, max_bytes) {
+                            best = cand1.clone();
+                        }
+                        current = cand1;
+
+                        if current.out_total <= max_bytes {
+                            if q1 == floor {
+                                if let Some(q_mid) = max_size::plan_midpoint_quality(
+                                    q0,
+                                    floor,
+                                    current.out_total,
+                                    max_bytes,
+                                ) {
+                                    let plans_mid: Vec<Vec<Option<Config>>> = current
+                                        .groups
+                                        .iter()
+                                        .map(|g| {
+                                            g.pages
+                                                .iter()
+                                                .map(|o| match o {
+                                                    MergePageOutcome::Ok(p)
+                                                        if p.can_adjust_quality
+                                                            && p.current_quality != q_mid =>
+                                                    {
+                                                        let mut fc = config.clone();
+                                                        fc.quality = q_mid;
+                                                        Some(fc)
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect()
+                                        })
+                                        .collect();
+                                    if plans_mid.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
+                                        let (mut cand_mid, rp_pdf, rp_pages) = rebuild_merge_candidate(
+                                            &current,
+                                            passes,
+                                            staging_dir,
+                                            config,
+                                            &plans_mid,
+                                            pb,
+                                        );
+                                        passes += 1;
+                                        total_reused_pdfs += rp_pdf;
+                                        total_reused_pages += rp_pages;
+                                        cand_mid.applied_quality = Some(q_mid);
+                                        if cand_mid.out_total <= max_bytes {
+                                            best = cand_mid;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if q1 > floor {
+                            let adj_bytes_1 = merge_adjustable_bytes(&current, floor);
+                            let fixed_q_1 = current.out_total.saturating_sub(adj_bytes_1);
+                            match max_size::plan_second_quality_step(
+                                q0,
+                                adj_bytes_0,
+                                q1,
+                                adj_bytes_1,
+                                fixed_q_1,
+                                floor,
+                                max_bytes,
+                            ) {
+                                max_size::QualityPlan::Skip => {}
+                                max_size::QualityPlan::FastJumpToResize { floor } => {
+                                    fast_jump_to_floor = Some(floor);
+                                }
+                                max_size::QualityPlan::TryQuality(q2) => {
+                                    let plans2: Vec<Vec<Option<Config>>> = current
+                                        .groups
+                                        .iter()
+                                        .map(|g| {
+                                            g.pages
+                                                .iter()
+                                                .map(|o| match o {
+                                                    MergePageOutcome::Ok(p)
+                                                        if p.can_adjust_quality
+                                                            && p.current_quality > q2 =>
+                                                    {
+                                                        let mut fc = config.clone();
+                                                        fc.quality = q2;
+                                                        Some(fc)
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect()
+                                        })
+                                        .collect();
+                                    if plans2.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
+                                        let (mut cand2, rp_pdf, rp_pages) = rebuild_merge_candidate(
+                                            &current,
+                                            passes,
+                                            staging_dir,
+                                            config,
+                                            &plans2,
+                                            pb,
+                                        );
+                                        passes += 1;
+                                        total_reused_pdfs += rp_pdf;
+                                        total_reused_pages += rp_pages;
+                                        cand2.applied_quality = Some(q2);
+                                        if is_better_merge_reduction(&cand2, &best, max_bytes) {
+                                            best = cand2.clone();
+                                        }
+                                        current = cand2;
+                                        if current.out_total > max_bytes && q2 > floor {
+                                            fast_jump_to_floor = Some(floor);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Stage 5: resolution capping (`cap_long_side`) ──────────
+    if ok_pdfs_0 > 0 && best.out_total > max_bytes {
+        let size_items = merge_size_items(&current, fast_jump_to_floor);
+        let cap1 = max_size::plan_cap_long_side(&size_items, max_bytes, max_size::CAP_SAFETY_MARGIN);
+
+        let mut any_resized_1 = false;
+        let plans_r1: Vec<Vec<Option<Config>>> = current
+            .groups
+            .iter()
+            .map(|g| {
+                g.pages
+                    .iter()
+                    .map(|o| match o {
+                        MergePageOutcome::Ok(p) => {
+                            let needs_resize =
+                                cap1.is_some_and(|cap| p.can_resize && p.long_side() > cap);
+                            let needs_quality = fast_jump_to_floor
+                                .is_some_and(|fq| p.can_adjust_quality && p.current_quality > fq);
+                            if !needs_resize && !needs_quality {
+                                return None;
+                            }
+                            let mut fc = config.clone();
+                            if let Some(fq) = fast_jump_to_floor {
+                                if p.can_adjust_quality {
+                                    fc.quality = fq.min(p.current_quality);
+                                }
+                            } else if p.can_adjust_quality {
+                                fc.quality = p.current_quality;
+                            }
+                            if needs_resize {
+                                fc.target_size =
+                                    capped_target_size(config.target_size.as_ref(), cap1.unwrap());
+                                any_resized_1 = true;
+                            }
+                            Some(fc)
+                        }
+                        MergePageOutcome::Err(_) => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        if plans_r1.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
+            let (mut cand_r1, rp_pdf, rp_pages) = rebuild_merge_candidate(
+                &current,
+                passes,
+                staging_dir,
+                config,
+                &plans_r1,
+                pb,
+            );
+            passes += 1;
+            total_reused_pdfs += rp_pdf;
+            total_reused_pages += rp_pages;
+            cand_r1.applied_quality = fast_jump_to_floor.or(current.applied_quality);
+            cand_r1.applied_cap = if any_resized_1 { cap1 } else { current.applied_cap };
+            if is_better_merge_reduction(&cand_r1, &best, max_bytes) {
+                best = cand_r1.clone();
+            }
+            current = cand_r1;
+
+            // At most 1 corrective pass if still over max_bytes and above MIN_LONG_SIDE.
+            if best.out_total > max_bytes {
+                if let Some(prev_cap) = cap1.filter(|&c| c > max_size::MIN_LONG_SIDE) {
+                    let size_items_2 = merge_size_items(&current, None);
+                    if let Some(mut cap2) = max_size::plan_cap_long_side(
+                        &size_items_2,
+                        max_bytes,
+                        max_size::CAP_CORRECTIVE_MARGIN,
+                    ) {
+                        if cap2 >= prev_cap {
+                            cap2 = max_size::MIN_LONG_SIDE;
+                        }
+                        let mut any_resized_2 = false;
+                        let plans_r2: Vec<Vec<Option<Config>>> = current
+                            .groups
+                            .iter()
+                            .map(|g| {
+                                g.pages
+                                    .iter()
+                                    .map(|o| match o {
+                                        MergePageOutcome::Ok(p)
+                                            if p.can_resize && p.long_side() > cap2 =>
+                                        {
+                                            let mut fc = config.clone();
+                                            if p.can_adjust_quality {
+                                                fc.quality = p.current_quality;
+                                            }
+                                            fc.target_size =
+                                                capped_target_size(config.target_size.as_ref(), cap2);
+                                            any_resized_2 = true;
+                                            Some(fc)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+
+                        if plans_r2.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
+                            let (mut cand_r2, rp_pdf, rp_pages) = rebuild_merge_candidate(
+                                &current,
+                                passes,
+                                staging_dir,
+                                config,
+                                &plans_r2,
+                                pb,
+                            );
+                            passes += 1;
+                            total_reused_pdfs += rp_pdf;
+                            total_reused_pages += rp_pages;
+                            cand_r2.applied_quality = current.applied_quality;
+                            cand_r2.applied_cap =
+                                if any_resized_2 { Some(cap2) } else { current.applied_cap };
+                            if is_better_merge_reduction(&cand_r2, &best, max_bytes) {
+                                best = cand_r2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Finalization: move winning staged PDFs into place ──────
+    let mut final_groups = Vec::with_capacity(best.groups.len());
+    let mut error_list: Vec<(String, String)> = Vec::new();
+    let mut ok_pages = 0usize;
+    let mut ok_pdfs = 0usize;
+    let mut in_total = 0u64;
+    let mut out_total = 0u64;
+
+    for (g_idx, mut g) in best.groups.into_iter().enumerate() {
+        let mut group_in = 0u64;
+        let mut group_ok_pages = 0usize;
+        for (p_idx, outcome) in g.pages.iter().enumerate() {
+            match outcome {
+                MergePageOutcome::Ok(p) => {
+                    group_ok_pages += 1;
+                    group_in = group_in.saturating_add(p.in_bytes);
+                }
+                MergePageOutcome::Err(err) => {
+                    let name = specs[g_idx]
+                        .ordered_files
+                        .get(p_idx)
+                        .and_then(|p| p.file_name())
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    error_list.push((name, err.clone()));
+                }
+            }
+        }
+
+        if let Some(ref staged_pdf) = g.staged_pdf_path {
+            match finalize_staged_file(staged_pdf, &g.final_path) {
+                Ok(()) => {
+                    let actual_len = fs::metadata(fs_path(&g.final_path))
+                        .map(|m| m.len())
+                        .unwrap_or(g.pdf_bytes);
+                    g.pdf_bytes = actual_len;
+                    ok_pdfs += 1;
+                    ok_pages += group_ok_pages;
+                    in_total = in_total.saturating_add(group_in);
+                    out_total = out_total.saturating_add(actual_len);
+                }
+                Err(err) => {
+                    g.staged_pdf_path = None;
+                    g.pdf_bytes = 0;
+                    error_list.push((g.display_name.clone(), format!("{:#}", err)));
+                }
+            }
+        }
+        final_groups.push(g);
+    }
+
+    let limit_met = ok_pdfs > 0 && out_total <= max_bytes;
+    MaxMergeResult {
+        groups: final_groups,
+        ok_pages,
+        ok_pdfs,
+        error_list,
+        in_total,
+        out_total,
+        max_bytes,
+        limit_met,
+        passes,
+        reused_pdfs: total_reused_pdfs,
+        reused_pages: total_reused_pages,
+        applied_quality: best.applied_quality,
+        applied_cap: best.applied_cap,
+    }
+}
+
+fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u64) {
+    let total = entries.len();
+    let start = std::time::Instant::now();
+    let m = msg();
+
+    let (specs, global_out_dir, base_to_unique) = plan_merge_groups(entries, config);
+    if let Some(out) = &global_out_dir {
+        if let Err(e) = fs::create_dir_all(fs_path(out)) {
+            eprintln!("  {}", m.err_mkdir.replacen("{}", &out.display().to_string(), 1));
+            eprintln!("  {:#}", e);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    captain_log(total);
+
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let pb: Option<ProgressBar> = if stderr_is_tty {
+        let pb = ProgressBar::new(total as u64);
+        pb.set_style(
+            ProgressStyle::with_template(
+                "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}",
+            )
+            .unwrap()
+            .progress_chars("█▓▒░ "),
+        );
+        pb.enable_steady_tick(std::time::Duration::from_millis(100));
+        pb.set_message(m.progress_pdf);
+        Some(pb)
+    } else {
+        None
+    };
+
+    let staging_anchor = global_out_dir
+        .clone()
+        .or_else(|| base_to_unique.values().next().cloned())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let staging = match max_size::StagingDir::create_near(&staging_anchor) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            eprintln!("  {} {:#}", m.mayday_captain, err);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let outcome = run_max_merge_engine(&specs, staging.path(), config, max_bytes, &pb);
+
+    if let Some(pb) = pb {
+        pb.finish_and_clear();
+    }
+    drop(staging);
+
+    // Final per-file log (once, after finalization).
+    let mut current = 0usize;
+    for (g_idx, g) in outcome.groups.iter().enumerate() {
+        for (p_idx, item) in g.pages.iter().enumerate() {
+            current += 1;
+            let input = &specs[g_idx].ordered_files[p_idx];
+            let name = input.file_name().unwrap_or_default().to_string_lossy();
+            match item {
+                MergePageOutcome::Ok(p) => {
+                    let in_size = p.in_bytes.max(1);
+                    let out_size = p.out_bytes;
+                    let pct = (out_size as f64 / in_size as f64) * 100.0;
+                    let remark = if pct < 20.0 {
+                        m.remark_great
+                    } else if pct < 50.0 {
+                        m.remark_good
+                    } else if pct < 80.0 {
+                        m.remark_ok
+                    } else if pct < 100.0 {
+                        m.remark_bail
+                    } else {
+                        m.remark_gain
+                    };
+                    let change_pct =
+                        ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
+                    let diff_str = if out_size < in_size {
+                        m.diff_down
+                            .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
+                            .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                    } else {
+                        m.diff_up
+                            .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
+                            .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                    };
+                    let line = fill_braces(
+                        m.file_line,
+                        &[
+                            current.to_string(),
+                            total.to_string(),
+                            short_name(&name, 28),
+                            short_name(&g.display_name, 28),
+                            human_size(p.in_bytes),
+                            human_size(out_size),
+                            diff_str,
+                            remark.to_string(),
+                        ],
+                    );
+                    eprintln!("{}", line);
+                    if let Some(note) = p.upscale_note {
+                        let text = m
+                            .note_upscale
+                            .replacen("{}", &note.w0.to_string(), 1)
+                            .replacen("{}", &note.h0.to_string(), 1)
+                            .replacen("{}", &note.tw.to_string(), 1)
+                            .replacen("{}", &note.th.to_string(), 1);
+                        eprintln!("  {}  {}", name, text);
+                    }
+                }
+                MergePageOutcome::Err(err) => {
+                    let line = m
+                        .file_error
+                        .replacen("{}", &current.to_string(), 1)
+                        .replacen("{}", &total.to_string(), 1)
+                        .replacen("{}", &short_name(&name, 28), 1);
+                    eprintln!("{}", line);
+                    eprintln!("  MAYDAY! {} — {}", name, err);
+                }
+            }
+        }
+    }
+
+    let in_total = outcome.in_total;
+    let out_total = outcome.out_total;
+
+    eprintln!("\n  ═══════════════════════════════════════════════");
+    eprintln!(
+        "  {}",
+        m.voyage_complete
+            .replacen("{}", &total.to_string(), 1)
+            .replacen("{}", &format_elapsed(start.elapsed()), 1)
+    );
+    if !outcome.error_list.is_empty() {
+        eprintln!(
+            "  {}",
+            m.voyage_errors
+                .replacen("{}", &outcome.error_list.len().to_string(), 1)
+        );
+    }
+
+    let (diff_str, pct_total, arrow) = if in_total > out_total {
+        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
+        (
+            m.cargo_discharged
+                .replacen("{}", &human_size(in_total - out_total), 1),
+            pct,
+            "↑",
+        )
+    } else if out_total > in_total {
+        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
+        (
+            m.cargo_took_on
+                .replacen("{}", &human_size(out_total - in_total), 1),
+            pct,
+            "↓",
+        )
+    } else {
+        (String::new(), 0.0, "=")
+    };
+
+    if in_total == out_total {
+        eprintln!(
+            "  {}",
+            m.cargo_line_nochange
+                .replacen("{}", &human_size(in_total), 1)
+                .replacen("{}", &human_size(out_total), 1)
+        );
+    } else {
+        eprintln!(
+            "  {}",
+            m.cargo_line
+                .replacen("{}", &human_size(in_total), 1)
+                .replacen("{}", &human_size(out_total), 1)
+                .replacen("{}", &diff_str, 1)
+                .replacen("{}", arrow, 1)
+                .replacen("{:.0}", &format!("{:.0}", pct_total), 1)
+        );
+    }
+
+    if outcome.ok_pdfs > 0 {
+        for line in format_max_summary_lines(
+            m,
+            out_total,
+            outcome.max_bytes,
+            outcome.limit_met,
+            outcome.applied_quality,
+            outcome.applied_cap,
+        ) {
+            eprintln!("{}", line);
+        }
+    }
+
+    let mut printed_dirs = HashSet::new();
+    if let Some(out) = &global_out_dir {
+        eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
+    } else {
+        for unique in base_to_unique.values() {
+            if printed_dirs.insert(unique.clone()) {
+                eprintln!(
+                    "  {}",
+                    m.output_label.replacen("{}", &unique.display().to_string(), 1)
+                );
+            }
+        }
+    }
+
+    eprintln!("  {}", random_funny_message());
+    if !outcome.error_list.is_empty() || !outcome.limit_met {
+        HAD_ERRORS.store(true, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod cli_tests {
     use clap::CommandFactory;
@@ -4845,6 +6303,20 @@ mod cli_tests {
         assert_eq!(super::fill_braces("{} {} {}", &["a".to_string(), "b".to_string()]), "a b {}");
         assert_eq!(super::fill_braces("{}", &["a".to_string(), "b".to_string()]), "a");
         assert_eq!(super::fill_braces("no slots", &["a".to_string()]), "no slots");
+    }
+
+    #[test]
+    fn human_size_uses_decimal_units() {
+        assert_eq!(super::human_size(0), "0 B");
+        assert_eq!(super::human_size(999), "999 B");
+        assert_eq!(super::human_size(1_000), "1.0 KB");
+        assert_eq!(super::human_size(1_500), "1.5 KB");
+        assert_eq!(super::human_size(999_999), "1000.0 KB");
+        assert_eq!(super::human_size(1_000_000), "1.0 MB");
+        assert_eq!(super::human_size(2_500_000), "2.5 MB");
+        assert_eq!(super::human_size(999_999_999), "1000.0 MB");
+        assert_eq!(super::human_size(1_000_000_000), "1.00 GB");
+        assert_eq!(super::human_size(2_500_000_000), "2.50 GB");
     }
 }
 
@@ -5478,6 +6950,537 @@ mod max_tests {
         assert!(res_mix.limit_met);
         assert!(out_valid.exists());
         assert!(!out_broken.exists());
+    }
+
+    fn merge_entries_for_root(root: &Path, files: &[PathBuf]) -> Vec<InputEntry> {
+        files
+            .iter()
+            .map(|f| InputEntry {
+                file: f.clone(),
+                root: root.to_path_buf(),
+                direct_file: false,
+            })
+            .collect()
+    }
+
+    fn run_merge_engine_in_dir(
+        dir: &Path,
+        entries: &[InputEntry],
+        cfg: &Config,
+        max_bytes: u64,
+    ) -> MaxMergeResult {
+        let (specs, _, _) = plan_merge_groups(entries, cfg);
+        let staging = max_size::StagingDir::create_near(dir).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let res = run_max_merge_engine(&specs, &staging_path, cfg, max_bytes, &None);
+        drop(staging);
+        assert!(!staging_path.exists(), "merge staging dir must be cleaned up on drop");
+        res
+    }
+
+    fn measure_merge_group_bytes(entries: &[InputEntry], cfg: &Config) -> Vec<u64> {
+        let tmp = TempTestDir::new("measure_merge");
+        let mut c = cfg.clone();
+        c.output = Some(tmp.path().join("m_out").to_string_lossy().into_owned());
+        let res = run_merge_engine_in_dir(tmp.path(), entries, &c, u64::MAX);
+        res.groups.iter().map(|g| g.pdf_bytes).collect()
+    }
+
+    fn assert_valid_pdf_with_pages(path: &Path, expected_pages: usize) -> Vec<u8> {
+        let bytes = fs::read(path).expect("PDF must exist on disk");
+        assert!(bytes.starts_with(b"%PDF-"), "missing PDF header: {}", path.display());
+        assert!(bytes.ends_with(b"%%EOF\n"), "missing PDF EOF: {}", path.display());
+        let text = String::from_utf8_lossy(&bytes);
+        let needle = format!("/Count {}", expected_pages);
+        assert!(text.contains(&needle), "expected {needle} in {}", path.display());
+        bytes
+    }
+
+    #[test]
+    fn max_merge_multifolder_fits_on_first_pass() {
+        let dir = TempTestDir::new("merge_pass1");
+        let root = dir.path().join("Trip");
+        let a = root.join("AlbumA");
+        let b = root.join("AlbumB");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        let f1 = a.join("01.png");
+        let f2 = a.join("02.png");
+        let f3 = b.join("01.png");
+        let f4 = b.join("02.png");
+        make_noisy_png(&f1, 600, 450, 11);
+        make_noisy_png(&f2, 600, 450, 12);
+        make_noisy_png(&f3, 600, 450, 13);
+        make_noisy_png(&f4, 600, 450, 14);
+
+        let entries = merge_entries_for_root(&root, &[f1, f2, f3, f4]);
+        let mut cfg = config_default();
+        cfg.merge = true;
+        cfg.format = ImageFormat::Pdf;
+        cfg.max_bytes = Some(5_000_000);
+        cfg.output = Some(dir.path().join("out").to_string_lossy().into_owned());
+
+        let res = run_merge_engine_in_dir(dir.path(), &entries, &cfg, 5_000_000);
+        assert!(res.limit_met);
+        assert_eq!(res.passes, 1, "must finish on pass 0 with zero extra passes");
+        assert_eq!(res.ok_pdfs, 2);
+        assert_eq!(res.ok_pages, 4);
+        assert!(res.error_list.is_empty());
+        assert_eq!(res.applied_quality, None);
+        assert_eq!(res.applied_cap, None);
+
+        let mut disk_sum = 0u64;
+        for g in &res.groups {
+            let bytes = assert_valid_pdf_with_pages(&g.final_path, 2);
+            assert!(g.display_name.contains("_Merged_max5mb.pdf"), "got {}", g.display_name);
+            disk_sum += bytes.len() as u64;
+        }
+        assert_eq!(disk_sum, res.out_total);
+        assert!(disk_sum <= 5_000_000);
+    }
+
+    #[test]
+    fn max_merge_multifolder_fits_via_quality_only_without_resizing() {
+        let dir = TempTestDir::new("merge_quality");
+        let root = dir.path().join("Batch");
+        let a = root.join("DirA");
+        let b = root.join("DirB");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        let f1 = a.join("01.png");
+        let f2 = a.join("02.png");
+        let f3 = b.join("01.png");
+        let f4 = b.join("02.png");
+        make_noisy_png(&f1, 900, 700, 21);
+        make_noisy_png(&f2, 900, 700, 22);
+        make_noisy_png(&f3, 900, 700, 23);
+        make_noisy_png(&f4, 900, 700, 24);
+
+        let entries = merge_entries_for_root(&root, &[f1, f2, f3, f4]);
+
+        let mut cfg85 = config_default();
+        cfg85.merge = true;
+        cfg85.format = ImageFormat::Pdf;
+        cfg85.quality = 85;
+        let total_85: u64 = measure_merge_group_bytes(&entries, &cfg85).into_iter().sum();
+
+        let mut cfg60 = cfg85.clone();
+        cfg60.quality = 60;
+        let total_60: u64 = measure_merge_group_bytes(&entries, &cfg60).into_iter().sum();
+        assert!(total_60 < total_85, "q60 ({total_60}) must be smaller than q85 ({total_85})");
+
+        let limit = (total_85 + total_60) / 2;
+        let mut cfg = cfg85;
+        cfg.max_bytes = Some(limit);
+        cfg.output = Some(dir.path().join("out").to_string_lossy().into_owned());
+
+        let res = run_merge_engine_in_dir(dir.path(), &entries, &cfg, limit);
+        assert!(res.limit_met, "quality-only merge must fit: {} <= {}", res.out_total, limit);
+        assert_eq!(res.ok_pdfs, 2);
+        assert!(res.applied_quality.is_some_and(|q| (60..85).contains(&q)));
+        assert_eq!(res.applied_cap, None, "must not resize when quality drop suffices");
+
+        let mut disk_sum = 0u64;
+        for g in &res.groups {
+            let bytes = assert_valid_pdf_with_pages(&g.final_path, 2);
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("/Width 900 /Height 700"), "resolution must stay 900x700");
+            disk_sum += bytes.len() as u64;
+            for p in &g.pages {
+                if let MergePageOutcome::Ok(meta) = p {
+                    assert_eq!((meta.width, meta.height), (900, 700));
+                }
+            }
+        }
+        assert_eq!(disk_sum, res.out_total);
+        assert!(disk_sum <= limit);
+    }
+
+    #[test]
+    fn max_merge_explicit_quality_reuses_small_folder_and_shrinks_large_folder() {
+        let dir = TempTestDir::new("merge_reuse");
+        let root = dir.path().join("Docs");
+        let small_dir = root.join("Small");
+        let large_dir = root.join("Large");
+        fs::create_dir_all(&small_dir).unwrap();
+        fs::create_dir_all(&large_dir).unwrap();
+
+        let s1 = small_dir.join("01.png");
+        let s2 = small_dir.join("02.png");
+        let l1 = large_dir.join("01.png");
+        let l2 = large_dir.join("02.png");
+        let l_small = large_dir.join("03_small.png");
+        make_noisy_png(&s1, 520, 400, 31);
+        make_noisy_png(&s2, 520, 400, 32);
+        make_noisy_png(&l1, 1600, 1200, 33);
+        make_noisy_png(&l2, 1600, 1200, 34);
+        make_noisy_png(&l_small, 520, 400, 35);
+
+        let entries = merge_entries_for_root(&root, &[s1, s2, l1, l2, l_small]);
+        let mut cfg = config_default();
+        cfg.merge = true;
+        cfg.format = ImageFormat::Pdf;
+        cfg.quality = 85;
+        cfg.quality_explicit = true;
+
+        let base_sizes = measure_merge_group_bytes(&entries, &cfg);
+        assert_eq!(base_sizes.len(), 2);
+        // Groups are sorted by path: Large (index 0) and Small (index 1).
+        let large_base = base_sizes[0];
+        let small_base = base_sizes[1];
+        let limit = small_base + large_base * 50 / 100;
+
+        cfg.max_bytes = Some(limit);
+        cfg.output = Some(dir.path().join("out").to_string_lossy().into_owned());
+
+        let res = run_merge_engine_in_dir(dir.path(), &entries, &cfg, limit);
+        assert!(res.limit_met, "mixed merge must fit: {} <= {}", res.out_total, limit);
+        assert_eq!(res.ok_pdfs, 2);
+        assert_eq!(res.applied_quality, None, "explicit quality must never drop");
+        assert!(
+            res.applied_cap.is_some_and(|c| (520..1600).contains(&c)),
+            "expected cap in 520..1600, got {:?}",
+            res.applied_cap
+        );
+        assert!(res.reused_pdfs >= 1, "Small folder PDF must be reused intact");
+        assert!(res.reused_pages >= 1, "small page inside Large PDF must be stream-reused");
+
+        let mut disk_sum = 0u64;
+        for g in &res.groups {
+            let expected = if g.display_name.contains("Large") { 3 } else { 2 };
+            let bytes = assert_valid_pdf_with_pages(&g.final_path, expected);
+            disk_sum += bytes.len() as u64;
+            for p in &g.pages {
+                if let MergePageOutcome::Ok(meta) = p {
+                    let fname = meta.input_path.file_name().unwrap().to_string_lossy();
+                    if g.display_name.contains("Small") || fname.contains("03_small") {
+                        assert_eq!(
+                            (meta.width, meta.height),
+                            (520, 400),
+                            "small pages must stay untouched"
+                        );
+                    } else {
+                        let long = meta.width.max(meta.height);
+                        assert!(
+                            (520..1600).contains(&long),
+                            "large pages must shrink, got {long}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(disk_sum, res.out_total);
+        assert!(disk_sum <= limit);
+    }
+
+    #[test]
+    fn max_merge_mixed_vector_svg_and_large_raster_keeps_svg_vector() {
+        let dir = TempTestDir::new("merge_svg_raster");
+        let root = dir.path().join("Mixed");
+        fs::create_dir_all(&root).unwrap();
+
+        let svg_path = root.join("01_logo.svg");
+        let svg_data = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#224488"/><circle cx="100" cy="50" r="35" fill="#ffcc00"/></svg>"##;
+        fs::write(&svg_path, svg_data).unwrap();
+
+        let r1 = root.join("02_photo.png");
+        let r2 = root.join("03_photo.png");
+        make_noisy_png(&r1, 1400, 1000, 41);
+        make_noisy_png(&r2, 1400, 1000, 42);
+
+        let entries = merge_entries_for_root(&root, &[svg_path, r1, r2]);
+        let mut cfg = config_default();
+        cfg.merge = true;
+        cfg.format = ImageFormat::Pdf;
+        cfg.quality = 85;
+        cfg.quality_explicit = true;
+
+        let base_total: u64 = measure_merge_group_bytes(&entries, &cfg).into_iter().sum();
+        let limit = base_total * 50 / 100;
+        cfg.max_bytes = Some(limit);
+        cfg.output = Some(dir.path().join("out").to_string_lossy().into_owned());
+
+        let res = run_merge_engine_in_dir(dir.path(), &entries, &cfg, limit);
+        assert!(res.limit_met, "mixed SVG+raster PDF must fit: {} <= {}", res.out_total, limit);
+        assert_eq!(res.ok_pdfs, 1);
+        assert_eq!(res.ok_pages, 3);
+
+        let g = &res.groups[0];
+        let bytes = assert_valid_pdf_with_pages(&g.final_path, 3);
+        assert_eq!(bytes.len() as u64, res.out_total);
+        assert!(res.out_total <= limit);
+
+        match &g.pages[0] {
+            MergePageOutcome::Ok(svg_meta) => {
+                assert!(svg_meta.is_vector_pdf, "SVG page must remain vector");
+                assert!(!svg_meta.can_resize, "vector SVG page must be fixed weight");
+                assert_eq!((svg_meta.width, svg_meta.height), (200, 100));
+            }
+            MergePageOutcome::Err(e) => panic!("SVG page failed: {e}"),
+        }
+        for idx in [1, 2] {
+            match &g.pages[idx] {
+                MergePageOutcome::Ok(rm) => {
+                    assert!(!rm.is_vector_pdf);
+                    assert!(rm.width.max(rm.height) < 1400, "raster page must downscale");
+                }
+                MergePageOutcome::Err(e) => panic!("raster page failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn max_merge_unreachable_limit_saves_smallest_pdfs_and_handles_corrupt_group() {
+        let dir = TempTestDir::new("merge_unreachable");
+        let root = dir.path().join("Set");
+        let g1 = root.join("Group1");
+        let g2 = root.join("Group2");
+        let broken = root.join("Broken");
+        fs::create_dir_all(&g1).unwrap();
+        fs::create_dir_all(&g2).unwrap();
+        fs::create_dir_all(&broken).unwrap();
+
+        let f1 = g1.join("a.png");
+        let f2 = g2.join("b.png");
+        let f_bad = broken.join("bad.jpg");
+        make_noisy_png(&f1, 1200, 900, 51);
+        make_noisy_png(&f2, 1200, 900, 52);
+        fs::write(&f_bad, b"definitely not a valid jpeg").unwrap();
+
+        let entries = merge_entries_for_root(&root, &[f1, f2, f_bad]);
+        let mut cfg = config_default();
+        cfg.merge = true;
+        cfg.format = ImageFormat::Pdf;
+        let baseline: u64 = measure_merge_group_bytes(&entries, &cfg).into_iter().sum();
+
+        let limit = 1_000; // 1 KB — impossible
+        cfg.max_bytes = Some(limit);
+        cfg.output = Some(dir.path().join("out").to_string_lossy().into_owned());
+
+        let res = run_merge_engine_in_dir(dir.path(), &entries, &cfg, limit);
+        assert!(!res.limit_met, "1 KB limit must be reported as exceeded");
+        assert_eq!(res.ok_pdfs, 2);
+        assert_eq!(res.ok_pages, 2);
+        assert_eq!(res.error_list.len(), 1);
+        assert!(res.out_total > limit);
+        assert!(
+            res.out_total < baseline,
+            "must save smallest achieved set ({}) instead of pass 0 ({})",
+            res.out_total,
+            baseline
+        );
+        assert_eq!(res.applied_quality, Some(60));
+        assert_eq!(res.applied_cap, Some(max_size::MIN_LONG_SIDE));
+
+        let mut disk_sum = 0u64;
+        for g in &res.groups {
+            if g.display_name.contains("Broken") {
+                assert!(!g.final_path.exists(), "empty corrupt group must not emit a PDF");
+            } else {
+                let bytes = assert_valid_pdf_with_pages(&g.final_path, 1);
+                disk_sum += bytes.len() as u64;
+                if let MergePageOutcome::Ok(meta) = &g.pages[0] {
+                    assert_eq!(meta.width.max(meta.height), max_size::MIN_LONG_SIDE);
+                }
+            }
+        }
+        assert_eq!(disk_sum, res.out_total);
+    }
+
+    #[test]
+    fn format_max_summary_lines_matches_en_and_ru_for_all_combinations() {
+        let en = lang::messages(lang::Lang::En);
+        let ru = lang::messages(lang::Lang::Ru);
+
+        // OK without details -> no parentheses
+        assert_eq!(
+            format_max_summary_lines(en, 16_800_000, 17_000_000, true, None, None),
+            vec!["  ✓ Limit 17 MB: result 16.8 MB"]
+        );
+        assert_eq!(
+            format_max_summary_lines(ru, 16_800_000, 17_000_000, true, None, None),
+            vec!["  ✓ Лимит 17 MB: получилось 16.8 MB"]
+        );
+
+        // OK with quality only
+        assert_eq!(
+            format_max_summary_lines(en, 16_800_000, 17_000_000, true, Some(75), None),
+            vec!["  ✓ Limit 17 MB: result 16.8 MB (quality 75)"]
+        );
+        assert_eq!(
+            format_max_summary_lines(ru, 16_800_000, 17_000_000, true, Some(75), None),
+            vec!["  ✓ Лимит 17 MB: получилось 16.8 MB (качество 75)"]
+        );
+
+        // OK with side only
+        assert_eq!(
+            format_max_summary_lines(en, 16_800_000, 17_000_000, true, None, Some(1820)),
+            vec!["  ✓ Limit 17 MB: result 16.8 MB (max side 1820 px)"]
+        );
+        assert_eq!(
+            format_max_summary_lines(ru, 16_800_000, 17_000_000, true, None, Some(1820)),
+            vec!["  ✓ Лимит 17 MB: получилось 16.8 MB (сторона ≤ 1820 px)"]
+        );
+
+        // OK with both quality and side
+        assert_eq!(
+            format_max_summary_lines(en, 16_800_000, 17_000_000, true, Some(60), Some(1820)),
+            vec!["  ✓ Limit 17 MB: result 16.8 MB (quality 60, max side 1820 px)"]
+        );
+        assert_eq!(
+            format_max_summary_lines(ru, 16_800_000, 17_000_000, true, Some(60), Some(1820)),
+            vec!["  ✓ Лимит 17 MB: получилось 16.8 MB (качество 60, сторона ≤ 1820 px)"]
+        );
+
+        // Exceeded without details -> no dangling semicolon
+        assert_eq!(
+            format_max_summary_lines(en, 19_400_000, 17_000_000, false, None, None),
+            vec![
+                "  ✗ Limit 17 MB: best 19.4 MB (+2.4 MB over limit)",
+                "  ⚠ Further compression would severely degrade images. Saved the smallest result.",
+            ]
+        );
+        assert_eq!(
+            format_max_summary_lines(ru, 19_400_000, 17_000_000, false, None, None),
+            vec![
+                "  ✗ Лимит 17 MB: минимум 19.4 MB (+2.4 MB сверх лимита)",
+                "  ⚠ Дальше сжимать нельзя без сильной потери качества. Сохранён самый компактный вариант.",
+            ]
+        );
+
+        // Exceeded with quality only
+        assert_eq!(
+            format_max_summary_lines(ru, 19_400_000, 17_000_000, false, Some(60), None),
+            vec![
+                "  ✗ Лимит 17 MB: минимум 19.4 MB (+2.4 MB сверх лимита; качество 60)",
+                "  ⚠ Дальше сжимать нельзя без сильной потери качества. Сохранён самый компактный вариант.",
+            ]
+        );
+
+        // Exceeded with side only
+        assert_eq!(
+            format_max_summary_lines(ru, 19_400_000, 17_000_000, false, None, Some(500)),
+            vec![
+                "  ✗ Лимит 17 MB: минимум 19.4 MB (+2.4 MB сверх лимита; сторона ≤ 500 px)",
+                "  ⚠ Дальше сжимать нельзя без сильной потери качества. Сохранён самый компактный вариант.",
+            ]
+        );
+
+        // Exceeded with both quality and side
+        assert_eq!(
+            format_max_summary_lines(en, 19_400_000, 17_000_000, false, Some(60), Some(500)),
+            vec![
+                "  ✗ Limit 17 MB: best 19.4 MB (+2.4 MB over limit; quality 60, max side 500 px)",
+                "  ⚠ Further compression would severely degrade images. Saved the smallest result.",
+            ]
+        );
+        assert_eq!(
+            format_max_summary_lines(ru, 19_400_000, 17_000_000, false, Some(60), Some(500)),
+            vec![
+                "  ✗ Лимит 17 MB: минимум 19.4 MB (+2.4 MB сверх лимита; качество 60, сторона ≤ 500 px)",
+                "  ⚠ Дальше сжимать нельзя без сильной потери качества. Сохранён самый компактный вариант.",
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_pool_planning_unifies_normal_and_merge_under_single_max_limit() {
+        let dir = TempTestDir::new("multi_pool");
+        let root_a = dir.path().join("DiskA").join("Photos");
+        let root_b = dir.path().join("DiskB").join("Photos");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let fa = root_a.join("same.png");
+        let fb = root_b.join("same.png");
+        make_noisy_png(&fa, 1000, 800, 81);
+        make_noisy_png(&fb, 1000, 800, 82);
+
+        // 1. Normal mode: two distinct pools keep their own output dirs and combine under one max_bytes.
+        let pools = vec![
+            Pool {
+                key: "c:".to_string(),
+                entries: vec![InputEntry {
+                    file: fa.clone(),
+                    root: root_a.clone(),
+                    direct_file: false,
+                }],
+            },
+            Pool {
+                key: "d:".to_string(),
+                entries: vec![InputEntry {
+                    file: fb.clone(),
+                    root: root_b.clone(),
+                    direct_file: false,
+                }],
+            },
+        ];
+        let mut cfg = config_default();
+        cfg.max_bytes = Some(150_000);
+        let (tasks, bases) = plan_multi_pool_tasks(&pools, &cfg);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(bases.len(), 2, "each pool keeps its own output base");
+        assert!(tasks[0].1.starts_with(dir.path().join("DiskA")));
+        assert!(tasks[1].1.starts_with(dir.path().join("DiskB")));
+
+        let res = run_engine_in_dir(dir.path(), &tasks, &cfg, 150_000);
+        assert!(res.limit_met, "combined multi-pool total must fit: {} <= 150000", res.out_total);
+        assert_eq!(res.ok_count, 2);
+        assert!(tasks[0].1.exists() && tasks[1].1.exists());
+        let actual_sum =
+            fs::metadata(&tasks[0].1).unwrap().len() + fs::metadata(&tasks[1].1).unwrap().len();
+        assert_eq!(actual_sum, res.out_total);
+        assert!(actual_sum <= 150_000);
+
+        // 1b. With shared --output dir, colliding filenames across pools get deduplicated.
+        let mut out_cfg = cfg.clone();
+        out_cfg.output = Some(dir.path().join("shared_out").to_string_lossy().into_owned());
+        out_cfg.output_is_dir = true;
+        let (shared_tasks, shared_bases) = plan_multi_pool_tasks(&pools, &out_cfg);
+        assert_eq!(shared_tasks.len(), 2);
+        assert_ne!(
+            path_key(&shared_tasks[0].1),
+            path_key(&shared_tasks[1].1),
+            "colliding filenames across pools must not overwrite each other"
+        );
+        assert_eq!(shared_bases.len(), 1);
+
+        // 2. Merge mode: entries from two distinct roots plan separate SeaMaestroMerged PDFs under one limit.
+        let entries_merge = vec![
+            InputEntry {
+                file: fa,
+                root: root_a,
+                direct_file: false,
+            },
+            InputEntry {
+                file: fb,
+                root: root_b,
+                direct_file: false,
+            },
+        ];
+        let mut merge_cfg = config_default();
+        merge_cfg.merge = true;
+        merge_cfg.format = ImageFormat::Pdf;
+        merge_cfg.max_bytes = Some(150_000);
+
+        let (specs, global_out, base_map) = plan_merge_groups(&entries_merge, &merge_cfg);
+        assert!(global_out.is_none());
+        assert_eq!(specs.len(), 2);
+        assert_eq!(base_map.len(), 2, "each root keeps its own SeaMaestroMerged directory");
+        assert!(specs[0].final_path.starts_with(dir.path().join("DiskA")));
+        assert!(specs[1].final_path.starts_with(dir.path().join("DiskB")));
+
+        let staging = max_size::StagingDir::create_near(dir.path()).unwrap();
+        let res_m = run_max_merge_engine(&specs, staging.path(), &merge_cfg, 150_000, &None);
+        drop(staging);
+        assert!(res_m.limit_met, "multi-root merge must fit under single limit: {}", res_m.out_total);
+        assert_eq!(res_m.ok_pdfs, 2);
+        let pdf_sum = fs::metadata(&specs[0].final_path).unwrap().len()
+            + fs::metadata(&specs[1].final_path).unwrap().len();
+        assert_eq!(pdf_sum, res_m.out_total);
+        assert!(pdf_sum <= 150_000);
     }
 }
 

@@ -150,6 +150,12 @@ pub(crate) fn single_page_pdf(img: &DynamicImage, config: &Config) -> Result<Vec
     page_pdf(make_page(img, config)?)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WrittenPage {
+    pub(crate) bytes_written: u64,
+    pub(crate) raster_stream: Option<(u64, usize)>,
+}
+
 pub(crate) struct PdfSink<W: Write> {
     w: W,
     pos: u64,
@@ -204,13 +210,21 @@ impl<W: Write> PdfSink<W> {
         self.end_obj()
     }
 
-    pub(crate) fn write_page(&mut self, page: &PdfPage, _index: usize) -> Result<()> {
-        match page {
+    pub(crate) fn write_page(&mut self, page: &PdfPage, _index: usize) -> Result<WrittenPage> {
+        let start_pos = self.pos;
+        let raster_stream = match page {
             PdfPage::Raster { width, height, page_w, page_h, gray, dct, data } => {
-                self.write_raster_page(*width, *height, *page_w, *page_h, *gray, *dct, data)
+                self.write_raster_page(*width, *height, *page_w, *page_h, *gray, *dct, data)?
             }
-            PdfPage::Vector(vp) => self.write_vector_page(vp),
-        }
+            PdfPage::Vector(vp) => {
+                self.write_vector_page(vp)?;
+                None
+            }
+        };
+        Ok(WrittenPage {
+            bytes_written: self.pos.saturating_sub(start_pos),
+            raster_stream,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -223,7 +237,7 @@ impl<W: Write> PdfSink<W> {
         gray: bool,
         dct: bool,
         data: &[u8],
-    ) -> Result<()> {
+    ) -> Result<Option<(u64, usize)>> {
         let page_w = fmt_num3(page_w);
         let page_h = fmt_num3(page_h);
         let page_id = self.alloc_id();
@@ -254,9 +268,11 @@ impl<W: Write> PdfSink<W> {
             "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {} /BitsPerComponent 8 /Filter {} /Length {} >>\nstream\n",
             width, height, cs, filter, data.len()
         ))?;
+        let stream_offset = self.pos;
         self.bytes(data)?;
         self.raw("\nendstream\n")?;
-        self.end_obj()
+        self.end_obj()?;
+        Ok(Some((stream_offset, data.len())))
     }
 
     fn write_vector_page(&mut self, vp: &VectorPage) -> Result<()> {
@@ -772,5 +788,42 @@ mod tests {
             streams.iter().any(|s| s.contains("4 0 0 4 0 0 cm")),
             "{streams:?}"
         );
+    }
+
+    #[test]
+    fn write_page_reports_exact_raster_stream_offset_and_vector_bytes() {
+        let payload = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0x33, 0xFF, 0xD9];
+        let raster = PdfPage::Raster {
+            width: 8,
+            height: 6,
+            page_w: 8.0,
+            page_h: 6.0,
+            gray: false,
+            dct: true,
+            data: payload.clone(),
+        };
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#00aa00"/></svg>"##;
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("svg");
+        let vector = PdfPage::Vector(
+            crate::svg_pdf::build_vector_page(&tree, 40, 20, false).expect("vector"),
+        );
+
+        let mut sink = super::PdfSink::new(Vec::new()).unwrap();
+        sink.write_catalog().unwrap();
+        let wp_r = sink.write_page(&raster, 0).unwrap();
+        let wp_v = sink.write_page(&vector, 1).unwrap();
+        let total = sink.finish(2).unwrap();
+        let pdf = sink.into_inner();
+        assert_eq!(pdf.len() as u64, total);
+
+        let (off, len) = wp_r.raster_stream.expect("raster must report stream offset");
+        assert_eq!(len, payload.len());
+        assert_eq!(&pdf[off as usize..off as usize + len], payload.as_slice());
+        assert!(wp_r.bytes_written > payload.len() as u64);
+
+        assert!(wp_v.raster_stream.is_none(), "vector must return None for raster_stream");
+        assert!(wp_v.bytes_written > 0);
+        assert!(payload.len() as u64 + wp_v.bytes_written < total);
     }
 }
