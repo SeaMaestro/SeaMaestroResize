@@ -170,6 +170,7 @@ mod encode;
 mod decode;
 mod jpeg_dct;
 mod rename;
+mod max_size;
 mod help;
 mod util;
 mod pdf;
@@ -253,6 +254,7 @@ fn cli_command() -> clap::Command {
     }
     cmd = cmd
         .mut_arg("size", |a| a.help(m.size_help).help_heading(m.h_resize))
+        .mut_arg("max", |a| a.help(m.max_help).help_heading(m.h_resize))
         .mut_arg("dpi", |a| a.help(m.dpi_help).help_heading(m.h_print))
         .mut_arg("quality", |a| a.help(m.quality_help).help_heading(m.h_resize))
         .mut_arg("format", |a| a.help(m.format_help).help_heading(m.h_resize))
@@ -352,6 +354,8 @@ enum EpChoice {
 struct Cli {
     #[arg(long, help_heading = "RESIZE")]
     size: Option<String>,
+    #[arg(long, value_name = "SIZE", help_heading = "RESIZE")]
+    max: Option<String>,
     #[arg(long, default_value_t = 300, help_heading = "PRINT",
           help = "DPI written into the file when a print size in cm is used: w20cm, h10cm (default 300)")]
     dpi: u32,
@@ -421,6 +425,8 @@ pub(crate) struct Config {
     pub(crate) lang: lang::Lang,
     target_size: Option<Size>,
     pub(crate) quality: u8,
+    pub(crate) quality_explicit: bool,
+    pub(crate) max_bytes: Option<u64>,
     pub(crate) format: ImageFormat,
     grayscale: bool,
     pub(crate) lossless: bool,
@@ -720,7 +726,7 @@ fn normalize_oneline_args(args: Vec<String>) -> Vec<String> {
             if body.is_empty() || body.contains('=') {
                 return a;
             }
-            for key in ["bg", "ep", "threads"] {
+            for key in ["bg", "ep", "threads", "max"] {
                 if let Some(rest) = body.strip_prefix(key) {
                     if !rest.is_empty() {
                         return format!("--{}={}", key, rest);
@@ -737,6 +743,8 @@ pub(crate) fn config_default() -> Config {
         lang: lang::Lang::En,
         target_size: None,
         quality: 85,
+        quality_explicit: false,
+        max_bytes: None,
         format: ImageFormat::Jpeg,
         grayscale: false,
         lossless: false,
@@ -765,6 +773,126 @@ pub(crate) fn config_default() -> Config {
         print_w_cm: None,
         print_h_cm: None,
     }
+}
+
+pub(crate) fn validate_max_config(config: &Config) -> Result<()> {
+    if config.max_bytes.is_none() {
+        return Ok(());
+    }
+    if config.cut {
+        anyhow::bail!("{}", msg().err_max_with_cut);
+    }
+    if config.print_w_cm.is_some() || config.print_h_cm.is_some() {
+        anyhow::bail!("{}", msg().err_max_with_print);
+    }
+    let is_pdf = config.merge || config.format == ImageFormat::Pdf;
+    if is_pdf && (config.lossless || (config.quality_explicit && config.quality == 100)) {
+        anyhow::bail!("{}", msg().err_max_pdf_lossless);
+    }
+    Ok(())
+}
+
+fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -> Result<bool> {
+    let vs = |name: &str| {
+        matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
+    };
+
+    if vs("dpi") {
+        if cli.dpi < 1 || cli.dpi > 10_000 {
+            anyhow::bail!("{}", msg().err_dpi_range.replacen("{}", &cli.dpi.to_string(), 1));
+        }
+        config.dpi = cli.dpi;
+    }
+    resolve_print(config)?;
+
+    if vs("quality") {
+        config.quality = cli.quality;
+        config.quality_explicit = true;
+    }
+    if vs("max") {
+        if let Some(ref raw) = cli.max {
+            config.max_bytes = Some(max_size::parse_max_size(raw)?);
+        }
+    }
+    if vs("bw") {
+        config.grayscale = cli.bw;
+    }
+    if vs("lossless") {
+        config.lossless = cli.lossless;
+    }
+    if vs("progressive") {
+        config.progressive = cli.progressive;
+    }
+    if vs("sharpen") {
+        config.sharpen = cli.sharpen;
+    }
+    if vs("scan") {
+        config.scan = cli.scan;
+    }
+    if vs("crop") {
+        config.crop = cli.crop;
+    }
+    if vs("no_pause") {
+        config.no_pause = cli.no_pause;
+    }
+    if vs("shanty") {
+        config.shanty = cli.shanty;
+    }
+    if vs("keep_exif") {
+        config.keep_exif = cli.keep_exif;
+    }
+    if vs("merge") {
+        config.merge = cli.merge;
+    }
+    if vs("output") {
+        config.output = cli.output.clone();
+    }
+    if vs("preview") {
+        config.preview_dir = cli.preview.clone();
+    }
+    if vs("cut") || vs("nocut") {
+        config.cut = cli.cut && !cli.nocut;
+    }
+    if vs("tile") {
+        config.tile = cli.tile;
+    }
+    if vs("de_fringe") {
+        config.de_fringe = cli.de_fringe;
+    }
+    if vs("hard") {
+        config.raw_alpha = false;
+    } else if vs("soft") {
+        config.raw_alpha = true;
+    }
+    if vs("no_refine") {
+        config.no_refine = cli.no_refine;
+    }
+    if vs("name") {
+        config.keep_names = cli.name;
+    }
+    if vs("profile") {
+        config.profile = cli.profile;
+    }
+    if vs("bg") {
+        config.bg_color = cli.bg.clone();
+    }
+    if vs("ep") {
+        config.ep = match cli.ep {
+            EpChoice::Cpu => 1,
+            EpChoice::Dml => 2,
+            EpChoice::Auto => 0,
+        };
+    }
+    if vs("threads") {
+        config.threads = cli.threads;
+    }
+    let format_set = vs("format");
+    if format_set {
+        if let Some(f) = cli.format {
+            config.format = f;
+        }
+    }
+    Ok(format_set)
 }
 
 fn run() -> Result<Config> {
@@ -807,98 +935,8 @@ fn run() -> Result<Config> {
         };
         config.lang = detected;
 
-        let vs = |name: &str| {
-            matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
-        };
-
-        if vs("dpi") {
-            if cli.dpi < 1 || cli.dpi > 10_000 {
-                anyhow::bail!("{}", msg().err_dpi_range.replacen("{}", &cli.dpi.to_string(), 1));
-            }
-            config.dpi = cli.dpi;
-        }
-        resolve_print(&mut config)?;
-
-        if vs("quality") {
-            config.quality = cli.quality;
-        }
-        if vs("bw") {
-            config.grayscale = cli.bw;
-        }
-        if vs("lossless") {
-            config.lossless = cli.lossless;
-        }
-        if vs("progressive") {
-            config.progressive = cli.progressive;
-        }
-        if vs("sharpen") {
-            config.sharpen = cli.sharpen;
-        }
-        if vs("scan") {
-            config.scan = cli.scan;
-        }
-        if vs("crop") {
-            config.crop = cli.crop;
-        }
-        if vs("no_pause") {
-            config.no_pause = cli.no_pause;
-        }
-        if vs("shanty") {
-            config.shanty = cli.shanty;
-        }
-        if vs("keep_exif") {
-            config.keep_exif = cli.keep_exif;
-        }
-        if vs("merge") {
-            config.merge = cli.merge;
-        }
-        if vs("output") {
-            config.output = cli.output.clone();
-        }
-        if vs("preview") {
-            config.preview_dir = cli.preview.clone();
-        }
-        if vs("cut") || vs("nocut") {
-            config.cut = cli.cut && !cli.nocut;
-        }
-        if vs("tile") {
-            config.tile = cli.tile;
-        }
-        if vs("de_fringe") {
-            config.de_fringe = cli.de_fringe;
-        }
-        if vs("hard") {
-            config.raw_alpha = false;
-        } else if vs("soft") {
-            config.raw_alpha = true;
-        }
-        if vs("no_refine") {
-            config.no_refine = cli.no_refine;
-        }
-        if vs("name") {
-            config.keep_names = cli.name;
-        }
-        if vs("profile") {
-            config.profile = cli.profile;
-        }
-        if vs("bg") {
-            config.bg_color = cli.bg.clone();
-        }
-        if vs("ep") {
-            config.ep = match cli.ep {
-                EpChoice::Cpu => 1,
-                EpChoice::Dml => 2,
-                EpChoice::Auto => 0,
-            };
-        }
-        if vs("threads") {
-            config.threads = cli.threads;
-        }
-        if vs("format") {
-            if let Some(f) = cli.format {
-                config.format = f;
-            }
-        } else {
+        let format_set = apply_cli_flags(&mut config, &cli, &matches)?;
+        if !format_set {
             rename::apply_cut_format_default(&mut config);
         }
         let unknown = rename::ignored_tokens();
@@ -929,6 +967,10 @@ fn run() -> Result<Config> {
             }
         }
         resolve_print(&mut config)?;
+        if config.merge {
+            config.format = ImageFormat::Pdf;
+        }
+        validate_max_config(&config)?;
 
         let entries = collect_input_files(&cli.files);
         let mut stdin_buf: Option<Vec<u8>> = None;
@@ -971,8 +1013,8 @@ fn run() -> Result<Config> {
             HAD_ERRORS.store(true, Ordering::Relaxed);
             return Ok(config);
         }
-        if config.merge {
-            config.format = ImageFormat::Pdf;
+        if config.max_bytes.is_some() && stdin_buf.is_some() {
+            anyhow::bail!("{}", msg().err_max_with_stdin);
         }
         if entries.len() > 1 && config.output.is_some() && !config.merge {
             config.output_is_dir = true;
@@ -1037,6 +1079,7 @@ fn run() -> Result<Config> {
     if config.merge {
         config.format = ImageFormat::Pdf;
     }
+    validate_max_config(&config)?;
     if config.cut && !config.format.carries_alpha() && config.bg_color.is_none() {
         config.bg_color = Some("white".to_string());
         eprintln!("  {}", msg().note_drop_bg_white);
@@ -1903,6 +1946,9 @@ fn is_lossless_mode(config: &Config) -> bool {
 }
 
 fn build_suffix(config: &Config) -> String {
+    if config.keep_names {
+        return String::new();
+    }
     let mut parts = Vec::new();
     if let Some(ref size) = config.target_size {
         match size {
@@ -1914,8 +1960,14 @@ fn build_suffix(config: &Config) -> String {
         }
     }
     if config.cut { parts.push("cut".to_string()); }
-    if !config.format.is_lossless() && !is_lossless_mode(config) {
+    if !config.format.is_lossless()
+        && !is_lossless_mode(config)
+        && (config.max_bytes.is_none() || config.quality_explicit)
+    {
         parts.push(format!("q{}", config.quality));
+    }
+    if let Some(max_bytes) = config.max_bytes {
+        parts.push(max_size::format_max_token(max_bytes));
     }
     if config.grayscale { parts.push("bw".to_string()); }
     if config.crop { parts.push("crop".to_string()); }
@@ -2740,6 +2792,14 @@ fn auto_orient(img: image::DynamicImage, raw_bytes: &[u8]) -> image::DynamicImag
 
 // ── banner ────────────────────────────────────────────────────
 
+fn banner_quality_value(config: &Config, m: &lang::Messages) -> String {
+    if config.max_bytes.is_some() && !config.quality_explicit {
+        m.quality_auto.to_string()
+    } else {
+        format!("{}", config.quality)
+    }
+}
+
 fn banner(config: &Config) {
     let m = msg();
     let size_str = match &config.target_size {
@@ -2785,7 +2845,10 @@ fn banner(config: &Config) {
     pairs.push((m.label_size, size_str));
     pairs.push((m.label_format, fmt_str));
     if !config.format.is_lossless() && !is_lossless_mode(config) {
-        pairs.push((m.label_quality, format!("{}", config.quality)));
+        pairs.push((m.label_quality, banner_quality_value(config, m)));
+    }
+    if let Some(max_bytes) = config.max_bytes {
+        pairs.push((m.label_max, max_size::format_max_decimal(max_bytes)));
     }
     if is_lossless_mode(config) {
         pairs.push((m.label_lossless, m.on.to_string()));
@@ -3910,6 +3973,193 @@ mod print_tests {
         c.dpi = 150;
         resolve_print(&mut c).unwrap();
         assert!(matches!(c.target_size, Some(Size::Width(1181))));
+    }
+}
+
+#[cfg(test)]
+mod max_tests {
+    use super::*;
+
+    fn apply_cli(mut base: Config, raw_args: &[&str]) -> Result<Config> {
+        let args = normalize_oneline_args(raw_args.iter().map(|s| s.to_string()).collect());
+        let matches = cli_command().try_get_matches_from(&args)?;
+        let cli = Cli::from_arg_matches(&matches)?;
+        apply_cli_flags(&mut base, &cli, &matches)?;
+        Ok(base)
+    }
+
+    #[test]
+    fn cli_max_parses_and_overrides_exe_token() {
+        let c = apply_cli(config_default(), &["SeaMaestro.exe", "--max", "17MB"]).unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+
+        let c = apply_cli(config_default(), &["SeaMaestro.exe", "--max", "17 MB"]).unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+
+        let c = apply_cli(config_default(), &["SeaMaestro.exe", "--max17MB"]).unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+
+        let c = apply_cli(config_default(), &["SeaMaestro.exe", "--max500kb"]).unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+
+        let exe_cfg = Config::from_stem("SeaMaestro_max10mb").unwrap();
+        assert_eq!(exe_cfg.max_bytes, Some(10_000_000));
+        let overridden = apply_cli(exe_cfg.clone(), &["SeaMaestro_max10mb.exe", "--max", "2.5MB"]).unwrap();
+        assert_eq!(overridden.max_bytes, Some(2_500_000));
+
+        let kept = apply_cli(exe_cfg, &["SeaMaestro_max10mb.exe", "--bw"]).unwrap();
+        assert_eq!(kept.max_bytes, Some(10_000_000));
+
+        assert!(apply_cli(config_default(), &["SeaMaestro.exe", "--max", "0"]).is_err());
+        assert!(apply_cli(config_default(), &["SeaMaestro.exe", "--max", "abc"]).is_err());
+    }
+
+    #[test]
+    fn cli_quality_sets_quality_explicit_even_for_85() {
+        let default_cfg = apply_cli(config_default(), &["SeaMaestro.exe", "--max", "5MB"]).unwrap();
+        assert_eq!(default_cfg.quality, 85);
+        assert!(!default_cfg.quality_explicit);
+
+        let explicit_85 = apply_cli(config_default(), &["SeaMaestro.exe", "--quality", "85"]).unwrap();
+        assert_eq!(explicit_85.quality, 85);
+        assert!(explicit_85.quality_explicit);
+
+        let explicit_75 = apply_cli(config_default(), &["SeaMaestro.exe", "--quality", "75"]).unwrap();
+        assert_eq!(explicit_75.quality, 75);
+        assert!(explicit_75.quality_explicit);
+    }
+
+    #[test]
+    fn validate_max_config_rejects_incompatible_modes() {
+        let mut cut = config_default();
+        cut.max_bytes = Some(5_000_000);
+        cut.cut = true;
+        assert!(validate_max_config(&cut).is_err());
+
+        let mut print_w = config_default();
+        print_w.max_bytes = Some(5_000_000);
+        print_w.print_w_cm = Some(20.0);
+        assert!(validate_max_config(&print_w).is_err());
+
+        let mut print_h = config_default();
+        print_h.max_bytes = Some(5_000_000);
+        print_h.print_h_cm = Some(10.0);
+        assert!(validate_max_config(&print_h).is_err());
+
+        let mut merge_lossless = config_default();
+        merge_lossless.max_bytes = Some(5_000_000);
+        merge_lossless.merge = true;
+        merge_lossless.format = ImageFormat::Pdf;
+        merge_lossless.lossless = true;
+        assert!(validate_max_config(&merge_lossless).is_err());
+
+        let mut merge_q100 = config_default();
+        merge_q100.max_bytes = Some(5_000_000);
+        merge_q100.merge = true;
+        merge_q100.format = ImageFormat::Pdf;
+        merge_q100.quality = 100;
+        merge_q100.quality_explicit = true;
+        assert!(validate_max_config(&merge_q100).is_err());
+
+        let mut pdf_lossless = config_default();
+        pdf_lossless.max_bytes = Some(5_000_000);
+        pdf_lossless.format = ImageFormat::Pdf;
+        pdf_lossless.lossless = true;
+        assert!(validate_max_config(&pdf_lossless).is_err());
+
+        let mut pdf_q100 = config_default();
+        pdf_q100.max_bytes = Some(5_000_000);
+        pdf_q100.format = ImageFormat::Pdf;
+        pdf_q100.quality = 100;
+        pdf_q100.quality_explicit = true;
+        assert!(validate_max_config(&pdf_q100).is_err());
+    }
+
+    #[test]
+    fn validate_max_config_allows_valid_combinations() {
+        let mut webp_lossless = config_default();
+        webp_lossless.max_bytes = Some(5_000_000);
+        webp_lossless.format = ImageFormat::WebP;
+        webp_lossless.lossless = true;
+        assert!(validate_max_config(&webp_lossless).is_ok());
+
+        let mut jpeg_q100 = config_default();
+        jpeg_q100.max_bytes = Some(5_000_000);
+        jpeg_q100.format = ImageFormat::Jpeg;
+        jpeg_q100.quality = 100;
+        jpeg_q100.quality_explicit = true;
+        assert!(validate_max_config(&jpeg_q100).is_ok());
+
+        let mut merge_q80 = config_default();
+        merge_q80.max_bytes = Some(5_000_000);
+        merge_q80.merge = true;
+        merge_q80.format = ImageFormat::Pdf;
+        merge_q80.quality = 80;
+        merge_q80.quality_explicit = true;
+        assert!(validate_max_config(&merge_q80).is_ok());
+
+        let mut merge_default = config_default();
+        merge_default.max_bytes = Some(5_000_000);
+        merge_default.merge = true;
+        merge_default.format = ImageFormat::Pdf;
+        assert!(validate_max_config(&merge_default).is_ok());
+
+        let mut without_max = config_default();
+        without_max.cut = true;
+        without_max.print_w_cm = Some(20.0);
+        without_max.merge = true;
+        without_max.lossless = true;
+        assert!(validate_max_config(&without_max).is_ok());
+    }
+
+    #[test]
+    fn build_suffix_handles_max_quality_explicit_and_keep_names() {
+        let mut c = config_default();
+        c.max_bytes = Some(17_000_000);
+        assert_eq!(build_suffix(&c), "_max17mb");
+
+        let mut c = config_default();
+        c.max_bytes = Some(17_000_000);
+        c.quality = 75;
+        c.quality_explicit = true;
+        assert_eq!(build_suffix(&c), "_q75_max17mb");
+
+        let mut c = config_default();
+        c.max_bytes = Some(500_000);
+        c.quality = 85;
+        c.quality_explicit = true;
+        assert_eq!(build_suffix(&c), "_q85_max500kb");
+
+        let mut c = config_default();
+        c.max_bytes = Some(17_000_000);
+        c.quality = 75;
+        c.quality_explicit = true;
+        c.keep_names = true;
+        assert_eq!(build_suffix(&c), "");
+
+        let c = config_default();
+        assert_eq!(build_suffix(&c), "_q85");
+    }
+
+    #[test]
+    fn banner_quality_shows_auto_only_for_max_without_explicit_quality() {
+        let m_en = lang::messages(lang::Lang::En);
+        let m_ru = lang::messages(lang::Lang::Ru);
+        let m_el = lang::messages(lang::Lang::El);
+
+        let mut c = config_default();
+        assert_eq!(banner_quality_value(&c, m_en), "85");
+
+        c.max_bytes = Some(17_000_000);
+        assert_eq!(banner_quality_value(&c, m_en), "auto");
+        assert_eq!(banner_quality_value(&c, m_ru), "авто");
+        assert_eq!(banner_quality_value(&c, m_el), "αυτόματο");
+
+        c.quality_explicit = true;
+        assert_eq!(banner_quality_value(&c, m_en), "85");
+
+        c.quality = 75;
+        assert_eq!(banner_quality_value(&c, m_en), "75");
     }
 }
 

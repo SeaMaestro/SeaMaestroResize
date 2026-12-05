@@ -22,7 +22,11 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
         let m = cap.get(0).unwrap();
         if m.len() != t.len() { return false; }
         let q: u8 = cap[1].parse().unwrap_or(0);
-        if q > 0 && q <= 100 { config.quality = q; return true; }
+        if q > 0 && q <= 100 {
+            config.quality = q;
+            config.quality_explicit = true;
+            return true;
+        }
         return false;
     }
 
@@ -134,6 +138,16 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
         if let Ok(d) = rest.parse::<u32>() {
             if (1..=10000).contains(&d) {
                 config.dpi = d;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if let Some(rest) = t.strip_prefix("max") {
+        if !rest.is_empty() && !rest.chars().any(char::is_whitespace) {
+            if let Ok(bytes) = crate::max_size::parse_max_size(rest) {
+                config.max_bytes = Some(bytes);
                 return true;
             }
         }
@@ -427,6 +441,7 @@ fn apply_parts(config: &mut Config, token: &str) -> bool {
 }
 
 static Q_RE: OnceLock<Regex> = OnceLock::new();
+static MAX_RE: OnceLock<Regex> = OnceLock::new();
 static CM_RE: OnceLock<Regex> = OnceLock::new();
 static W_BARE_RE: OnceLock<Regex> = OnceLock::new();
 static L_RE: OnceLock<Regex> = OnceLock::new();
@@ -442,6 +457,9 @@ fn get_cm_re() -> &'static Regex {
 }
 fn get_q_re() -> &'static Regex {
     Q_RE.get_or_init(|| Regex::new(r"(?i)^q(\d{1,3})").unwrap())
+}
+fn get_max_re() -> &'static Regex {
+    MAX_RE.get_or_init(|| Regex::new(r"(?i)^max\d+(?:\.\d+)?(?:kb|mb)?").unwrap())
 }
 fn get_pct_re() -> &'static Regex {
     PCT_RE.get_or_init(|| Regex::new(r"(?i)^(\d{1,3})(?:pct|p|%)").unwrap())
@@ -510,6 +528,30 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
         return Some((&s[..m.end()], &s[m.end()..]));
     }
 
+    if let Some(cap) = get_max_re().captures(s) {
+        let m = cap.get(0).unwrap();
+        let mut end = m.end();
+        let matched = &s[..end];
+        let after = &s[end..];
+        let has_unit = matched
+            .as_bytes()
+            .last()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'b'));
+        if !has_unit && !after.is_empty() {
+            let first = after.as_bytes()[0];
+            if matches!(first, b'k' | b'K' | b'm' | b'M') {
+                let after_lower = after.to_ascii_lowercase();
+                let collides = after_lower.starts_with("merge")
+                    || after_lower.starts_with("mono")
+                    || after_lower.starts_with("max");
+                if !collides {
+                    end += 1;
+                }
+            }
+        }
+        return Some((&s[..end], &s[end..]));
+    }
+
     if let Some(cap) = get_l_re().captures(s) {
         let m = cap.get(0).unwrap();
         return Some((&s[..m.end()], &s[m.end()..]));
@@ -575,6 +617,8 @@ mod tests {
             lang: Lang::En,
             target_size: None,
             quality: 85,
+            quality_explicit: false,
+            max_bytes: None,
             format: ImageFormat::Jpeg,
             grayscale: false,
             lossless: false,
@@ -883,5 +927,72 @@ mod tests {
     fn glued_size_tokens_accept_uppercase_letters() {
         assert_eq!(try_match_at_start("W800H600"), Some(("W800", "H600")));
         assert_eq!(try_match_at_start("W20CMH10CM"), Some(("W20CM", "H10CM")));
+    }
+
+    #[test]
+    fn exe_token_max_separated_and_glued() {
+        let c = Config::from_stem("SeaMaestro_max17").unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+        assert!(!c.quality_explicit);
+
+        let c = Config::from_stem("SeaMaestro_max500kb").unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+
+        let c = Config::from_stem("SeaMaestro_MAX1.5MB").unwrap();
+        assert_eq!(c.max_bytes, Some(1_500_000));
+
+        let c = Config::from_stem("SeaMaestro_max500k_webp").unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+        assert!(matches!(c.format, ImageFormat::WebP));
+
+        let c = Config::from_stem("SeaMaestro1920max17").unwrap();
+        assert!(matches!(c.target_size, Some(Size::LongEdge(1920))));
+        assert_eq!(c.max_bytes, Some(17_000_000));
+
+        let c = Config::from_stem("SeaMaestro_max17mb_webp").unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+        assert!(matches!(c.format, ImageFormat::WebP));
+
+        let c = Config::from_stem("SeaMaestro_max17mbwebp").unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+        assert!(matches!(c.format, ImageFormat::WebP));
+
+        let c = Config::from_stem("SeaMaestro_max17merge").unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+        assert!(c.merge);
+
+        let c = Config::from_stem("SeaMaestro_max17mono").unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+        assert!(c.grayscale);
+
+        let c = Config::from_stem("SeaMaestro1920max17m").unwrap();
+        assert!(matches!(c.target_size, Some(Size::LongEdge(1920))));
+        assert_eq!(c.max_bytes, Some(17_000_000));
+
+        let c = Config::from_stem("SeaMaestro_max0").unwrap();
+        assert_eq!(c.max_bytes, None);
+
+        let c = Config::from_stem("SeaMaestro_maxabc").unwrap();
+        assert_eq!(c.max_bytes, None);
+    }
+
+    #[test]
+    fn exe_quality_token_sets_quality_explicit_even_for_default_85() {
+        let c = Config::from_stem("SeaMaestro_w800").unwrap();
+        assert_eq!(c.quality, 85);
+        assert!(!c.quality_explicit);
+
+        let c = Config::from_stem("SeaMaestro_q85").unwrap();
+        assert_eq!(c.quality, 85);
+        assert!(c.quality_explicit);
+
+        let c = Config::from_stem("SeaMaestro1920jpgq85").unwrap();
+        assert_eq!(c.quality, 85);
+        assert!(c.quality_explicit);
+
+        let c = Config::from_stem("SeaMaestro_q75_max10mb").unwrap();
+        assert_eq!(c.quality, 75);
+        assert!(c.quality_explicit);
+        assert_eq!(c.max_bytes, Some(10_000_000));
     }
 }
