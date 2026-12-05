@@ -7,22 +7,30 @@ licenses require these notices to be included with binary distributions.
 
 - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
 - Project: https://github.com/strukturag/libheif
-- License text: https://www.gnu.org/licenses/lgpl-3.0.html
+- License text: [licenses/LGPL-3.0.txt](licenses/LGPL-3.0.txt),
+  [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt)
+  (upstream: https://www.gnu.org/licenses/lgpl-3.0.html)
 
 libheif is distributed under LGPL-3.0. The source code of libheif is
-available at the project link above, and the source code of SeaMaestroResize
-is available in this repository, so the application may be relinked against
-a modified libheif.
+available at the project link above, with exact source versions pinned in
+[`vcpkg.json`](vcpkg.json) (and its baseline in
+[`vcpkg-configuration.json`](vcpkg-configuration.json)) in this repository.
+The source code of SeaMaestroResize is available in this repository, so the
+application may be relinked against a modified libheif.
 
 ## libde265 — HEIC/HEIF decoding
 
 - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
 - Project: https://github.com/strukturag/libde265
-- License text: https://www.gnu.org/licenses/lgpl-3.0.html
+- License text: [licenses/LGPL-3.0.txt](licenses/LGPL-3.0.txt),
+  [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt)
+  (upstream: https://www.gnu.org/licenses/lgpl-3.0.html)
 
 libde265 is linked into libheif for HEIC/HEIF decoding. It is distributed
 under LGPL-3.0. The source code of libde265 is available at the project link
-above, and the source code of SeaMaestroResize is available in this
+above, with exact source versions pinned in [`vcpkg.json`](vcpkg.json)
+(and its baseline in [`vcpkg-configuration.json`](vcpkg-configuration.json))
+in this repository. The source code of SeaMaestroResize is available in this
 repository, so the application may be relinked against a modified libde265.
 
 ## libavif — AVIF
@@ -130,11 +138,18 @@ Copyright (c) Microsoft Corporation, Daan Leijen. Licensed under the MIT License
 
 ## DirectML — GPU execution provider for ONNX Runtime (bundled in the cut build)
 
-- License: MIT
-- Project: https://github.com/microsoft/DirectML
-- License text: https://github.com/microsoft/DirectML/blob/master/LICENSE
+- License: Microsoft Software License Terms (proprietary redistributable binary;
+  `github.com/microsoft/DirectML` covers only headers and samples under MIT,
+  not the `DirectML.dll` binary)
+- NuGet package: https://www.nuget.org/packages/Microsoft.AI.DirectML
+  (bundled binary: [1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4))
+- Project (headers and samples): https://github.com/microsoft/DirectML
 - Embedded in: `SeaMaestroCut.exe`; unpacked on first cut into
   `%LOCALAPPDATA%\SeaMaestro\ort\<key>\DirectML.dll`
+
+`DirectML.dll` is distributed as an unmodified redistributable binary from the
+`Microsoft.AI.DirectML` NuGet package under the proprietary Microsoft Software
+License Terms included in that package (`LICENSE.txt`).
 
 ## Other Rust crates
 

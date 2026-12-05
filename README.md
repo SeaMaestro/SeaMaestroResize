@@ -506,6 +506,7 @@ and others.
 HEIC/HEIF support uses libheif and libde265, both licensed under LGPL-3.0.
 When distributing the binary you must comply with LGPL-3.0 — in particular,
 make the libheif and libde265 source available and allow relinking.
+For SeaMaestro itself, the LGPL-3.0 relinking requirement is satisfied by the open source code and [`vcpkg.json`](vcpkg.json) in this repository.
 
 mimalloc (MIT) is used as the global allocator.
 

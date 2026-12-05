@@ -78,7 +78,7 @@ fails to start, check Windows Security → Protection history.
 
 ## 📄 License
 
-MIT. See LICENSE and THIRD_PARTY_LICENSES.md.
+MIT. See [LICENSE](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/LICENSE) and [THIRD_PARTY_LICENSES.md](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/THIRD_PARTY_LICENSES.md).
 
 ---
 

@@ -41,8 +41,9 @@ jobs:
         shell: pwsh
         run: |
           $deps = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).dependencies | ConvertTo-Json -Compress -Depth 10
+          $cfg = Get-Content vcpkg-configuration.json -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 10
           $sha = [System.Security.Cryptography.SHA256]::Create()
-          $bytes = [System.Text.Encoding]::UTF8.GetBytes($deps)
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes("$deps|$cfg")
           $hash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLower()
           "deps_hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -145,13 +146,13 @@ jobs:
           Get-Content release_notes_current.md | Select-String 'SHA-256|^Size:' | Write-Host
 
       - name: Create GitHub Release
-        run: gh release create "${{ github.ref_name }}" --title "SeaMaestro ${{ github.ref_name }}" --notes-file release_notes_current.md "dist/SeaMaestro.exe#SeaMaestro_${{ github.ref_name }}.exe" "dist/SeaMaestroCut.exe#SeaMaestroCut_${{ github.ref_name }}.exe" "checksums.txt"
+        run: gh release create "${{ github.ref_name }}" --title "SeaMaestro ${{ github.ref_name }}" --notes-file release_notes_current.md "dist/SeaMaestro.exe#SeaMaestro_${{ github.ref_name }}.exe" "dist/SeaMaestroCut.exe#SeaMaestroCut_${{ github.ref_name }}.exe" "checksums.txt" "LICENSE" "THIRD_PARTY_LICENSES.md"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: VirusTotal scan of the released executables
         id: vt
-        if: ${{ always() && env.VT_API_KEY != '' }}
+        if: ${{ success() && env.VT_API_KEY != '' }}
         continue-on-error: true
         uses: crazy-max/ghaction-virustotal@v5
         with:
@@ -162,7 +163,7 @@ jobs:
             dist/SeaMaestroCut.exe
 
       - name: Report the VirusTotal outcome
-        if: ${{ always() && env.VT_API_KEY == '' }}
+        if: ${{ success() && env.VT_API_KEY == '' }}
         shell: pwsh
         run: |
           Write-Host 'VT_API_KEY secret is not set - the VirusTotal scan was skipped.'
