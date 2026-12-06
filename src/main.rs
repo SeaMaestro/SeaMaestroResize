@@ -4354,6 +4354,19 @@ fn probe_resize_pixel_info(raw: &[u8], is_svg: bool, config: &Config) -> (u64, u
     (4, 4, true)
 }
 
+fn cover_crop_box(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f64, f64, f64, f64) {
+    let w0 = src_w.max(1) as f64;
+    let h0 = src_h.max(1) as f64;
+    let target_ratio = dst_w.max(1) as f64 / dst_h.max(1) as f64;
+    if w0 / h0 > target_ratio {
+        let cw = h0 * target_ratio;
+        ((w0 - cw) / 2.0, 0.0, cw, h0)
+    } else {
+        let ch = w0 / target_ratio;
+        (0.0, (h0 - ch) / 2.0, w0, ch)
+    }
+}
+
 fn contain_fit_dims(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
     let sw = src_w.max(1) as f64;
     let sh = src_h.max(1) as f64;
@@ -4452,10 +4465,26 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
             Some(Size::Dimensions(dw, dh)) => (*dw, *dh),
             _ => (tw, th),
         };
-        let r_need = if config.target_size.is_some() && base_dims != (rw, rh) {
-            trim::resize_peak_bytes(base_dims.0, base_dims.1, rw, rh, eff_bpp, may_have_alpha)
-        } else {
-            0
+        let r_need = match config.target_size.as_ref() {
+            Some(Size::Dimensions(dw, dh)) => {
+                let (cl, ct, cw, ch) = cover_crop_box(base_dims.0, base_dims.1, *dw, *dh);
+                trim::resize_peak_bytes_cropped(
+                    base_dims.0,
+                    base_dims.1,
+                    cl,
+                    ct,
+                    cw,
+                    ch,
+                    *dw,
+                    *dh,
+                    eff_bpp,
+                    may_have_alpha,
+                )
+            }
+            Some(_) if base_dims != (rw, rh) => {
+                trim::resize_peak_bytes(base_dims.0, base_dims.1, rw, rh, eff_bpp, may_have_alpha)
+            }
+            _ => 0,
         };
         let (ew, eh) = if is_svg { (tw, th) } else { (rw, rh) };
         (r_need, ew, eh)
@@ -4852,10 +4881,26 @@ fn post_decode_stage_need(
             Some(Size::Dimensions(dw, dh)) => (*dw, *dh),
             _ => target_dims,
         };
-        let r_need = if config.target_size.is_some() && decoded_dims != (rw, rh) {
-            trim::resize_peak_bytes(decoded_dims.0, decoded_dims.1, rw, rh, eff_bpp, eff_alpha)
-        } else {
-            0
+        let r_need = match config.target_size.as_ref() {
+            Some(Size::Dimensions(dw, dh)) => {
+                let (cl, ct, cw, ch) = cover_crop_box(decoded_dims.0, decoded_dims.1, *dw, *dh);
+                trim::resize_peak_bytes_cropped(
+                    decoded_dims.0,
+                    decoded_dims.1,
+                    cl,
+                    ct,
+                    cw,
+                    ch,
+                    *dw,
+                    *dh,
+                    eff_bpp,
+                    eff_alpha,
+                )
+            }
+            Some(_) if decoded_dims != (rw, rh) => {
+                trim::resize_peak_bytes(decoded_dims.0, decoded_dims.1, rw, rh, eff_bpp, eff_alpha)
+            }
+            _ => 0,
         };
         (r_need, rw, rh)
     };
@@ -5580,9 +5625,14 @@ struct UpscaleNote {
 
 type PdfTaskResult = Result<(crate::pdf::PdfPage, Option<UpscaleNote>), String>;
 
-fn check_resize_target(
+#[allow(clippy::too_many_arguments)]
+fn check_resize_target_cropped(
     src_w: u32,
     src_h: u32,
+    crop_left: f64,
+    crop_top: f64,
+    crop_w: f64,
+    crop_h: f64,
     tw: u32,
     th: u32,
     bpp: u64,
@@ -5602,13 +5652,39 @@ fn check_resize_target(
         .checked_mul(th as u64)
         .and_then(|px| px.checked_mul(bpp.max(1)))
         .ok_or_else(|| mem_too_large_err(u64::MAX, max_alloc))?;
-    let peak = trim::resize_peak_bytes(src_w, src_h, tw, th, bpp, has_alpha);
+    let peak = trim::resize_peak_bytes_cropped(
+        src_w, src_h, crop_left, crop_top, crop_w, crop_h, tw, th, bpp, has_alpha,
+    );
     if let Some(sb) = stage_budget.as_deref_mut() {
         sb.ensure_peak(peak)?;
     } else if dst_bytes > max_alloc || peak > max_alloc {
         return Err(mem_too_large_err(peak, max_alloc));
     }
     Ok(())
+}
+
+fn check_resize_target(
+    src_w: u32,
+    src_h: u32,
+    tw: u32,
+    th: u32,
+    bpp: u64,
+    has_alpha: bool,
+    stage_budget: &mut Option<&mut StageBudget<'_>>,
+) -> Result<()> {
+    check_resize_target_cropped(
+        src_w,
+        src_h,
+        0.0,
+        0.0,
+        src_w as f64,
+        src_h as f64,
+        tw,
+        th,
+        bpp,
+        has_alpha,
+        stage_budget,
+    )
 }
 
 fn check_fallback_resize_peak(
@@ -5693,27 +5769,23 @@ fn apply_resize(
     }
     let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
     let has_alpha = img.color().has_alpha();
-    check_resize_target(w0, h0, tw, th, bpp, has_alpha, &mut stage_budget)?;
     let out = match size {
-        Size::Width(tw) => {
-            let h = ((img.height() as f64 * *tw as f64 / img.width() as f64) as u32).max(1);
-            resize_dynamic(img, *tw, h, ResizeOptions::new(), &mut stage_budget)?
-        }
-        Size::Height(th) => {
-            let w = ((img.width() as f64 * *th as f64 / img.height() as f64) as u32).max(1);
-            resize_dynamic(img, w, *th, ResizeOptions::new(), &mut stage_budget)?
-        }
         Size::Dimensions(tw, th) => {
+            let (left, top, cw, ch) = cover_crop_box(w0, h0, *tw, *th);
+            check_resize_target_cropped(
+                w0,
+                h0,
+                left,
+                top,
+                cw,
+                ch,
+                *tw,
+                *th,
+                bpp,
+                has_alpha,
+                &mut stage_budget,
+            )?;
             if img.pixel_type().is_some() {
-                let (w0, h0) = (img.width() as f64, img.height() as f64);
-                let target_ratio = *tw as f64 / *th as f64;
-                let (left, top, cw, ch) = if w0 / h0 > target_ratio {
-                    let cw = h0 * target_ratio;
-                    ((w0 - cw) / 2.0, 0.0, cw, h0)
-                } else {
-                    let ch = w0 / target_ratio;
-                    (0.0, (h0 - ch) / 2.0, w0, ch)
-                };
                 let opts = ResizeOptions::new().crop(left, top, cw, ch);
                 let mut dst = image::DynamicImage::new(*tw, *th, img.color());
                 let mut resizer = Resizer::new();
@@ -5734,28 +5806,42 @@ fn apply_resize(
             let y = (ih.saturating_sub(*th)) / 2;
             tmp.crop_imm(x, y, *tw, *th)
         }
-        Size::LongEdge(n) => {
-            if img.width() >= img.height() {
-                let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
-                resize_dynamic(img, *n, h, ResizeOptions::new(), &mut stage_budget)?
-            } else {
-                let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
-                resize_dynamic(img, w, *n, ResizeOptions::new(), &mut stage_budget)?
+        _ => {
+            check_resize_target(w0, h0, tw, th, bpp, has_alpha, &mut stage_budget)?;
+            match size {
+                Size::Width(tw) => {
+                    let h = ((img.height() as f64 * *tw as f64 / img.width() as f64) as u32).max(1);
+                    resize_dynamic(img, *tw, h, ResizeOptions::new(), &mut stage_budget)?
+                }
+                Size::Height(th) => {
+                    let w = ((img.width() as f64 * *th as f64 / img.height() as f64) as u32).max(1);
+                    resize_dynamic(img, w, *th, ResizeOptions::new(), &mut stage_budget)?
+                }
+                Size::Dimensions(..) => unreachable!(),
+                Size::LongEdge(n) => {
+                    if img.width() >= img.height() {
+                        let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
+                        resize_dynamic(img, *n, h, ResizeOptions::new(), &mut stage_budget)?
+                    } else {
+                        let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
+                        resize_dynamic(img, w, *n, ResizeOptions::new(), &mut stage_budget)?
+                    }
+                }
+                Size::MaxLongEdge(n) => {
+                    if img.width() >= img.height() {
+                        let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
+                        resize_dynamic(img, *n, h, ResizeOptions::new(), &mut stage_budget)?
+                    } else {
+                        let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
+                        resize_dynamic(img, w, *n, ResizeOptions::new(), &mut stage_budget)?
+                    }
+                }
+                Size::Percent(p) => {
+                    let w = ((img.width() as f64 * p) as u32).max(1);
+                    let h = ((img.height() as f64 * p) as u32).max(1);
+                    resize_dynamic(img, w, h, ResizeOptions::new(), &mut stage_budget)?
+                }
             }
-        }
-        Size::MaxLongEdge(n) => {
-            if img.width() >= img.height() {
-                let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
-                resize_dynamic(img, *n, h, ResizeOptions::new(), &mut stage_budget)?
-            } else {
-                let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
-                resize_dynamic(img, w, *n, ResizeOptions::new(), &mut stage_budget)?
-            }
-        }
-        Size::Percent(p) => {
-            let w = ((img.width() as f64 * p) as u32).max(1);
-            let h = ((img.height() as f64 * p) as u32).max(1);
-            resize_dynamic(img, w, h, ResizeOptions::new(), &mut stage_budget)?
         }
     };
     Ok((out, note))
@@ -12914,6 +13000,36 @@ mod trim_tests {
         assert_eq!(ok_budget.used(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resize_peak_cover_crop_estimate_matches_apply_resize_for_rgba16_dimensions() {
+        // Minimal 26-byte PNG header declaring 4000x2000 16-bit RGBA (bit_depth=16, color_type=6).
+        let mut png_hdr = vec![0u8; 26];
+        png_hdr[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_hdr[16..20].copy_from_slice(&4000u32.to_be_bytes());
+        png_hdr[20..24].copy_from_slice(&2000u32.to_be_bytes());
+        png_hdr[24] = 16;
+        png_hdr[25] = 6;
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.target_size = Some(Size::Dimensions(4000, 4000));
+
+        let (cl, ct, cw, ch) = cover_crop_box(4000, 2000, 4000, 4000);
+        assert_eq!((cl, ct, cw, ch), (1000.0, 0.0, 2000.0, 2000.0));
+
+        let expected_peak =
+            trim::resize_peak_bytes_cropped(4000, 2000, cl, ct, cw, ch, 4000, 4000, 8, true);
+        assert_eq!(expected_peak, 320_000_000);
+        assert!(expected_peak > 256 * 1024 * 1024);
+
+        let pre = compute_need_inner(&png_hdr, 4000, 2000, 4000, 2000, (4000, 2000), false, &cfg);
+        let post = post_decode_stage_need((4000, 2000), (8000, 4000), 8, true, &cfg);
+        assert!(
+            pre >= expected_peak && post >= expected_peak,
+            "pre ({pre}) and post ({post}) must cover cropped resize peak ({expected_peak})"
+        );
     }
 }
 

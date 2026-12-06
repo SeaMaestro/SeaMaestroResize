@@ -1071,17 +1071,26 @@ fn scan_bbox_and_soft(img: &DynamicImage) -> Option<BboxScan> {
     None
 }
 
-/// Estimates peak RAM in bytes held during a `fast_image_resize 6.1.0` convolution resize:
+/// Estimates peak RAM in bytes held during a `fast_image_resize 6.1.0` convolution resize with an
+/// explicit source crop box `(crop_left, crop_top, crop_w, crop_h)`:
 /// - live `src` buffer (`src_w × src_h × bpp`),
 /// - premultiplication copy (`alpha_buffer`, same size as `src`, ONLY when `has_alpha`),
-/// - intermediate 2-pass separable convolution buffer (`convolution_buffer`, ONLY when both axes change:
-///   `u8` runs vertical pass first → `<= src_w × dst_h`, while `u16`/`f32` runs horizontal pass first
-///   → `<= dst_w × src_h`; taking `max(src_w × dst_h, dst_w × src_h)` is exact for proportional resizes
-///   and upper-bounds both paths),
+/// - intermediate 2-pass separable convolution buffer (`convolution_buffer`), allocated whenever
+///   BOTH horizontal and vertical passes run (per `fast_image_resize 6.1.0` `src/resizer.rs:378-455`:
+///   `need_h = crop_w != dst_w || crop_left != crop_left.round()`,
+///   `need_v = crop_h != dst_h || crop_top != crop_top.round()`):
+///   `u8` runs vertical pass first (`<= ceil(crop_w) × dst_h`), while `u16`/`f32` runs horizontal
+///   pass first (`<= dst_w × ceil(crop_h)`); taking `max(ceil(crop_w) × dst_h, dst_w × ceil(crop_h))`
+///   upper-bounds both paths,
 /// - live `dst` buffer (`dst_w × dst_h × bpp`).
-pub(crate) fn resize_peak_bytes(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resize_peak_bytes_cropped(
     src_w: u32,
     src_h: u32,
+    crop_left: f64,
+    crop_top: f64,
+    crop_w: f64,
+    crop_h: f64,
     dst_w: u32,
     dst_h: u32,
     bpp: u64,
@@ -1095,9 +1104,21 @@ pub(crate) fn resize_peak_bytes(
         .saturating_mul(dst_h as u64)
         .saturating_mul(bpp);
     let premul_bytes = if has_alpha { src_bytes } else { 0 };
-    let conv_bytes = if src_w != dst_w && src_h != dst_h {
-        let v_first = (src_w as u64).saturating_mul(dst_h as u64);
-        let h_first = (dst_w as u64).saturating_mul(src_h as u64);
+    let need_h = crop_w != dst_w as f64 || crop_left != crop_left.round();
+    let need_v = crop_h != dst_h as f64 || crop_top != crop_top.round();
+    let conv_bytes = if need_h && need_v {
+        let cw = if crop_w.is_finite() && crop_w > 0.0 {
+            (crop_w.ceil() as u64).clamp(1, src_w.max(1) as u64)
+        } else {
+            src_w as u64
+        };
+        let ch = if crop_h.is_finite() && crop_h > 0.0 {
+            (crop_h.ceil() as u64).clamp(1, src_h.max(1) as u64)
+        } else {
+            src_h as u64
+        };
+        let v_first = cw.saturating_mul(dst_h as u64);
+        let h_first = (dst_w as u64).saturating_mul(ch);
         v_first.max(h_first).saturating_mul(bpp)
     } else {
         0
@@ -1106,6 +1127,29 @@ pub(crate) fn resize_peak_bytes(
         .saturating_add(premul_bytes)
         .saturating_add(conv_bytes)
         .saturating_add(dst_bytes)
+}
+
+/// Convenience wrapper for full-frame resizes without cropping or sub-pixel offset.
+pub(crate) fn resize_peak_bytes(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    bpp: u64,
+    has_alpha: bool,
+) -> u64 {
+    resize_peak_bytes_cropped(
+        src_w,
+        src_h,
+        0.0,
+        0.0,
+        src_w as f64,
+        src_h as f64,
+        dst_w,
+        dst_h,
+        bpp,
+        has_alpha,
+    )
 }
 
 fn downscale_alpha_to_8bit(img: DynamicImage) -> DynamicImage {
@@ -1535,13 +1579,29 @@ pub(crate) fn trim_and_fit_with_guard(
         .and_then(|px| px.checked_mul(bpp))
         .ok_or_else(|| crate::mem_too_large_err(u64::MAX, max_bytes))?;
 
+    let crop_left = (src_left - win_x0 as f64).clamp(0.0, (win_w as f64 - 1e-6).max(0.0));
+    let crop_top = (src_top - win_y0 as f64).clamp(0.0, (win_h as f64 - 1e-6).max(0.0));
+    let crop_w = clamp_crop_span(crop_left, src_crop_w, win_w as f64);
+    let crop_h = clamp_crop_span(crop_top, src_crop_h, win_h as f64);
+
     let needs_canvas = res_w != plan.out_w || res_h != plan.out_h;
     // Live memory peaks across the 3 phases:
     //   1) extract_window: src + win_buf
     //   2) resize (src dropped): win_buf + premul(win_buf) + conv_buf + resized
     //   3) blit to canvas (win_buf dropped): resized + dst
     let peak_extract = src_bytes.saturating_add(win_bytes);
-    let peak_resize = resize_peak_bytes(win_w, win_h, res_w, res_h, bpp, img.color().has_alpha());
+    let peak_resize = resize_peak_bytes_cropped(
+        win_w,
+        win_h,
+        crop_left,
+        crop_top,
+        crop_w,
+        crop_h,
+        res_w,
+        res_h,
+        bpp,
+        img.color().has_alpha(),
+    );
     let peak_canvas = if needs_canvas {
         res_bytes.saturating_add(dst_bytes)
     } else {
@@ -1556,11 +1616,6 @@ pub(crate) fn trim_and_fit_with_guard(
     let color = img.color();
     let win_buf = extract_window(&img, win_x0, win_y0, win_w, win_h, peak, max_bytes)?;
     drop(img);
-
-    let crop_left = (src_left - win_x0 as f64).clamp(0.0, (win_w as f64 - 1e-6).max(0.0));
-    let crop_top = (src_top - win_y0 as f64).clamp(0.0, (win_h as f64 - 1e-6).max(0.0));
-    let crop_w = clamp_crop_span(crop_left, src_crop_w, win_w as f64);
-    let crop_h = clamp_crop_span(crop_top, src_crop_h, win_h as f64);
 
     let resized = if win_buf.pixel_type().is_some() {
         let mut dst = alloc_zeroed_dynamic(res_w, res_h, color, peak, max_bytes)?;
@@ -2080,6 +2135,38 @@ mod tests {
         assert_eq!(
             resize_peak_bytes(100, 200, 300, 200, 3, false),
             100 * 200 * 3 + 300 * 200 * 3
+        );
+    }
+
+    #[test]
+    fn resize_peak_bytes_cropped_accounts_for_crop_box_and_fractional_offsets() {
+        // 1) RGBA16 4000x2000 -> 4000x4000 with central 2000x2000 crop (left=1000, top=0):
+        // src = 64_000_000, premul = 64_000_000, conv = 4000*2000*8 = 64_000_000, dst = 128_000_000.
+        // Total = 320_000_000 bytes (~305.18 MiB > 256 MiB at SEAMAESTRO_RAM_MB=400).
+        let peak_cover = resize_peak_bytes_cropped(
+            4000, 2000, 1000.0, 0.0, 2000.0, 2000.0, 4000, 4000, 8, true,
+        );
+        assert_eq!(peak_cover, 320_000_000);
+        assert!(peak_cover > 256 * 1024 * 1024);
+
+        // 2) Fractional crop_left = 0.5 with crop_w == dst_w and changing height triggers both passes.
+        let peak_frac = resize_peak_bytes_cropped(
+            4000, 2000, 0.5, 0.0, 2000.0, 2000.0, 2000, 1000, 8, true,
+        );
+        let peak_int = resize_peak_bytes_cropped(
+            4000, 2000, 0.0, 0.0, 2000.0, 2000.0, 2000, 1000, 8, true,
+        );
+        // conv = max(2000*1000, 2000*2000) * 8 = 32_000_000
+        assert_eq!(peak_frac - peak_int, 2000 * 2000 * 8);
+
+        // 3) 1-axis resize without crop (4000x2000 -> 4000x1000, crop_left = 0.0) adds NO conv buffer.
+        assert_eq!(
+            resize_peak_bytes_cropped(4000, 2000, 0.0, 0.0, 4000.0, 2000.0, 4000, 1000, 8, true),
+            4000 * 2000 * 8 * 2 + 4000 * 1000 * 8
+        );
+        assert_eq!(
+            resize_peak_bytes_cropped(4000, 2000, 0.0, 0.0, 4000.0, 2000.0, 4000, 1000, 3, false),
+            4000 * 2000 * 3 + 4000 * 1000 * 3
         );
     }
 
