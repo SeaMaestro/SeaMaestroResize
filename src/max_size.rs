@@ -237,6 +237,7 @@ pub(crate) fn cap_dimensions(tw: u32, th: u32, cap_long_side: u32) -> (u32, u32)
 
 pub(crate) struct StagingDir {
     path: PathBuf,
+    cleaned: bool,
 }
 
 impl StagingDir {
@@ -265,7 +266,7 @@ impl StagingDir {
             let name = format!(".seamaestro_max_{}_{:08x}", pid, fastrand::u32(..));
             let candidate = parent_dir.join(name);
             match fs::create_dir(crate::fs_path(&candidate)) {
-                Ok(()) => return Ok(Self { path: candidate }),
+                Ok(()) => return Ok(Self { path: candidate, cleaned: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(e).with_context(|| {
@@ -287,11 +288,26 @@ impl StagingDir {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(crate) fn cleanup(mut self) {
+        self.cleaned = true;
+        if let Err(err) = fs::remove_dir_all(crate::fs_path(&self.path)) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "  ⚠ failed to remove temporary staging dir {}: {}",
+                    self.path.display(),
+                    err
+                );
+            }
+        }
+    }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(crate::fs_path(&self.path));
+        if !self.cleaned {
+            let _ = fs::remove_dir_all(crate::fs_path(&self.path));
+        }
     }
 }
 
@@ -697,6 +713,18 @@ mod tests {
         assert!(p2.exists(), "referenced file must be kept");
 
         drop(staging);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_dir_explicit_cleanup_removes_directory() {
+        let root = std::env::temp_dir().join(format!("sm_cleanup_test_{}", fastrand::u32(..)));
+        fs::create_dir_all(&root).unwrap();
+        let staging = StagingDir::create_near(&root).unwrap();
+        let staged_path = staging.path().to_path_buf();
+        fs::write(staged_path.join("temp.bin"), b"data").unwrap();
+        staging.cleanup();
+        assert!(!staged_path.exists(), "explicit cleanup must remove staging directory");
         let _ = fs::remove_dir_all(&root);
     }
 }

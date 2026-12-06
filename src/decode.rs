@@ -47,6 +47,12 @@ pub(crate) struct MemPermit<'a> {
     pub(crate) need: u64,
 }
 
+pub(crate) enum PermitUpgrade<'a> {
+    Kept(MemPermit<'a>),
+    Reacquired(MemPermit<'a>),
+    TooLarge,
+}
+
 impl MemPermit<'_> {
     pub(crate) fn shrink_to(&mut self, new_need: u64) {
         if new_need < self.need {
@@ -144,6 +150,62 @@ impl MemBudget {
         }
         *used += need;
         true
+    }
+
+    pub(crate) fn try_acquire_with_evict(
+        &self,
+        need: u64,
+        mut evict_one: impl FnMut() -> bool,
+    ) -> bool {
+        if need > self.total {
+            return false;
+        }
+        loop {
+            if self.try_acquire(need) {
+                return true;
+            }
+            if !evict_one() {
+                return false;
+            }
+        }
+    }
+
+    /// Two-step permit upgrade without single-thread or multi-thread deadlock:
+    /// - Rejects `full_need > self.total` immediately without waiting.
+    /// - Fast path: tries non-blocking `try_acquire_with_evict` for the delta while keeping `held`.
+    /// - Slow path: calls `on_release()` (so the caller drops its raw buffer), drops `held`, and
+    ///   then acquires `full_need` atomically while holding zero permits.
+    pub(crate) fn upgrade_permit_with_evict<'a>(
+        &'a self,
+        mut held: MemPermit<'a>,
+        full_need: u64,
+        on_release: impl FnOnce(),
+        mut cache_gen: impl FnMut() -> u64,
+        mut evict_one: impl FnMut() -> bool,
+    ) -> PermitUpgrade<'a> {
+        if full_need > self.total {
+            drop(held);
+            return PermitUpgrade::TooLarge;
+        }
+        if full_need <= held.need {
+            held.shrink_to(full_need);
+            return PermitUpgrade::Kept(held);
+        }
+        let add = full_need - held.need;
+        if self.try_acquire_with_evict(add, &mut evict_one) {
+            held.need = full_need;
+            return PermitUpgrade::Kept(held);
+        }
+        on_release();
+        drop(held);
+        if self.acquire_with_evict(full_need, &mut cache_gen, &mut evict_one) {
+            PermitUpgrade::Reacquired(MemPermit {
+                budget: self,
+                need: full_need,
+            })
+        } else {
+            PermitUpgrade::TooLarge
+        }
     }
 
     fn release(&self, need: u64) {
@@ -946,9 +1008,10 @@ pub(crate) fn decode_image(
             .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
     });
     if is_raw_bytes(raw) && !is_tiff_ext {
-        let raw_img = decode_raw_bytes(raw)
-            .ok()
-            .or_else(|| path.and_then(|p| decode_raw(p).ok()));
+        let raw_img = match path {
+            Some(p) => decode_raw(p).ok().or_else(|| decode_raw_bytes(raw).ok()),
+            None => decode_raw_bytes(raw).ok(),
+        };
         if let Some(img) = raw_img {
             return Ok((img, None, exif));
         }
@@ -2031,6 +2094,88 @@ mod tests {
 
         let (_, _, exif_on) = decode_image(&jpeg_bytes, None, None, None, true).unwrap();
         assert!(exif_on.is_some(), "keep_exif=true must extract EXIF");
+    }
+
+    #[test]
+    fn mem_permit_two_step_upgrade_rejects_oversized_immediately_without_self_deadlock() {
+        let budget = MemBudget::new_for_test(100);
+        assert!(budget.acquire(40));
+        let held = MemPermit { budget: &budget, need: 40 };
+
+        // full_need = 110 > total (100), even though additional_need = 70 <= total (100).
+        // Must return TooLarge immediately instead of blocking forever on itself.
+        let mut released = false;
+        let res = budget.upgrade_permit_with_evict(
+            held,
+            110,
+            || {
+                released = true;
+            },
+            || 0,
+            || false,
+        );
+        assert!(matches!(res, PermitUpgrade::TooLarge));
+        assert!(!released, "TooLarge should return before slow-path release");
+        assert_eq!(budget.used(), 0, "old held permit must be released on TooLarge");
+    }
+
+    #[test]
+    fn mem_permit_two_step_upgrade_two_threads_on_tight_budget_without_deadlock() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Two threads each hold 40 out of 100 and both need full_need = 90 (delta 50).
+        // Holding 40 + 40 = 80 leaves only 20 free, so naive blocking acquire(50) deadlocks.
+        // With upgrade_permit_with_evict, both release their 40-byte permit and acquire 90 cleanly.
+        let budget = MemBudget::new_for_test(100);
+        let barrier = Arc::new(Barrier::new(2));
+        let reacquired_count = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let budget_ref = &budget;
+                let barrier = Arc::clone(&barrier);
+                let reacquired_count = Arc::clone(&reacquired_count);
+                let completed = Arc::clone(&completed);
+                s.spawn(move || {
+                    assert!(budget_ref.acquire(40));
+                    let held = MemPermit { budget: budget_ref, need: 40 };
+                    // Wait until BOTH threads hold their 40-byte file permits simultaneously.
+                    barrier.wait();
+
+                    let mut dropped_raw = false;
+                    let permit = match budget_ref.upgrade_permit_with_evict(
+                        held,
+                        90,
+                        || {
+                            dropped_raw = true;
+                        },
+                        || 0,
+                        || false,
+                    ) {
+                        PermitUpgrade::Kept(p) => p,
+                        PermitUpgrade::Reacquired(p) => {
+                            assert!(dropped_raw, "slow path must drop raw buffer before waiting");
+                            reacquired_count.fetch_add(1, Ordering::SeqCst);
+                            p
+                        }
+                        PermitUpgrade::TooLarge => panic!("90 <= 100 must not be TooLarge"),
+                    };
+                    assert_eq!(permit.need, 90);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    drop(permit);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        assert_eq!(completed.load(Ordering::SeqCst), 2, "both threads must finish without deadlock");
+        assert!(
+            reacquired_count.load(Ordering::SeqCst) >= 1,
+            "at least one thread must take the release-and-reacquire path"
+        );
+        assert_eq!(budget.used(), 0, "all permits must be released after threads exit");
     }
 }
 

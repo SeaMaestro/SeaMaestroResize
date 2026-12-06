@@ -359,6 +359,13 @@ fn cut_format_default(config: &mut Config, format_named: bool) {
 
 fn names_format(tokens: &[String]) -> bool {
     for token in tokens {
+        let mut parts = Vec::new();
+        if split_parts_rec(token, &mut parts) {
+            if parts.iter().any(|p| ImageFormat::from_str(p).is_some()) {
+                return true;
+            }
+            continue;
+        }
         let mut remaining: &str = token;
         loop {
             if remaining.is_empty() {
@@ -414,34 +421,67 @@ pub(crate) fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
     true
 }
 
-fn apply_parts(config: &mut Config, token: &str) -> bool {
-    let mut remaining = token;
-    let mut applied = false;
-
-    while !remaining.is_empty() {
-        match try_match_at_start(remaining) {
-            Some((matched, rest)) => {
-                if let Some(l) = Lang::from_code(matched) {
-                    config.lang = l;
-                    remaining = rest;
-                    applied = true;
-                    continue;
-                }
-                if !try_apply_single(config, matched) {
-                    return false;
-                }
-                remaining = rest;
-                applied = true;
-            }
-            None => return false,
-        }
+fn split_parts_rec<'a>(remaining: &'a str, out: &mut Vec<&'a str>) -> bool {
+    if remaining.is_empty() {
+        return true;
     }
+    if let Some(candidates) = max_match_candidates(remaining) {
+        for (matched, rest) in candidates {
+            let len = out.len();
+            out.push(matched);
+            if split_parts_rec(rest, out) {
+                return true;
+            }
+            out.truncate(len);
+        }
+        return false;
+    }
+    let Some((matched, rest)) = try_match_at_start(remaining) else {
+        return false;
+    };
+    if rest.len() == remaining.len() {
+        return false;
+    }
+    out.push(matched);
+    split_parts_rec(rest, out)
+}
 
-    applied
+fn apply_parts(config: &mut Config, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    apply_parts_rec(config, token)
+}
+
+fn apply_parts_rec(config: &mut Config, remaining: &str) -> bool {
+    if remaining.is_empty() {
+        return true;
+    }
+    if let Some(candidates) = max_match_candidates(remaining) {
+        for (matched, rest) in candidates {
+            let mut branch = config.clone();
+            if try_apply_single(&mut branch, matched) && apply_parts_rec(&mut branch, rest) {
+                *config = branch;
+                return true;
+            }
+        }
+        return false;
+    }
+    let Some((matched, rest)) = try_match_at_start(remaining) else {
+        return false;
+    };
+    if let Some(l) = Lang::from_code(matched) {
+        config.lang = l;
+        return apply_parts_rec(config, rest);
+    }
+    if !try_apply_single(config, matched) {
+        return false;
+    }
+    apply_parts_rec(config, rest)
 }
 
 static Q_RE: OnceLock<Regex> = OnceLock::new();
-static MAX_RE: OnceLock<Regex> = OnceLock::new();
+static MAX_NUM_RE: OnceLock<Regex> = OnceLock::new();
 static CM_RE: OnceLock<Regex> = OnceLock::new();
 static W_BARE_RE: OnceLock<Regex> = OnceLock::new();
 static L_RE: OnceLock<Regex> = OnceLock::new();
@@ -458,8 +498,41 @@ fn get_cm_re() -> &'static Regex {
 fn get_q_re() -> &'static Regex {
     Q_RE.get_or_init(|| Regex::new(r"(?i)^q(\d{1,3})").unwrap())
 }
-fn get_max_re() -> &'static Regex {
-    MAX_RE.get_or_init(|| Regex::new(r"(?i)^max\d+(?:\.\d+)?(?:kb|mb)?").unwrap())
+fn get_max_num_re() -> &'static Regex {
+    MAX_NUM_RE.get_or_init(|| Regex::new(r"(?i)^max\d+(?:\.\d+)?").unwrap())
+}
+
+fn max_match_candidates(s: &str) -> Option<Vec<(&str, &str)>> {
+    let m = get_max_num_re().find(s)?;
+    let num_end = m.end();
+    let after = &s[num_end..];
+    let after_lower = after.to_ascii_lowercase();
+    let mut out = Vec::with_capacity(2);
+
+    if after_lower.starts_with("kb") || after_lower.starts_with("mb") {
+        // Try 2-letter unit first (max500kb, max17mbwebp), then fall back to 1-letter unit
+        // so glued tokens starting with 'b' decompose cleanly (max500kbw -> max500k + bw).
+        out.push((&s[..num_end + 2], &s[num_end + 2..]));
+        out.push((&s[..num_end + 1], &s[num_end + 1..]));
+    } else if after
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'k' | b'K' | b'm' | b'M'))
+    {
+        let collides = after_lower.starts_with("merge")
+            || after_lower.starts_with("mono")
+            || after_lower.starts_with("max");
+        if collides {
+            out.push((&s[..num_end], &s[num_end..]));
+            out.push((&s[..num_end + 1], &s[num_end + 1..]));
+        } else {
+            out.push((&s[..num_end + 1], &s[num_end + 1..]));
+            out.push((&s[..num_end], &s[num_end..]));
+        }
+    } else {
+        out.push((&s[..num_end], &s[num_end..]));
+    }
+    Some(out)
 }
 fn get_pct_re() -> &'static Regex {
     PCT_RE.get_or_init(|| Regex::new(r"(?i)^(\d{1,3})(?:pct|p|%)").unwrap())
@@ -528,28 +601,8 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
         return Some((&s[..m.end()], &s[m.end()..]));
     }
 
-    if let Some(cap) = get_max_re().captures(s) {
-        let m = cap.get(0).unwrap();
-        let mut end = m.end();
-        let matched = &s[..end];
-        let after = &s[end..];
-        let has_unit = matched
-            .as_bytes()
-            .last()
-            .is_some_and(|b| b.eq_ignore_ascii_case(&b'b'));
-        if !has_unit && !after.is_empty() {
-            let first = after.as_bytes()[0];
-            if matches!(first, b'k' | b'K' | b'm' | b'M') {
-                let after_lower = after.to_ascii_lowercase();
-                let collides = after_lower.starts_with("merge")
-                    || after_lower.starts_with("mono")
-                    || after_lower.starts_with("max");
-                if !collides {
-                    end += 1;
-                }
-            }
-        }
-        return Some((&s[..end], &s[end..]));
+    if let Some(candidates) = max_match_candidates(s) {
+        return candidates.into_iter().next();
     }
 
     if let Some(cap) = get_l_re().captures(s) {
@@ -994,5 +1047,32 @@ mod tests {
         assert_eq!(c.quality, 75);
         assert!(c.quality_explicit);
         assert_eq!(c.max_bytes, Some(10_000_000));
+    }
+
+    #[test]
+    fn exe_token_max_glued_suffix_backtracks_single_letter_unit() {
+        let c = Config::from_stem("SeaMaestro_max500kbw").unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+        assert!(c.grayscale, "max500kbw must backtrack to max500k + bw");
+
+        let c = Config::from_stem("SeaMaestro_max10mmerge").unwrap();
+        assert_eq!(c.max_bytes, Some(10_000_000));
+        assert!(c.merge, "max10mmerge must parse as max10m + merge");
+
+        let c = Config::from_stem("SeaMaestro_max500kb").unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+        assert!(!c.grayscale, "max500kb must stay 500 KB without grayscale");
+
+        let c = Config::from_stem("SeaMaestro_max17mb").unwrap();
+        assert_eq!(c.max_bytes, Some(17_000_000));
+
+        let c = Config::from_stem("SeaMaestro_max500kb_bw").unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+        assert!(c.grayscale);
+
+        let c = Config::from_stem("SeaMaestroCut_max500kbmp").unwrap();
+        assert_eq!(c.max_bytes, Some(500_000));
+        assert!(matches!(c.format, ImageFormat::Bmp));
+        assert!(names_format(&stem_tokens("SeaMaestroCut_max500kbmp")));
     }
 }
