@@ -154,6 +154,21 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
         return false;
     }
 
+    if t == "trim" {
+        config.trim = Some(crate::trim::TrimMargin::default());
+        return true;
+    }
+
+    if let Some(rest) = t.strip_prefix("trim") {
+        if !rest.is_empty() && !rest.chars().any(char::is_whitespace) {
+            if let Ok(margin) = crate::trim::parse_trim_margin(rest) {
+                config.trim = Some(margin);
+                return true;
+            }
+        }
+        return false;
+    }
+
     if let Ok(n) = t.parse::<u32>() {
         if n > 0 {
             config.target_size = Some(Size::LongEdge(n));
@@ -425,7 +440,7 @@ fn split_parts_rec<'a>(remaining: &'a str, out: &mut Vec<&'a str>) -> bool {
     if remaining.is_empty() {
         return true;
     }
-    if let Some(candidates) = max_match_candidates(remaining) {
+    if let Some(candidates) = max_match_candidates(remaining).or_else(|| trim_match_candidates(remaining)) {
         for (matched, rest) in candidates {
             let len = out.len();
             out.push(matched);
@@ -457,7 +472,7 @@ fn apply_parts_rec(config: &mut Config, remaining: &str) -> bool {
     if remaining.is_empty() {
         return true;
     }
-    if let Some(candidates) = max_match_candidates(remaining) {
+    if let Some(candidates) = max_match_candidates(remaining).or_else(|| trim_match_candidates(remaining)) {
         for (matched, rest) in candidates {
             let mut branch = config.clone();
             if try_apply_single(&mut branch, matched) && apply_parts_rec(&mut branch, rest) {
@@ -482,6 +497,7 @@ fn apply_parts_rec(config: &mut Config, remaining: &str) -> bool {
 
 static Q_RE: OnceLock<Regex> = OnceLock::new();
 static MAX_NUM_RE: OnceLock<Regex> = OnceLock::new();
+static TRIM_NUM_RE: OnceLock<Regex> = OnceLock::new();
 static CM_RE: OnceLock<Regex> = OnceLock::new();
 static W_BARE_RE: OnceLock<Regex> = OnceLock::new();
 static L_RE: OnceLock<Regex> = OnceLock::new();
@@ -500,6 +516,53 @@ fn get_q_re() -> &'static Regex {
 }
 fn get_max_num_re() -> &'static Regex {
     MAX_NUM_RE.get_or_init(|| Regex::new(r"(?i)^max\d+(?:\.\d+)?").unwrap())
+}
+fn get_trim_num_re() -> &'static Regex {
+    TRIM_NUM_RE.get_or_init(|| Regex::new(r"(?i)^trim\d+(?:\.\d+)?").unwrap())
+}
+
+fn trim_match_candidates(s: &str) -> Option<Vec<(&str, &str)>> {
+    let m = get_trim_num_re().find(s)?;
+    let num_end = m.end();
+    let after = &s[num_end..];
+    let after_lower = after.to_ascii_lowercase();
+    let mut out = Vec::with_capacity(2);
+
+    let mut push_valid = |end: usize| {
+        let matched = &s[..end];
+        if crate::trim::parse_trim_margin(&matched[4..]).is_ok() {
+            out.push((matched, &s[end..]));
+        }
+    };
+
+    if after_lower.starts_with("pct") {
+        push_valid(num_end + 3);
+        push_valid(num_end);
+    } else if after_lower.starts_with("px") || after_lower.starts_with("mm") {
+        push_valid(num_end + 2);
+        push_valid(num_end);
+    } else if after.starts_with('%') {
+        push_valid(num_end + 1);
+        push_valid(num_end);
+    } else if after_lower.starts_with('p') {
+        // Avoid greedily swallowing the 'p' of glued tokens like png/pdf/prog/plain/profile.
+        let collides = after_lower.starts_with("png")
+            || after_lower.starts_with("pdf")
+            || after_lower.starts_with("prog")
+            || after_lower.starts_with("plain")
+            || after_lower.starts_with("profile");
+        if collides {
+            push_valid(num_end);
+            push_valid(num_end + 1);
+        } else {
+            push_valid(num_end + 1);
+            push_valid(num_end);
+        }
+    } else {
+        push_valid(num_end);
+    }
+
+    Some(out)
 }
 
 fn max_match_candidates(s: &str) -> Option<Vec<(&str, &str)>> {
@@ -567,7 +630,7 @@ fn get_bare_re() -> &'static Regex {
 pub(crate) const SOFT_ALPHA_DEFAULT: bool = true;
 
 const KEYWORDS_ORDERED: &[&str] = &[
-    "jpeg", "jxl", "webp", "avif", "png", "ico", "tiff", "qoi", "bmp", "gif", "jpg", "tif", "pdf", "grayscale", "gray", "grey", "mono", "bw", "lossless", "progressive", "profile", "prog", "shanty", "sharp", "scan", "crop", "exif", "merge", "cutout", "cut", "tile", "soft", "hard", "plain", "nopause", "norefine", "name", "nocut", "epcpu", "epdml", "epauto",
+    "jpeg", "jxl", "webp", "avif", "png", "ico", "tiff", "qoi", "bmp", "gif", "jpg", "tif", "pdf", "grayscale", "gray", "grey", "mono", "bw", "lossless", "progressive", "profile", "prog", "shanty", "sharp", "scan", "crop", "trim", "exif", "merge", "cutout", "cut", "tile", "soft", "hard", "plain", "nopause", "norefine", "name", "nocut", "epcpu", "epdml", "epauto",
 ];
 
 const LANG_KEYWORDS_ORDERED: &[&str] = &[
@@ -602,6 +665,10 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
     }
 
     if let Some(candidates) = max_match_candidates(s) {
+        return candidates.into_iter().next();
+    }
+
+    if let Some(candidates) = trim_match_candidates(s) {
         return candidates.into_iter().next();
     }
 
@@ -679,6 +746,7 @@ mod tests {
             sharpen: false,
             scan: false,
             crop: false,
+            trim: None,
             no_pause: false,
             output: None,
             shanty: false,
@@ -1074,5 +1142,89 @@ mod tests {
         assert_eq!(c.max_bytes, Some(500_000));
         assert!(matches!(c.format, ImageFormat::Bmp));
         assert!(names_format(&stem_tokens("SeaMaestroCut_max500kbmp")));
+    }
+
+    #[test]
+    fn exe_token_trim_separated_glued_and_backtracking() {
+        use crate::trim::TrimMargin;
+
+        let c = Config::from_stem("SeaMaestro_trim").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+
+        let c = Config::from_stem("SeaMaestro_trim0").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(0)));
+
+        let c = Config::from_stem("SeaMaestro_trim20").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+
+        let c = Config::from_stem("SeaMaestro_trim20px").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+
+        let c = Config::from_stem("SeaMaestro_trim5p").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+
+        let c = Config::from_stem("SeaMaestro_trim5pct").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+
+        let c = Config::from_stem("SeaMaestro_trim5%").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+
+        let c = Config::from_stem("SeaMaestro_trim2.5%").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.5)));
+
+        let c = Config::from_stem("SeaMaestro_trim5mm").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+
+        let c = Config::from_stem("SeaMaestroCut_trim").unwrap();
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+
+        let c = Config::from_stem("SeaMaestroCut_trim20_bgwhite").unwrap();
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+
+        let c = Config::from_stem("SeaMaestro_trim5mm_w800").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert!(matches!(c.target_size, Some(Size::Width(800))));
+
+        let c = Config::from_stem("SeaMaestro_trimw800").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert!(matches!(c.target_size, Some(Size::Width(800))));
+
+        // Backtracking on glued tokens starting with 'p'
+        let c = Config::from_stem("SeaMaestro_trim20png").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert!(matches!(c.format, ImageFormat::Png));
+        assert!(names_format(&stem_tokens("SeaMaestro_trim20png")));
+
+        let c = Config::from_stem("SeaMaestro_trim5ppng").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+        assert!(matches!(c.format, ImageFormat::Png));
+
+        let c = Config::from_stem("SeaMaestro_trim20pdf").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert!(matches!(c.format, ImageFormat::Pdf));
+
+        let c = Config::from_stem("SeaMaestro_trim500_bw").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(500)));
+        assert!(c.grayscale);
+
+        let c = Config::from_stem("SeaMaestro_trim500bw").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(500)));
+        assert!(c.grayscale);
+
+        let c = Config::from_stem("SeaMaestro_trim5mm_png").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert!(matches!(c.format, ImageFormat::Png));
+
+        let c = Config::from_stem("SeaMaestro_trim5mmpng").unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert!(matches!(c.format, ImageFormat::Png));
+
+        // Invalid values are rejected
+        assert_eq!(Config::from_stem("SeaMaestro_trim9999").unwrap().trim, None);
+        assert_eq!(Config::from_stem("SeaMaestro_trim200p").unwrap().trim, None);
+        assert_eq!(Config::from_stem("SeaMaestro_trimabc").unwrap().trim, None);
     }
 }

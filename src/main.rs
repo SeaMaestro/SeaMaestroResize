@@ -184,6 +184,7 @@ mod pdf;
 mod svg_pdf;
 mod scan;
 mod crop;
+mod trim;
 mod bgcolor;
 #[cfg(feature = "bg")]
 mod cut;
@@ -271,6 +272,7 @@ fn cli_command() -> clap::Command {
         .mut_arg("sharpen", |a| a.help(m.sharpen_help).help_heading(m.h_resize))
         .mut_arg("scan", |a| a.help(m.scan_help).help_heading(m.h_resize))
         .mut_arg("crop", |a| a.help(m.crop_help).help_heading(m.h_resize))
+        .mut_arg("trim", |a| a.help(m.trim_help).help_heading(m.h_resize))
         .mut_arg("no_pause", |a| a.help(m.no_pause_help).help_heading(m.h_misc))
         .mut_arg("merge", |a| a.help(m.merge_help).help_heading(m.h_misc))
         .mut_arg("output", |a| a.help(m.output_help).help_heading(m.h_misc))
@@ -382,6 +384,15 @@ struct Cli {
     scan: bool,
     #[arg(long, help_heading = "RESIZE")]
     crop: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "2%",
+        require_equals = true,
+        value_name = "MARGIN",
+        help_heading = "RESIZE"
+    )]
+    trim: Option<String>,
     #[arg(long = "nopause", alias = "no-pause", help_heading = "MISC")]
     no_pause: bool,
     #[arg(long = "norefine", alias = "no-refine", help_heading = "CUT")]
@@ -441,6 +452,7 @@ pub(crate) struct Config {
     sharpen: bool,
     scan: bool,
     crop: bool,
+    pub(crate) trim: Option<trim::TrimMargin>,
     no_pause: bool,
     output: Option<String>,
     shanty: bool,
@@ -725,25 +737,56 @@ fn pause() {
 }
 
 fn normalize_oneline_args(args: Vec<String>) -> Vec<String> {
-    args.into_iter()
-        .map(|a| {
-            let body = match a.strip_prefix("--") {
-                Some(body) => body,
-                None => return a,
-            };
-            if body.is_empty() || body.contains('=') {
-                return a;
-            }
-            for key in ["bg", "ep", "threads", "max"] {
-                if let Some(rest) = body.strip_prefix(key) {
-                    if !rest.is_empty() {
-                        return format!("--{}={}", key, rest);
-                    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    let mut after_sep = false;
+    while i < args.len() {
+        let a = &args[i];
+        if after_sep {
+            out.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_sep = true;
+            out.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--trim" {
+            if let Some(next) = args.get(i + 1) {
+                if trim::is_cli_trim_value(next) {
+                    out.push(format!("--trim={}", next));
+                    i += 2;
+                    continue;
                 }
             }
-            a
-        })
-        .collect()
+            out.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(body) = a.strip_prefix("--") {
+            if !body.is_empty() && !body.contains('=') {
+                let mut matched = None;
+                for key in ["bg", "ep", "threads", "max", "trim"] {
+                    if let Some(rest) = body.strip_prefix(key) {
+                        if !rest.is_empty() {
+                            matched = Some(format!("--{}={}", key, rest));
+                            break;
+                        }
+                    }
+                }
+                if let Some(rewritten) = matched {
+                    out.push(rewritten);
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out
 }
 
 pub(crate) fn config_default() -> Config {
@@ -760,6 +803,7 @@ pub(crate) fn config_default() -> Config {
         sharpen: false,
         scan: false,
         crop: false,
+        trim: None,
         no_pause: false,
         output: None,
         shanty: false,
@@ -839,6 +883,11 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
     }
     if vs("crop") {
         config.crop = cli.crop;
+    }
+    if vs("trim") {
+        if let Some(ref raw) = cli.trim {
+            config.trim = Some(trim::parse_trim_margin(raw)?);
+        }
     }
     if vs("no_pause") {
         config.no_pause = cli.no_pause;
@@ -1478,6 +1527,7 @@ fn cut_stage_need(width: u32, height: u32, config: &Config) -> u64 {
 
 fn cut_stage_dims(decode: (u32, u32), target: (u32, u32), config: &Config) -> (u32, u32) {
     let resized_before_cut = config.cut
+        && config.trim.is_none()
         && config.target_size.is_some()
         && !config.crop
         && !config.scan
@@ -2533,12 +2583,13 @@ fn process_image_staged_with_cache(
     };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
+        .map(|s| svg_render_dims((s.width, s.height), config));
 
     if !config.sharpen
         && !config.scan
         && !config.crop
         && !config.cut
+        && config.trim.is_none()
         && matches!(config.format, ImageFormat::Pdf)
     {
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
@@ -3450,7 +3501,7 @@ fn write_final_preview(
         };
         let svg_render = svg
             .as_ref()
-            .map(|s| svg_target_dims((s.width, s.height), fc.target_size.as_ref()));
+            .map(|s| svg_render_dims((s.width, s.height), &fc));
         let (mut decoded, _) = run_pipeline_owned_with_evict(
             raw,
             &fc,
@@ -3835,6 +3886,7 @@ fn build_suffix_with(config: &Config, target_size: Option<&Size>, quality: u8) -
         }
     }
     if config.cut { parts.push("cut".to_string()); }
+    if let Some(margin) = config.trim { parts.push(margin.suffix_token()); }
     if !config.format.is_lossless() && !is_lossless_mode(config) {
         parts.push(format!("q{}", quality));
     }
@@ -3918,7 +3970,9 @@ fn preflight_with_orient(
         native
     };
     let ((tw, th), exact) = svg_target_dims(logical, config.target_size.as_ref());
-    let skip_dct = matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan);
+    let exact = exact && config.trim.is_none();
+    let skip_dct = (matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan))
+        || (config.cut && config.trim.is_some());
     let dct_n = if !is_svg && !skip_dct && is_jpeg && (tw < logical.0 || th < logical.1) {
         let s = (tw as f64 / logical.0 as f64).max(th as f64 / logical.1 as f64);
         let n = (s * 8.0).ceil() as u32;
@@ -4003,7 +4057,12 @@ fn encode_need_for(w: u32, h: u32, format: ImageFormat) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decode_h: u32, cut_dims: (u32, u32), is_svg: bool, config: &Config) -> u64 {
     let ((tw, th), _) = svg_target_dims((orig_w, orig_h), config.target_size.as_ref());
-    let decode_raster = if is_svg { raster_need(tw, th) } else { raster_need(decode_w, decode_h) };
+    let (svg_w, svg_h) = if is_svg {
+        svg_render_dims((orig_w, orig_h), config).0
+    } else {
+        (decode_w, decode_h)
+    };
+    let decode_raster = if is_svg { raster_need(svg_w, svg_h) } else { raster_need(decode_w, decode_h) };
 
     let (in_mult, in_oh): (u64, u64) = if is_svg {
         (1, 16)
@@ -4022,8 +4081,24 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
     };
 
     let decode_need = decode_raster.saturating_mul(in_mult).saturating_add(in_oh * 1024 * 1024);
-    let encode_need = encode_need_for(tw, th, config.format);
+    let (trim_need, enc_w, enc_h) = if let Some(margin) = config.trim {
+        let base = if is_svg { (svg_w, svg_h) } else { (decode_w, decode_h) };
+        let (trim_w, trim_h) = trim::worst_case_dims(base.0, base.1, margin, config.dpi);
+        let t_need = decode_raster.saturating_add(raster_need(trim_w, trim_h));
+        let (ew, eh) = match config.target_size.as_ref() {
+            Some(size) => {
+                let (pw, ph) = planned_dims(size, trim_w, trim_h);
+                (pw.max(tw), ph.max(th))
+            }
+            None => (trim_w, trim_h),
+        };
+        (t_need, ew, eh)
+    } else {
+        (0, tw, th)
+    };
+    let encode_need = encode_need_for(enc_w, enc_h, config.format);
     decode_need
+        .max(trim_need)
         .max(encode_need)
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
@@ -4298,14 +4373,29 @@ fn post_decode_stage_need(decoded_dims: (u32, u32), target_dims: (u32, u32), con
     let src_raster = (decoded_dims.0 as u64)
         .saturating_mul(decoded_dims.1 as u64)
         .saturating_mul(4);
-    let dst_raster = (target_dims.0 as u64)
-        .saturating_mul(target_dims.1 as u64)
+    let (trim_need, enc_w, enc_h) = if let Some(margin) = config.trim {
+        let (trim_w, trim_h) = trim::worst_case_dims(decoded_dims.0, decoded_dims.1, margin, config.dpi);
+        let t_need = src_raster.saturating_add(raster_need(trim_w, trim_h));
+        let (ew, eh) = match config.target_size.as_ref() {
+            Some(size) => {
+                let (pw, ph) = planned_dims(size, trim_w, trim_h);
+                (pw.max(target_dims.0), ph.max(target_dims.1))
+            }
+            None => (trim_w, trim_h),
+        };
+        (t_need, ew, eh)
+    } else {
+        (0, target_dims.0, target_dims.1)
+    };
+    let dst_raster = (enc_w as u64)
+        .saturating_mul(enc_h as u64)
         .saturating_mul(4);
-    let encode_need = encode_need_for(target_dims.0, target_dims.1, config.format).max(dst_raster);
+    let encode_need = encode_need_for(enc_w, enc_h, config.format).max(dst_raster);
     let resize_need = src_raster.saturating_add(dst_raster);
     let cut_dims = cut_stage_dims(decoded_dims, target_dims, config);
     encode_need
         .max(resize_need)
+        .max(trim_need)
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
 
@@ -4327,15 +4417,15 @@ fn finish_pipeline_stages(
     decode_secs: std::time::Duration,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
     let mut upscale = None;
+    let mut already_oriented = false;
     #[cfg(feature = "bg")]
-    let cut_oriented = {
-        if config.cut && orient {
-            decoded.img = apply_orient(decoded.img, raw_orient);
-        }
-        config.cut
-    };
+    if config.cut && orient {
+        decoded.img = apply_orient(decoded.img, raw_orient);
+        already_oriented = true;
+    }
     #[cfg(feature = "bg")]
     let resize_before_cut = config.cut
+        && config.trim.is_none()
         && config.target_size.is_some()
         && !config.crop
         && !config.scan
@@ -4358,6 +4448,13 @@ fn finish_pipeline_stages(
     if config.cut {
         decoded.img = cut::apply_cut(&decoded.img, config)?;
     }
+    if let Some(margin) = config.trim {
+        if orient && !already_oriented {
+            decoded.img = apply_orient(decoded.img, raw_orient);
+            already_oriented = true;
+        }
+        decoded.img = trim::trim_image(decoded.img, margin, config.dpi);
+    }
     if should_flatten(config) && decoded.img.color().has_alpha() {
         let rgb = match config.bg_color.as_deref() {
             Some(text) => bgcolor::parse_color(text)?.unwrap_or(bgcolor::WHITE),
@@ -4375,8 +4472,7 @@ fn finish_pipeline_stages(
     } else {
         stages
     };
-    #[cfg(feature = "bg")]
-    let orient = orient && !cut_oriented;
+    let orient = orient && !already_oriented;
     let t_effects = std::time::Instant::now();
     let (img, note) = apply_stages(decoded.img, &stages, raw_orient, orient, config, preflight);
     decoded.img = img;
@@ -4549,7 +4645,7 @@ fn run_pipeline_owned_with_evict(
                 };
                 svg_render = svg
                     .as_ref()
-                    .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
+                    .map(|s| svg_render_dims((s.width, s.height), config));
                 let r_native = if let Some(s) = &svg {
                     (s.width, s.height)
                 } else if let Some(dims) = JxlPrepared::prepare(&reread).map(|j| j.dims()) {
@@ -4671,9 +4767,9 @@ fn process_image(
     } else { None };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
+        .map(|s| svg_render_dims((s.width, s.height), config));
 
-    if !config.sharpen && !config.scan && !config.crop && !config.cut && matches!(config.format, ImageFormat::Pdf) {
+    if !config.sharpen && !config.scan && !config.crop && !config.cut && config.trim.is_none() && matches!(config.format, ImageFormat::Pdf) {
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
             if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
                 apply_vector_bg(&mut vp, config);
@@ -4877,6 +4973,20 @@ fn svg_target_dims(native: (u32, u32), size: Option<&Size>) -> ((u32, u32), bool
     }
 }
 
+fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
+    let ((tw, th), exact) = svg_target_dims(native, config.target_size.as_ref());
+    if config.trim.is_none() {
+        return ((tw, th), exact);
+    }
+    let (nw, nh) = (native.0.max(1), native.1.max(1));
+    let scale = 1.0f64
+        .max(tw as f64 / nw as f64)
+        .max(th as f64 / nh as f64);
+    let rw = ((nw as f64 * scale).round() as u32).clamp(1, trim::MAX_CANVAS_DIM);
+    let rh = ((nh as f64 * scale).round() as u32).clamp(1, trim::MAX_CANVAS_DIM);
+    ((rw, rh), false)
+}
+
 fn resize_dynamic(
     img: image::DynamicImage,
     w: u32,
@@ -5021,7 +5131,7 @@ fn process_bytes(raw: &[u8], config: &Config, held: Option<&MemPermit<'_>>) -> R
     } else { None };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
+        .map(|s| svg_render_dims((s.width, s.height), config));
 
     let (decoded, _) = run_pipeline(raw, config, None, svg.as_ref(), svg_render, held)?;
     let exif = if config.keep_exif { decoded.exif.as_deref() } else { None };
@@ -5134,6 +5244,9 @@ fn banner(config: &Config) {
     }
     if config.crop {
         pairs.push((m.label_crop, m.on.to_string()));
+    }
+    if let Some(margin) = config.trim {
+        pairs.push((m.label_trim, margin.format_banner()));
     }
     if config.scan {
         pairs.push((m.label_scan, m.on.to_string()));
@@ -6033,9 +6146,9 @@ fn process_one_to_pdf_path_with_cache(
     };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
+        .map(|s| svg_render_dims((s.width, s.height), config));
 
-    if !config.sharpen && !config.scan && !config.crop && !config.cut {
+    if !config.sharpen && !config.scan && !config.crop && !config.cut && config.trim.is_none() {
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
             if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
                 apply_vector_bg(&mut vp, config);
@@ -10474,6 +10587,327 @@ mod max_tests {
             "!dims_known input must reserve post-decode memory and keep encode_need in Decoded"
         );
         decoded.release_permit();
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use crate::trim::TrimMargin;
+    use image::{Rgba, RgbaImage};
+
+    fn parse_cli(mut base: Config, raw_args: &[&str]) -> Result<(Config, Vec<String>)> {
+        let args = normalize_oneline_args(raw_args.iter().map(|s| s.to_string()).collect());
+        let matches = cli_command().try_get_matches_from(&args)?;
+        let cli = Cli::from_arg_matches(&matches)?;
+        apply_cli_flags(&mut base, &cli, &matches)?;
+        Ok((base, cli.files))
+    }
+
+    fn encode_rgba_png(rgba: &RgbaImage) -> Vec<u8> {
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba.clone())
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn cli_trim_parses_bare_spaced_equals_and_glued_without_eating_files() {
+        // Bare --trim before a file must NOT consume the file as a margin.
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        // Numeric-looking filename and plain folder name must stay in files.
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "001.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert_eq!(files, vec!["001.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "photos"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert_eq!(files, vec!["photos"]);
+
+        // Spaced explicit margins.
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "20", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "0", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "5%", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "5mm", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        // Equals and glued forms.
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim=20", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim20", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim5%", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim5mm", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        // CLI overrides EXE stem.
+        let exe_cfg = Config::from_stem("SeaMaestro_trim20").unwrap();
+        let (overridden, _) = parse_cli(exe_cfg.clone(), &["SeaMaestro_trim20.exe", "--trim", "photo.png"]).unwrap();
+        assert_eq!(overridden.trim, Some(TrimMargin::Percent(2.0)));
+        let (kept, _) = parse_cli(exe_cfg, &["SeaMaestro_trim20.exe", "--bw", "photo.png"]).unwrap();
+        assert_eq!(kept.trim, Some(TrimMargin::Px(20)));
+
+        // Invalid values error cleanly.
+        assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "-5", "photo.png"]).is_err());
+        assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "99999", "photo.png"]).is_err());
+        assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim=abc", "photo.png"]).is_err());
+        assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trimabc", "photo.png"]).is_err());
+    }
+
+    #[test]
+    fn build_suffix_with_formats_trim_tokens_and_respects_keep_names() {
+        let mut c = config_default();
+        c.format = ImageFormat::Png;
+        c.trim = Some(TrimMargin::Percent(2.0));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim");
+
+        c.trim = Some(TrimMargin::Px(0));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim0");
+
+        c.trim = Some(TrimMargin::Px(20));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim20");
+
+        c.trim = Some(TrimMargin::Percent(5.0));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim5p");
+
+        c.trim = Some(TrimMargin::Mm(5.0));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim5mm");
+
+        c.cut = true;
+        c.trim = Some(TrimMargin::Percent(2.0));
+        assert_eq!(build_suffix_with(&c, None, 85), "_cut_trim");
+
+        c.keep_names = true;
+        assert_eq!(build_suffix_with(&c, None, 85), "");
+    }
+
+    #[test]
+    fn cut_stage_dims_preflight_and_svg_render_dims_respect_trim() {
+        let mut c = config_default();
+        c.cut = true;
+        c.target_size = Some(Size::LongEdge(800));
+        c.trim = Some(TrimMargin::default());
+        assert_eq!(
+            cut_stage_dims((4000, 3000), (800, 600), &c),
+            (4000, 3000),
+            "resize_before_cut must be disabled when --trim is active"
+        );
+
+        let pf_cut_trim = preflight_with_orient(true, &c, false, (4000, 3000), None);
+        assert_eq!(pf_cut_trim.dct_n, None, "cut + trim must skip JPEG DCT downscale");
+        assert!(!pf_cut_trim.exact, "trim invalidates preflight exact size shortcut");
+
+        c.cut = false;
+        let pf_trim_jpeg = preflight_with_orient(true, &c, false, (4000, 3000), None);
+        assert!(pf_trim_jpeg.dct_n.is_some(), "opaque JPEG without --cut keeps fast DCT downscale");
+
+        // SVG + --trim must not downscale below native before trim, but may upscale small SVGs.
+        let ((rw, rh), exact) = svg_render_dims((2000, 1000), &c);
+        assert_eq!((rw, rh), (2000, 1000));
+        assert!(!exact);
+
+        let ((rw_up, rh_up), exact_up) = svg_render_dims((100, 100), &c);
+        assert_eq!((rw_up, rh_up), (800, 800));
+        assert!(!exact_up);
+    }
+
+    #[test]
+    fn pipeline_trim_with_bg_white_produces_centered_white_card() {
+        let mut rgba = RgbaImage::from_pixel(120, 100, Rgba([0, 0, 0, 0]));
+        // Background alpha noise (1..=15)
+        rgba.put_pixel(119, 0, Rgba([20, 20, 20, 15]));
+        // Subject touching left & bottom edges: x=0..=39, y=60..=99 -> 40x40
+        for y in 60..=99 {
+            for x in 0..=39 {
+                rgba.put_pixel(x, y, Rgba([20, 80, 200, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(10));
+        cfg.bg_color = Some("white".to_string());
+
+        let (mut decoded, _) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        let rgb = decoded.img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (60, 60));
+        // Symmetric 10 px white border on all 4 sides
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(59, 59).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(9, 30).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(50, 30).0, [255, 255, 255]);
+        // Subject centered at [10..=49, 10..=49]
+        assert_eq!(rgb.get_pixel(10, 10).0, [20, 80, 200]);
+        assert_eq!(rgb.get_pixel(49, 49).0, [20, 80, 200]);
+        decoded.release_permit();
+    }
+
+    #[test]
+    fn pipeline_trim_zero_with_size_resizes_trimmed_subject() {
+        // 600x600 transparent canvas with a 200x100 opaque subject inside
+        let mut rgba = RgbaImage::from_pixel(600, 600, Rgba([0, 0, 0, 0]));
+        for y in 200..300 {
+            for x in 150..350 {
+                rgba.put_pixel(x, y, Rgba([220, 40, 60, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(0));
+        cfg.target_size = Some(Size::LongEdge(800));
+
+        let (mut decoded, _) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        assert_eq!(
+            (decoded.img.width(), decoded.img.height()),
+            (800, 400),
+            "--trim 0 --size 800 must resize the trimmed 200x100 subject to 800x400"
+        );
+        decoded.release_permit();
+
+        // Also verify Percent resize isn't bypassed when trimmed dims happen to match 50% of original.
+        let mut sq = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+        for y in 50..150 {
+            for x in 50..150 {
+                sq.put_pixel(x, y, Rgba([10, 200, 30, 255]));
+            }
+        }
+        let sq_png = encode_rgba_png(&sq);
+        cfg.target_size = Some(Size::Percent(0.5));
+        let (mut decoded2, _) = run_pipeline(&sq_png, &cfg, None, None, None, None).unwrap();
+        assert_eq!(
+            (decoded2.img.width(), decoded2.img.height()),
+            (50, 50),
+            "--trim 0 --size 50% must scale the trimmed 100x100 subject to 50x50"
+        );
+        decoded2.release_permit();
+    }
+
+    #[test]
+    fn pipeline_trim_with_max_and_stage4_cache_fits_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "seamaestro_trim_max_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let input = dir.join("subject.png");
+        let output = dir.join("subject_trim10_q85.jpg");
+
+        // 800x800 canvas with a noisy 400x300 subject inside (so JPEG quality reduction saves bytes).
+        let mut rgba = RgbaImage::from_pixel(800, 800, Rgba([0, 0, 0, 0]));
+        let mut state: u32 = 0x1234_5678;
+        for y in 200..500 {
+            for x in 100..500 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let r = (state >> 24) as u8;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let g = (state >> 24) as u8;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let b = (state >> 24) as u8;
+                rgba.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        fs::write(&input, encode_rgba_png(&rgba)).unwrap();
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Jpeg;
+        cfg.trim = Some(TrimMargin::Px(10));
+        cfg.bg_color = Some("white".to_string());
+
+        // Measure pass-0 size at q85 first, then set max_bytes to ~75% so Stage 4 quality reduction runs via Stage4Cache.
+        let staging_probe = max_size::StagingDir::create_near(&dir).unwrap();
+        let probe = process_image_staged(
+            &input,
+            &output,
+            &staging_probe.path().join("probe.jpg"),
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!((probe.out_w, probe.out_h), (420, 320));
+        let limit = (probe.out_bytes * 3) / 4;
+        staging_probe.cleanup();
+
+        cfg.max_bytes = Some(limit);
+        let staging = max_size::StagingDir::create_near(&dir).unwrap();
+        let tasks = vec![(input.clone(), output.clone())];
+        let res = run_max_engine(&tasks, staging.path(), &cfg, limit, 1, &None);
+        staging.cleanup();
+
+        assert!(res.limit_met, "trimmed image must fit within --max limit");
+        assert!(res.out_total <= limit);
+        assert!(res.stage4_cache_hits > 0, "Stage4Cache must serve trimmed re-encode");
+
+        let final_path = match &res.entries[0] {
+            TaskOutcome::Ok(e) => e.final_path.clone(),
+            TaskOutcome::Err(e) => panic!("expected Ok entry, got {e}"),
+        };
+        assert!(final_path.file_name().unwrap().to_string_lossy().contains("_trim10"));
+        let raw_out = fs::read(&final_path).unwrap();
+        let (img_out, _, _) = decode_image(&raw_out, Some(&final_path), None, None, false).unwrap();
+        assert_eq!((img_out.width(), img_out.height()), (420, 320));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_with_trim_skips_vector_pdf_shortcut_and_trims_margins() {
+        let dir = std::env::temp_dir().join(format!(
+            "seamaestro_trim_svg_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let svg_path = dir.join("icon.svg");
+        let pdf_path = dir.join("icon_trim0.pdf");
+        let svg_data = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200"><rect x="60" y="70" width="80" height="40" fill="#0055ff"/></svg>"##;
+        fs::write(&svg_path, svg_data).unwrap();
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Pdf;
+        cfg.trim = Some(TrimMargin::Px(0));
+
+        let (page, _) = process_one_to_pdf_path(&svg_path, &cfg).unwrap();
+        match page {
+            crate::pdf::PdfPage::Raster { width, height, .. } => {
+                assert_eq!((width, height), (80, 40), "SVG must be rasterized and trimmed to rect bounds");
+            }
+            crate::pdf::PdfPage::Vector(_) => {
+                panic!("SVG + --trim must skip the vector PDF shortcut");
+            }
+        }
+
+        // Also check process_image path writes a raster PDF cleanly.
+        let (written, _) = process_image(&svg_path, &cfg, &pdf_path, None).unwrap();
+        assert!(written.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

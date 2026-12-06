@@ -62,7 +62,7 @@ mod tests {
         // The compiler guarantees that every locale fills the fields; what it cannot see is an
         // empty string or a translation that dropped (or added) a `{}` — that is what this covers.
         type MsgField = (&'static str, fn(&Messages) -> &'static str);
-        let fields: [MsgField; 25] = [
+        let fields: [MsgField; 28] = [
             ("note_exif_not_kept", |m| m.note_exif_not_kept),
             ("note_exif_rewrite_failed", |m| m.note_exif_rewrite_failed),
             ("note_dpi_not_kept", |m| m.note_dpi_not_kept),
@@ -88,6 +88,9 @@ mod tests {
             ("max_detail_quality", |m| m.max_detail_quality),
             ("max_detail_side", |m| m.max_detail_side),
             ("warn_max_unreachable", |m| m.warn_max_unreachable),
+            ("trim_help", |m| m.trim_help),
+            ("label_trim", |m| m.label_trim),
+            ("err_trim_invalid", |m| m.err_trim_invalid),
         ];
         for (name, get) in fields {
             let en = get(&EN);
@@ -199,6 +202,17 @@ mod tests {
             assert_eq!(rows, 5, "[{code}] PRINT must have exactly five rows");
         }
     }
+
+    #[test]
+    fn every_language_documents_trim_in_help_table() {
+        for code in ["en", "ru", "uk", "de", "es", "fr", "el", "fil"] {
+            let m = messages(Lang::from_code(code).expect("known language code"));
+            let has_trim = m.help_table.iter().any(|row| {
+                matches!(row, HelpRow::Pair(k, v) if k.contains("trim") && !v.trim().is_empty())
+            });
+            assert!(has_trim, "[{code}] help_table is missing a trim row");
+        }
+    }
 }
 
 pub const WEATHER_ICONS: [&str; 12] = [
@@ -230,6 +244,7 @@ pub struct Messages {
     pub sharpen_help: &'static str,
     pub scan_help: &'static str,
     pub crop_help: &'static str,
+    pub trim_help: &'static str,
     pub no_pause_help: &'static str,
     pub output_help: &'static str,
     pub shanty_help: &'static str,
@@ -241,6 +256,7 @@ pub struct Messages {
     pub drop_hint: &'static str,
     pub invalid_size: &'static str,
     pub err_max_invalid: &'static str,
+    pub err_trim_invalid: &'static str,
     pub err_max_with_cut: &'static str,
     pub err_max_with_print: &'static str,
     pub err_max_pdf_lossless: &'static str,
@@ -268,6 +284,7 @@ pub struct Messages {
     pub label_sharpen: &'static str,
     pub label_scan: &'static str,
     pub label_crop: &'static str,
+    pub label_trim: &'static str,
     pub label_exif: &'static str,
     pub label_lossless: &'static str,
     pub label_progressive: &'static str,
@@ -518,6 +535,7 @@ pub const EN: Messages = Messages {
     sharpen_help: "Sharpen after resize (sigma=1.0, threshold=3)",
     scan_help: "Docs: even light, white paper, keeps stamps",
     crop_help: "Auto-crop & deskew a scanned page",
+    trim_help: "Auto-trim transparent margins with symmetric padding (default 2%; e.g. 0, 20px, 5%, 5mm)",
     no_pause_help: "Do not wait for Enter on exit",
     merge_help: "Merge images into PDF (one document per folder)",
     h_cut: "CUT",
@@ -553,6 +571,7 @@ pub const EN: Messages = Messages {
     drop_hint: "Drop images onto the executable or pass them as arguments.",
     invalid_size: "MAYDAY! Invalid size '{}'",
     err_max_invalid: "Invalid --max size '{}'. Use a positive number in decimal KB or MB (e.g. 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Invalid --trim margin '{}'. Use pixels (0, 20, 20px; max 5000), percent (2.5%, 5p, 5pct; max 100%), or mm (5mm; max 500mm).",
     err_max_with_cut: "--max cannot be combined with background cutout (--cut). Remove either --max or --cut.",
     err_max_with_print: "--max cannot be combined with print size in cm (w20cm/h10cm). Remove either --max or the cm size.",
     err_max_pdf_lossless: "In PDF mode, --lossless and --quality 100 are meant for passthrough / lossless compression and cannot be used with --max. Remove --lossless / --quality 100 to use --max, or remove --max for passthrough.",
@@ -578,6 +597,7 @@ pub const EN: Messages = Messages {
     label_sharpen: "Sharpen after resize:",
     label_scan: "Smart scan (documents):",
     label_crop: "Auto-crop (documents):",
+    label_trim: "Trim (alpha):",
     label_exif: "EXIF (metadata):",
     label_lossless: "Lossless:",
     label_progressive: "Progressive JPEG:",
@@ -790,6 +810,7 @@ pub const EN: Messages = Messages {
         HelpRow::Pair("sharp", "sharpen after resize (sigma 1.0, threshold 3; SVG→PDF: raster)"),
         HelpRow::Pair("scan", "smart scan filter for document photos (combine with pdf/merge)"),
         HelpRow::Pair("crop", "auto-crop & deskew the document (detect page, straighten, crop background)"),
+        HelpRow::Pair("trim/trim20", "auto-trim transparent margins (default 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "sea shanties while working"),
         HelpRow::Pair("exif", "keep EXIF metadata (JPEG/PNG/WebP/JXL/AVIF/HEIF only; cleared by default)"),
         HelpRow::Pair("name", "keep the original file names (no _cut/_w800 suffix)"),
@@ -949,6 +970,7 @@ pub const RU: Messages = Messages {
     sharpen_help: "Резкость после ресайза (sigma=1.0, порог 3)",
     scan_help: "Документы: ровный свет, белая бумага, печати",
     crop_help: "Автообрезка и выравнивание скана",
+    trim_help: "Автообрезка прозрачных полей с ровным отступом (по умолч. 2%; напр. 0, 20px, 5%, 5mm)",
     no_pause_help: "Не ждать Enter при выходе",
     merge_help: "Объединить изображения в PDF (документ на папку)",
     h_cut: "ВЫРЕЗАНИЕ",
@@ -984,6 +1006,7 @@ pub const RU: Messages = Messages {
     drop_hint: "Перетащите изображения на exe или передайте их аргументами.",
     invalid_size: "SOS! Неверный размер '{}'",
     err_max_invalid: "Неверный размер --max '{}'. Укажите положительное число в десятичных KB или MB (например: 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Неверный отступ --trim '{}'. Укажите пиксели (0, 20, 20px; до 5000), проценты (2.5%, 5p, 5pct; до 100%) или миллиметры (5mm; до 500mm).",
     err_max_with_cut: "--max нельзя совмещать с вырезанием фона (--cut). Уберите --max или --cut.",
     err_max_with_print: "--max нельзя совмещать с печатным размером в см (w20cm/h10cm). Уберите --max или размер в см.",
     err_max_pdf_lossless: "В режиме PDF опции --lossless и --quality 100 предназначены для passthrough / сжатия без потерь и несовместимы с --max. Чтобы использовать --max, уберите --lossless / --quality 100; если нужен passthrough — уберите --max.",
@@ -1009,6 +1032,7 @@ pub const RU: Messages = Messages {
     label_sharpen: "Резкость после ресайза:",
     label_scan: "Умный скан (документы):",
     label_crop: "Автообрезка документа:",
+    label_trim: "Обрезка полей (альфа):",
     label_exif: "EXIF (метаданные):",
     label_lossless: "Без потерь:",
     label_progressive: "Прогрессивный JPEG:",
@@ -1221,6 +1245,7 @@ pub const RU: Messages = Messages {
         HelpRow::Pair("sharp", "повышение резкости после ресайза (sigma 1.0, порог 3; SVG→PDF: растр)"),
         HelpRow::Pair("scan", "умный скан-фильтр для фото документов (сочетается с pdf/merge)"),
         HelpRow::Pair("crop", "автообрезка и выравнивание документа (найти лист, выровнять, обрезать фон)"),
+        HelpRow::Pair("trim/trim20", "автообрезка прозрачных полей (по умолч. 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "морские шанти во время работы"),
         HelpRow::Pair("exif", "сохранять EXIF-метаданные (только JPEG/PNG/WebP/JXL/AVIF/HEIF; по умолчанию очищаются)"),
         HelpRow::Pair("name", "оставить исходные имена файлов (без суффикса _cut/_w800)"),
@@ -1379,6 +1404,7 @@ pub const UK: Messages = Messages {
     sharpen_help: "Різкість після ресайзу (sigma=1.0, поріг 3)",
     scan_help: "Документи: рівне світло, білий папір, печатки",
     crop_help: "Автообрізка та вирівнювання скану",
+    trim_help: "Автообрізка прозорих полів із рівним відступом (за замовч. 2%; напр. 0, 20px, 5%, 5mm)",
     no_pause_help: "Не чекати Enter при виході",
     merge_help: "Об'єднати зображення в PDF (документ на теку)",
     h_cut: "ВИРІЗАННЯ",
@@ -1414,6 +1440,7 @@ pub const UK: Messages = Messages {
     drop_hint: "Перетягніть зображення на exe або передайте їх аргументами.",
     invalid_size: "SOS! Невірний розмір '{}'",
     err_max_invalid: "Невірний розмір --max '{}'. Вкажіть додатне число в десяткових KB або MB (наприклад: 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Невірний відступ --trim '{}'. Вкажіть пікселі (0, 20, 20px; до 5000), відсотки (2.5%, 5p, 5pct; до 100%) або міліметри (5mm; до 500mm).",
     err_max_with_cut: "--max не можна поєднувати з вирізанням фону (--cut). Приберіть --max або --cut.",
     err_max_with_print: "--max не можна поєднувати з друкованим розміром у см (w20cm/h10cm). Приберіть --max або розмір у см.",
     err_max_pdf_lossless: "У режимі PDF опції --lossless і --quality 100 призначені для passthrough / стиснення без втрат і несумісні з --max. Щоб використовувати --max, приберіть --lossless / --quality 100; якщо потрібен passthrough — приберіть --max.",
@@ -1439,6 +1466,7 @@ pub const UK: Messages = Messages {
     label_sharpen: "Різкість після ресайзу:",
     label_scan: "Розумний скан (документи):",
     label_crop: "Автообрізка документа:",
+    label_trim: "Обрізка полів (альфа):",
     label_exif: "EXIF (метадані):",
     label_lossless: "Без втрат:",
     label_progressive: "Прогресивний JPEG:",
@@ -1651,6 +1679,7 @@ pub const UK: Messages = Messages {
         HelpRow::Pair("sharp", "підвищення різкості після ресайзу (sigma 1.0, поріг 3; SVG→PDF: растр)"),
         HelpRow::Pair("scan", "розумний скан-фільтр для фото документів (поєднується з pdf/merge)"),
         HelpRow::Pair("crop", "автообрізка і вирівнювання документа (знайти аркуш, вирівняти, обрізати фон)"),
+        HelpRow::Pair("trim/trim20", "автообрізка прозорих полів (за замовч. 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "морські шанті під час роботи"),
         HelpRow::Pair("exif", "зберігати EXIF-метадані (лише JPEG/PNG/WebP/JXL/AVIF/HEIF; за замовчуванням очищаються)"),
         HelpRow::Pair("name", "залишити початкові імена файлів (без суфікса _cut/_w800)"),
@@ -1812,6 +1841,7 @@ pub const DE: Messages = Messages {
     sharpen_help: "Schärfen nach dem Skalieren (sigma=1.0, Schwelle 3)",
     scan_help: "Dokumente: gleichmäßiges Licht, weißes Papier, Stempel",
     crop_help: "Scan automatisch zuschneiden und begradigen",
+    trim_help: "Transparente Ränder automatisch beschneiden mit symmetrischem Rand (Standard 2%; z. B. 0, 20px, 5%, 5mm)",
     no_pause_help: "Beim Beenden nicht auf Enter warten",
     merge_help: "Bilder zu PDF zusammenfassen (ein Dokument pro Ordner)",
     h_cut: "AUSSCHNEIDEN",
@@ -1847,6 +1877,7 @@ pub const DE: Messages = Messages {
     drop_hint: "Ziehe Bilder auf die EXE oder übergib sie als Argumente.",
     invalid_size: "MAYDAY! Ungültige Größe '{}'",
     err_max_invalid: "Ungültige --max-Größe '{}'. Gib eine positive Zahl in dezimalen KB oder MB an (z. B. 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Ungültiger --trim-Rand '{}'. Gib Pixel (0, 20, 20px; max. 5000), Prozent (2.5%, 5p, 5pct; max. 100%) oder mm (5mm; max. 500mm) an.",
     err_max_with_cut: "--max kann nicht mit Hintergrund-Freistellung (--cut) kombiniert werden. Entferne --max oder --cut.",
     err_max_with_print: "--max kann nicht mit einer Druckgröße in cm (w20cm/h10cm) kombiniert werden. Entferne --max oder die cm-Größe.",
     err_max_pdf_lossless: "Im PDF-Modus dienen --lossless und --quality 100 für Passthrough / verlustfreie Kompression und sind nicht mit --max kompatibel. Entferne --lossless / --quality 100 für --max, oder entferne --max für Passthrough.",
@@ -1872,6 +1903,7 @@ pub const DE: Messages = Messages {
     label_sharpen: "Schärfen nach Resize:",
     label_scan: "Smart Scan (Dokumente):",
     label_crop: "Auto-Zuschnitt (Dokument):",
+    label_trim: "Rand-Zuschnitt (Alpha):",
     label_exif: "EXIF (Metadaten):",
     label_lossless: "Verlustfrei:",
     label_progressive: "Progressives JPEG:",
@@ -2084,6 +2116,7 @@ pub const DE: Messages = Messages {
         HelpRow::Pair("sharp", "Nachschärfen nach Größenänderung (Sigma 1.0, Schwelle 3; SVG→PDF: Raster)"),
         HelpRow::Pair("scan", "Smart-Scan-Filter für Dokumentfotos (kombinierbar mit pdf/merge)"),
         HelpRow::Pair("crop", "Auto-Zuschnitt & Entzerrung (Seite erkennen, begradigen, Hintergrund abschneiden)"),
+        HelpRow::Pair("trim/trim20", "transparente Ränder automatisch beschneiden (Standard 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "Seemannslieder während der Arbeit"),
         HelpRow::Pair("exif", "EXIF-Metadaten behalten (nur JPEG/PNG/WebP/JXL/AVIF/HEIF; standardmäßig entfernt)"),
         HelpRow::Pair("name", "Originale Dateinamen behalten (kein _cut/_w800-Suffix)"),
@@ -2245,6 +2278,7 @@ pub const ES: Messages = Messages {
     sharpen_help: "Enfocar tras redimensionar (sigma=1.0, umbral 3)",
     scan_help: "Documentos: luz uniforme, papel blanco, sellos",
     crop_help: "Recorte y enderezado automático del escaneo",
+    trim_help: "Recorte automático de márgenes transparentes con relleno simétrico (predet. 2%; ej. 0, 20px, 5%, 5mm)",
     no_pause_help: "No esperar a pulsar Enter al salir",
     merge_help: "Combinar imágenes en PDF (un documento por carpeta)",
     h_cut: "RECORTE",
@@ -2280,6 +2314,7 @@ pub const ES: Messages = Messages {
     drop_hint: "Arrastra imágenes al ejecutable o pásalas como argumentos.",
     invalid_size: "¡MAYDAY! Tamaño inválido '{}'",
     err_max_invalid: "Tamaño --max no válido '{}'. Indica un número positivo en KB o MB decimales (ej. 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Margen --trim no válido '{}'. Indica píxeles (0, 20, 20px; máx. 5000), porcentaje (2.5%, 5p, 5pct; máx. 100%) o mm (5mm; máx. 500mm).",
     err_max_with_cut: "--max no se puede combinar con el recorte de fondo (--cut). Quita --max o --cut.",
     err_max_with_print: "--max no se puede combinar con un tamaño de impresión en cm (w20cm/h10cm). Quita --max o el tamaño en cm.",
     err_max_pdf_lossless: "En modo PDF, --lossless y --quality 100 están pensados para passthrough / compresión sin pérdida y no son compatibles con --max. Quita --lossless / --quality 100 para usar --max, o quita --max para passthrough.",
@@ -2305,6 +2340,7 @@ pub const ES: Messages = Messages {
     label_sharpen: "Enfocar tras redimensionar:",
     label_scan: "Escaneo inteligente (documentos):",
     label_crop: "Recorte automático (documentos):",
+    label_trim: "Recorte de márgenes (alfa):",
     label_exif: "EXIF (metadatos):",
     label_lossless: "Sin pérdida:",
     label_progressive: "JPEG progresivo:",
@@ -2517,6 +2553,7 @@ pub const ES: Messages = Messages {
         HelpRow::Pair("sharp", "enfocar tras redimensionar (sigma 1.0, umbral 3; SVG→PDF: ráster)"),
         HelpRow::Pair("scan", "filtro de escaneo inteligente para fotos de documentos (combinable con pdf/merge)"),
         HelpRow::Pair("crop", "recorte y enderezado automático (detectar página, corregir, recortar fondo)"),
+        HelpRow::Pair("trim/trim20", "recorte automático de márgenes transparentes (predet. 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "canciones marineras durante el trabajo"),
         HelpRow::Pair("exif", "conservar metadatos EXIF (solo JPEG/PNG/WebP/JXL/AVIF/HEIF; se eliminan por defecto)"),
         HelpRow::Pair("name", "conservar los nombres de archivo originales (sin sufijo _cut/_w800)"),
@@ -2678,6 +2715,7 @@ pub const FR: Messages = Messages {
     sharpen_help: "Netteté après redimensionnement (sigma=1.0, seuil 3)",
     scan_help: "Documents : lumière uniforme, papier blanc, tampons",
     crop_help: "Recadrage et redressement automatiques du scan",
+    trim_help: "Rognage auto des marges transparentes avec bordure symétrique (défaut 2%; ex. 0, 20px, 5%, 5mm)",
     no_pause_help: "Ne pas attendre de presser Entrée à la fin",
     merge_help: "Fusionner les images en PDF (un document par dossier)",
     h_cut: "DÉTOURAGE",
@@ -2713,6 +2751,7 @@ pub const FR: Messages = Messages {
     drop_hint: "Glissez les images sur l'exécutable ou passez-les en arguments.",
     invalid_size: "MAYDAY ! Taille invalide '{}'",
     err_max_invalid: "Taille --max invalide '{}'. Indiquez un nombre positif en KB ou MB décimaux (ex. 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Marge --trim invalide '{}'. Indiquez des pixels (0, 20, 20px ; max 5000), un pourcentage (2.5%, 5p, 5pct ; max 100%) ou des mm (5mm ; max 500mm).",
     err_max_with_cut: "--max ne peut pas être combiné avec le détourage (--cut). Retirez --max ou --cut.",
     err_max_with_print: "--max ne peut pas être combiné avec une taille d'impression en cm (w20cm/h10cm). Retirez --max ou la taille en cm.",
     err_max_pdf_lossless: "En mode PDF, --lossless et --quality 100 sont destinés au passthrough / à la compression sans perte et sont incompatibles avec --max. Retirez --lossless / --quality 100 pour utiliser --max, ou retirez --max pour le passthrough.",
@@ -2738,6 +2777,7 @@ pub const FR: Messages = Messages {
     label_sharpen: "Netteté après redimensionnement :",
     label_scan: "Scan intelligent (documents) :",
     label_crop: "Recadrage auto (documents) :",
+    label_trim: "Rognage (alpha) :",
     label_exif: "EXIF (métadonnées) :",
     label_lossless: "Sans perte:",
     label_progressive: "JPEG progressif :",
@@ -2950,6 +2990,7 @@ pub const FR: Messages = Messages {
         HelpRow::Pair("sharp", "netteté après redimensionnement (sigma 1.0, seuil 3 ; SVG→PDF : raster)"),
         HelpRow::Pair("scan", "filtre scan intelligent pour photos de documents (combinable avec pdf/merge)"),
         HelpRow::Pair("crop", "recadrage et redressement automatiques (détecter la page, corriger, rogner le fond)"),
+        HelpRow::Pair("trim/trim20", "rognage auto des marges transparentes (défaut 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "chants de marins pendant le travail"),
         HelpRow::Pair("exif", "conserver les métadonnées EXIF (JPEG/PNG/WebP/JXL/AVIF/HEIF uniquement ; supprimées par défaut)"),
         HelpRow::Pair("name", "garder les noms de fichiers d'origine (sans suffixe _cut/_w800)"),
@@ -3111,6 +3152,7 @@ pub const EL: Messages = Messages {
     sharpen_help: "Όξυνση μετά την αλλαγή μεγέθους (sigma=1.0, όριο 3)",
     scan_help: "Έγγραφα: ομοιόμορφο φως, λευκό χαρτί, σφραγίδες",
     crop_help: "Αυτόματη περικοπή και ευθυγράμμιση σάρωσης",
+    trim_help: "Αυτόματη περικοπή διαφανών περιθωρίων με συμμετρικό κενό (προεπ. 2%· π.χ. 0, 20px, 5%, 5mm)",
     no_pause_help: "Να μην περιμένει Enter κατά την έξοδο",
     merge_help: "Συγχώνευση εικόνων σε PDF (ένα έγγραφο ανά φάκελο)",
     h_cut: "ΑΠΟΚΟΠΗ",
@@ -3146,6 +3188,7 @@ pub const EL: Messages = Messages {
     drop_hint: "Σύρετε εικόνες στο αρχείο exe ή περάστε τις ως ορίσματα.",
     invalid_size: "ΜΕΪΝΤΕΪ! Μη έγκυρο μέγεθος '{}'",
     err_max_invalid: "Μη έγκυρο μέγεθος --max '{}'. Δώστε θετικό αριθμό σε δεκαδικά KB ή MB (π.χ. 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Μη έγκυρο περιθώριο --trim '{}'. Δώστε pixel (0, 20, 20px· μέγ. 5000), ποσοστό (2.5%, 5p, 5pct· μέγ. 100%) ή mm (5mm· μέγ. 500mm).",
     err_max_with_cut: "Το --max δεν μπορεί να συνδυαστεί με αποκοπή φόντου (--cut). Αφαιρέστε το --max ή το --cut.",
     err_max_with_print: "Το --max δεν μπορεί να συνδυαστεί με μέγεθος εκτύπωσης σε cm (w20cm/h10cm). Αφαιρέστε το --max ή το μέγεθος σε cm.",
     err_max_pdf_lossless: "Στη λειτουργία PDF, τα --lossless και --quality 100 προορίζονται για passthrough / συμπίεση χωρίς απώλειες και δεν συνδυάζονται με το --max. Αφαιρέστε το --lossless / --quality 100 για χρήση του --max, ή αφαιρέστε το --max για passthrough.",
@@ -3171,6 +3214,7 @@ pub const EL: Messages = Messages {
     label_sharpen: "Ευκρίνεια μετά το resize:",
     label_scan: "Έξυπνη σάρωση (έγγραφα):",
     label_crop: "Αυτόματη περικοπή (έγγραφο):",
+    label_trim: "Περικοπή περιθωρίων (άλφα):",
     label_exif: "EXIF (μεταδεδομένα):",
     label_lossless: "Άνευ απωλ.:",
     label_progressive: "Προοδευτικό JPEG:",
@@ -3383,6 +3427,7 @@ pub const EL: Messages = Messages {
         HelpRow::Pair("sharp", "όξυνση μετά την αλλαγή μεγέθους (sigma 1.0, κατώφλι 3; SVG→PDF: raster)"),
         HelpRow::Pair("scan", "έξυπνο φίλτρο σάρωσης για φωτογραφίες εγγράφων (συνδυάζεται με pdf/merge)"),
         HelpRow::Pair("crop", "αυτόματη περικοπή και ευθυγράμμιση (εντοπισμός σελίδας, διόρθωση, περικοπή φόντου)"),
+        HelpRow::Pair("trim/trim20", "αυτόματη περικοπή διαφανών περιθωρίων (προεπ. 2%· 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "ναυτικά τραγούδια κατά την εργασία"),
         HelpRow::Pair("exif", "διατήρηση μεταδεδομένων EXIF (μόνο JPEG/PNG/WebP/JXL/AVIF/HEIF; διαγράφονται από προεπιλογή)"),
         HelpRow::Pair("name", "διατήρηση των αρχικών ονομάτων αρχείων (χωρίς κατάληξη _cut/_w800)"),
@@ -3544,6 +3589,7 @@ pub const FIL: Messages = Messages {
     sharpen_help: "Mag-sharpen pagkatapos mag-resize (sigma=1.0, thr 3)",
     scan_help: "Dokumento: pantay na ilaw, puting papel, selyo",
     crop_help: "Auto-crop at pagtuwid ng scan",
+    trim_help: "Auto-trim ng transparent na gilid na may pantay na margin (default 2%; hal. 0, 20px, 5%, 5mm)",
     no_pause_help: "Huwag maghintay ng Enter pagkatapos",
     merge_help: "Pagsamahin ang mga larawan sa PDF (isang dokumento bawat folder)",
     h_cut: "PAG-CUT",
@@ -3579,6 +3625,7 @@ pub const FIL: Messages = Messages {
     drop_hint: "I-drag ang mga imahe sa executable o ipasa bilang arguments.",
     invalid_size: "MAYDAY! Maling size '{}'",
     err_max_invalid: "Hindi wastong laki ng --max '{}'. Gumamit ng positibong numero sa decimal na KB o MB (hal. 17, 17MB, 500kb, 1.5mb).",
+    err_trim_invalid: "Hindi wastong --trim margin '{}'. Gumamit ng pixel (0, 20, 20px; hanggang 5000), porsiyento (2.5%, 5p, 5pct; hanggang 100%), o mm (5mm; hanggang 500mm).",
     err_max_with_cut: "Hindi maaaring pagsamahin ang --max at pag-cut ng background (--cut). Alisin ang --max o --cut.",
     err_max_with_print: "Hindi maaaring pagsamahin ang --max at print size sa cm (w20cm/h10cm). Alisin ang --max o ang sukat sa cm.",
     err_max_pdf_lossless: "Sa PDF mode, ang --lossless at --quality 100 ay para sa passthrough / lossless compression at hindi magagamit kasama ng --max. Alisin ang --lossless / --quality 100 para gamitin ang --max, o alisin ang --max para sa passthrough.",
@@ -3604,6 +3651,7 @@ pub const FIL: Messages = Messages {
     label_sharpen: "Sharpen pagkatapos ng resize:",
     label_scan: "Smart scan (mga dokumento):",
     label_crop: "Auto-crop (mga dokumento):",
+    label_trim: "Trim (alpha):",
     label_exif: "EXIF (metadata):",
     label_lossless: "Lossless:",
     label_progressive: "Progressive JPEG:",
@@ -3816,6 +3864,7 @@ pub const FIL: Messages = Messages {
         HelpRow::Pair("sharp", "sharpen pagkatapos ng resize (sigma 1.0, threshold 3; SVG→PDF: raster)"),
         HelpRow::Pair("scan", "smart scan filter para sa mga litrato ng dokumento (pwede sa pdf/merge)"),
         HelpRow::Pair("crop", "auto-crop at pagtuwid (hanapin ang pahina, itama, i-crop ang background)"),
+        HelpRow::Pair("trim/trim20", "auto-trim ng transparent na gilid (default 2%; 0, 20px, 5p/5%, 5mm)"),
         HelpRow::Pair("shanty", "mga sea shanty habang nagtatrabaho"),
         HelpRow::Pair("exif", "panatilihin ang EXIF metadata (JPEG/PNG/WebP/JXL/AVIF/HEIF lang; tinatanggal bilang default)"),
         HelpRow::Pair("name", "panatilihin ang orihinal na mga pangalan ng file (walang _cut/_w800)"),
