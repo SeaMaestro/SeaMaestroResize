@@ -212,6 +212,16 @@ pub(crate) fn plan_cap_long_side(
     Some(lo)
 }
 
+pub(crate) fn resolve_corrective_cap(prev_cap: u32, estimated_cap: u32) -> u32 {
+    if estimated_cap < prev_cap {
+        estimated_cap.max(MIN_LONG_SIDE)
+    } else {
+        ((prev_cap as f64 * 0.85).round() as u32)
+            .min(prev_cap.saturating_sub(1))
+            .max(MIN_LONG_SIDE)
+    }
+}
+
 pub(crate) fn cap_dimensions(tw: u32, th: u32, cap_long_side: u32) -> (u32, u32) {
     let long = tw.max(th);
     if long <= cap_long_side || long == 0 {
@@ -285,6 +295,29 @@ impl Drop for StagingDir {
     }
 }
 
+pub(crate) fn prune_unused_staged_files(staging_dir: &Path, keep_paths: &[PathBuf]) {
+    let mut keep_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in keep_paths {
+        if p.parent().is_some_and(|parent| crate::same_path(parent, staging_dir)) {
+            if let Some(name) = p.file_name() {
+                keep_names.insert(crate::path_key(Path::new(name)));
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(crate::fs_path(staging_dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if !keep_names.contains(&crate::path_key(Path::new(&name))) {
+            let _ = fs::remove_file(crate::fs_path(&entry.path()));
+        }
+    }
+}
+
 pub(crate) fn parse_max_size(raw: &str) -> Result<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -352,14 +385,6 @@ pub(crate) fn parse_max_size(raw: &str) -> Result<u64> {
     }
 
     Ok(total as u64)
-}
-
-pub(crate) fn format_max_token(bytes: u64) -> String {
-    if bytes >= 1_000_000 {
-        format!("max{}mb", crate::util::fmt_num3(bytes as f64 / 1_000_000.0))
-    } else {
-        format!("max{}kb", crate::util::fmt_num3(bytes as f64 / 1_000.0))
-    }
 }
 
 pub(crate) fn format_max_decimal(bytes: u64) -> String {
@@ -441,13 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn format_max_token_and_decimal_use_decimal_units() {
-        assert_eq!(format_max_token(17_000_000), "max17mb");
-        assert_eq!(format_max_token(1_500_000), "max1.5mb");
-        assert_eq!(format_max_token(500_000), "max500kb");
-        assert_eq!(format_max_token(2_500), "max2.5kb");
-        assert_eq!(format_max_token(500), "max0.5kb");
-
+    fn format_max_decimal_uses_decimal_units() {
         assert_eq!(format_max_decimal(17_000_000), "17 MB");
         assert_eq!(format_max_decimal(1_500_000), "1.5 MB");
         assert_eq!(format_max_decimal(500_000), "500 KB");
@@ -620,6 +639,23 @@ mod tests {
     }
 
     #[test]
+    fn resolve_corrective_cap_uses_estimate_or_gentle_step_down() {
+        // Estimate below prev_cap -> use estimate (clamped to MIN_LONG_SIDE).
+        assert_eq!(resolve_corrective_cap(2000, 1500), 1500);
+        assert_eq!(resolve_corrective_cap(2000, 300), MIN_LONG_SIDE);
+
+        // Estimate >= prev_cap -> step down ~15%, never jumping straight to MIN_LONG_SIDE.
+        assert_eq!(resolve_corrective_cap(2000, 2000), 1700);
+        assert_eq!(resolve_corrective_cap(2000, 2400), 1700);
+        assert_eq!(resolve_corrective_cap(1000, 1000), 850);
+
+        // Near MIN_LONG_SIDE -> clamped at MIN_LONG_SIDE.
+        assert_eq!(resolve_corrective_cap(550, 550), MIN_LONG_SIDE);
+        assert_eq!(resolve_corrective_cap(501, 501), MIN_LONG_SIDE);
+        assert_eq!(resolve_corrective_cap(MIN_LONG_SIDE, MIN_LONG_SIDE), MIN_LONG_SIDE);
+    }
+
+    #[test]
     fn cap_dimensions_preserves_aspect_ratio_and_never_upscales() {
         assert_eq!(cap_dimensions(1600, 900, 800), (800, 450));
         assert_eq!(cap_dimensions(900, 1600, 800), (450, 800));
@@ -640,6 +676,27 @@ mod tests {
             fs::write(staged_path.join("p0_0.jpg"), b"hello").unwrap();
         }
         assert!(!staged_path.exists(), "Drop must remove staging directory");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_unused_staged_files_removes_only_unreferenced_files() {
+        let root = std::env::temp_dir().join(format!("sm_prune_test_{}", fastrand::u32(..)));
+        fs::create_dir_all(&root).unwrap();
+        let staging = StagingDir::create_near(&root).unwrap();
+        let p0 = staging.path().join("p0_0.jpg");
+        let p1 = staging.path().join("p1_0.jpg");
+        let p2 = staging.path().join("p2_0.jpg");
+        fs::write(&p0, b"pass0").unwrap();
+        fs::write(&p1, b"pass1").unwrap();
+        fs::write(&p2, b"pass2").unwrap();
+
+        prune_unused_staged_files(staging.path(), std::slice::from_ref(&p2));
+        assert!(!p0.exists(), "discarded pass 0 file must be deleted");
+        assert!(!p1.exists(), "discarded pass 1 file must be deleted");
+        assert!(p2.exists(), "referenced file must be kept");
+
+        drop(staging);
         let _ = fs::remove_dir_all(&root);
     }
 }

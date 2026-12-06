@@ -47,9 +47,21 @@ pub(crate) struct MemPermit<'a> {
     pub(crate) need: u64,
 }
 
+impl MemPermit<'_> {
+    pub(crate) fn shrink_to(&mut self, new_need: u64) {
+        if new_need < self.need {
+            let delta = self.need - new_need;
+            self.need = new_need;
+            self.budget.release(delta);
+        }
+    }
+}
+
 impl Drop for MemPermit<'_> {
     fn drop(&mut self) {
-        self.budget.release(self.need);
+        if self.need > 0 {
+            self.budget.release(self.need);
+        }
     }
 }
 
@@ -80,7 +92,7 @@ impl MemBudget {
 
     fn release(&self, need: u64) {
         let need = need.min(self.total.max(1));
-        let mut used = self.used.lock().unwrap();
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         *used = used.saturating_sub(need);
         self.cv.notify_all();
     }
@@ -627,16 +639,16 @@ impl Drop for JxlRunnerGuard {
     }
 }
 
-pub(crate) struct JxlPrepared {
-    raw: Vec<u8>,
+pub(crate) struct JxlPrepared<'a> {
+    raw: &'a [u8],
     w: u32,
     h: u32,
     grayscale: bool,
     alpha: bool,
 }
 
-impl JxlPrepared {
-    pub(crate) fn prepare(raw: &[u8]) -> Option<Self> {
+impl<'a> JxlPrepared<'a> {
+    pub(crate) fn prepare(raw: &'a [u8]) -> Option<Self> {
         if !is_jxl(raw) {
             return None;
         }
@@ -683,7 +695,7 @@ impl JxlPrepared {
             }
 
             Some(Self {
-                raw: raw.to_vec(),
+                raw,
                 w,
                 h,
                 grayscale: info.num_color_channels == 1,
@@ -697,9 +709,12 @@ impl JxlPrepared {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn decode(self) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
+    pub(crate) fn decode(
+        self,
+        keep_exif: bool,
+    ) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
         let Self { raw, w, h, grayscale, alpha } = self;
-        let exif_blob = jxl_exif(&raw);
+        let exif_blob = if keep_exif { jxl_exif(raw) } else { None };
         unsafe {
             let dec_ptr = JxlDecoderCreate(std::ptr::null());
             if dec_ptr.is_null() {
@@ -842,6 +857,7 @@ pub(crate) fn decode_image(
     path: Option<&Path>,
     target: Option<(u32, u32)>,
     svg: Option<&usvg::Tree>,
+    keep_exif: bool,
 ) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
     if let Some(tree) = svg {
         let (tw, th) = match target {
@@ -855,28 +871,30 @@ pub(crate) fn decode_image(
         return Ok((img, None, None));
     }
 
-    let exif = extract_exif(raw);
+    // `avif` goes before `extract_exif` and `heif`: a file whose primary brand is `mif1` with
+    // compatible `avif` also matches `is_heif`, while `decode_avif` extracts EXIF itself.
+    if is_avif(raw) {
+        if let Ok((img, icc, avif_exif)) = decode_avif(raw, keep_exif) {
+            return Ok((img, icc, avif_exif));
+        }
+    }
+
+    let exif = if keep_exif { extract_exif(raw) } else { None };
     if raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
         if let Some((img, icc)) = decode_jpeg_fast(raw) {
             return Ok((img, icc, exif));
         }
     }
-    if is_raw_bytes(raw) {
-        let raw_img = match path {
-            Some(p) => decode_raw(p).ok(),
-            None => decode_raw_bytes(raw).ok(),
-        };
+    let is_tiff_ext = path.is_some_and(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
+    });
+    if is_raw_bytes(raw) && !is_tiff_ext {
+        let raw_img = decode_raw_bytes(raw)
+            .ok()
+            .or_else(|| path.and_then(|p| decode_raw(p).ok()));
         if let Some(img) = raw_img {
             return Ok((img, None, exif));
-        }
-    }
-    // `avif` goes first: a file whose primary brand is `mif1` but which lists `avif` among its
-    // compatible brands is an AVIF — and `mif1` matches `is_heif` as well, while libheif cannot decode
-    // AV1. The more specific claim has to win; if the avif decoder fails we fall through to heif,
-    // which then gets its attempt.
-    if is_avif(raw) {
-        if let Ok((img, icc, avif_exif)) = decode_avif(raw) {
-            return Ok((img, icc, avif_exif));
         }
     }
     if is_heif(raw) {
@@ -1516,7 +1534,10 @@ pub(crate) fn trim_to_tiff_header(blob: Vec<u8>) -> Vec<u8> {
 }
 
 #[allow(clippy::type_complexity)]
-pub(crate) fn decode_avif(buf: &[u8]) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
+pub(crate) fn decode_avif(
+    buf: &[u8],
+    keep_exif: bool,
+) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
     unsafe {
         let decoder = avifDecoderCreate();
         if decoder.is_null() {
@@ -1541,7 +1562,7 @@ pub(crate) fn decode_avif(buf: &[u8]) -> Result<(image::DynamicImage, Option<Vec
             None
         };
 
-        let exif = if (*image.0).exif.size > 0 && !(*image.0).exif.data.is_null() {
+        let exif = if keep_exif && (*image.0).exif.size > 0 && !(*image.0).exif.data.is_null() {
             let blob = std::slice::from_raw_parts((*image.0).exif.data, (*image.0).exif.size).to_vec();
             Some(trim_to_tiff_header(blob))
         } else {
@@ -1739,15 +1760,15 @@ mod tests {
     #[test]
     fn tga_is_dispatched_by_name_or_header_for_a_pipe() {
         let bytes = tga_bytes();
-        let ok = decode_image(&bytes, Some(Path::new("tiny.tga")), None, None);
+        let ok = decode_image(&bytes, Some(Path::new("tiny.tga")), None, None, false);
         assert!(
             ok.is_ok(),
             "a valid .tga must decode by extension, got {:?}",
             ok.err().map(|e| e.to_string())
         );
-        let wrong = decode_image(&bytes, Some(Path::new("tiny.png")), None, None);
+        let wrong = decode_image(&bytes, Some(Path::new("tiny.png")), None, None, false);
         assert!(wrong.is_err(), "the same bytes named .png must stay unsupported");
-        let piped = decode_image(&bytes, None, None, None);
+        let piped = decode_image(&bytes, None, None, None, false);
         assert!(
             piped.is_ok(),
             "a nameless stream is recognised by its TGA header, got {:?}",
@@ -1756,7 +1777,7 @@ mod tests {
         let mut garbage = vec![0u8; 64];
         garbage[2] = 0x7F;
         assert!(
-            decode_image(&garbage, None, None, None).is_err(),
+            decode_image(&garbage, None, None, None, false).is_err(),
             "a nameless stream that is not a TGA header must still be refused"
         );
     }
@@ -1894,6 +1915,66 @@ mod tests {
         assert_eq!(*budget.used.lock().unwrap(), 4);
         drop(permit);
         assert_eq!(*budget.used.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn permit_shrink_to_releases_excess_and_ignores_larger_values() {
+        use std::sync::{Condvar, Mutex};
+        let budget = MemBudget { total: 100, used: Mutex::new(0), cv: Condvar::new() };
+        assert!(budget.acquire(80));
+        let mut permit = MemPermit { budget: &budget, need: 80 };
+        assert!(!budget.try_acquire(30));
+
+        permit.shrink_to(95);
+        assert_eq!(permit.need, 80);
+        assert_eq!(*budget.used.lock().unwrap(), 80);
+
+        permit.shrink_to(30);
+        assert_eq!(permit.need, 30);
+        assert_eq!(*budget.used.lock().unwrap(), 30);
+
+        assert!(budget.try_acquire(60));
+        let other = MemPermit { budget: &budget, need: 60 };
+        assert_eq!(*budget.used.lock().unwrap(), 90);
+
+        permit.shrink_to(0);
+        assert_eq!(permit.need, 0);
+        assert_eq!(*budget.used.lock().unwrap(), 60);
+
+        drop(permit);
+        assert_eq!(*budget.used.lock().unwrap(), 60);
+        drop(other);
+        assert_eq!(*budget.used.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn decode_image_decodes_valid_tiff_directly_and_respects_keep_exif() {
+        let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([12, 34, 56]));
+        let tiff_bytes = crate::metadata::encode_tiff(4, 4, rgb.as_raw(), 3, None, None).unwrap();
+        let (img, _, exif) = decode_image(
+            &tiff_bytes,
+            Some(Path::new("nonexistent_in_memory.tiff")),
+            None,
+            None,
+            false,
+        )
+        .expect("valid TIFF must decode from memory without touching disk");
+        assert_eq!((img.width(), img.height()), (4, 4));
+        assert!(exif.is_none());
+
+        let mut cfg = crate::config_default();
+        cfg.format = crate::ImageFormat::Jpeg;
+        cfg.keep_exif = true;
+        let dyn_img = image::DynamicImage::ImageRgb8(rgb);
+        let sample_exif = crate::metadata::minimal_dpi_exif(300);
+        let jpeg_bytes =
+            crate::encode::encode_to_vec(&dyn_img, &cfg, None, Some(&sample_exif)).unwrap();
+
+        let (_, _, exif_off) = decode_image(&jpeg_bytes, None, None, None, false).unwrap();
+        assert!(exif_off.is_none(), "keep_exif=false must skip EXIF extraction");
+
+        let (_, _, exif_on) = decode_image(&jpeg_bytes, None, None, None, true).unwrap();
+        assert!(exif_on.is_some(), "keep_exif=true must extract EXIF");
     }
 }
 

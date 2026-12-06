@@ -293,10 +293,15 @@ fn encode_jpeg_to_vec(img: &image::DynamicImage, quality: u8, progressive: bool,
     if let Some(gray) = img.as_luma8() {
         return encode_jpeg_gray(gray, quality, progressive, icc, exif);
     }
-    let rgb = img.to_rgb8();
+    let owned;
+    let rgb: &image::RgbImage = if let Some(rgb) = img.as_rgb8() {
+        rgb
+    } else {
+        owned = img.to_rgb8();
+        &owned
+    };
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let raw = rgb.into_raw();
-    run_mozjpeg(mozjpeg::ColorSpace::JCS_RGB, w, h, &raw, 3, quality, progressive, None, icc, exif)
+    run_mozjpeg(mozjpeg::ColorSpace::JCS_RGB, w, h, rgb.as_raw(), 3, quality, progressive, None, icc, exif)
 }
 
 fn encode_jpeg_gray(gray: &image::GrayImage, quality: u8, progressive: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -362,11 +367,23 @@ impl Drop for AvifImageGuard {
 fn encode_avif_to_vec(img: &image::DynamicImage, quality: u8, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
     let q = quality.clamp(1, 100) as i32;
     if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
+        let owned;
+        let rgba: &image::RgbaImage = if let Some(rgba) = img.as_rgba8() {
+            rgba
+        } else {
+            owned = img.to_rgba8();
+            &owned
+        };
         let (w, h) = (rgba.width(), rgba.height());
         encode_avif_raw(rgba.as_raw(), w, h, avifRGBFormat_AVIF_RGB_FORMAT_RGBA, 4, q, icc, exif)
     } else {
-        let rgb = img.to_rgb8();
+        let owned;
+        let rgb: &image::RgbImage = if let Some(rgb) = img.as_rgb8() {
+            rgb
+        } else {
+            owned = img.to_rgb8();
+            &owned
+        };
         let (w, h) = (rgb.width(), rgb.height());
         encode_avif_raw(rgb.as_raw(), w, h, avifRGBFormat_AVIF_RGB_FORMAT_RGB, 3, q, icc, exif)
     }
@@ -724,10 +741,15 @@ pub(crate) fn encode_pdf_jpeg(img: &image::DynamicImage, quality: u8) -> Result<
     if let Some(gray) = img.as_luma8() {
         return encode_jpeg_gray(gray, quality, false, None, None);
     }
-    let rgb = img.to_rgb8();
+    let owned;
+    let rgb: &image::RgbImage = if let Some(rgb) = img.as_rgb8() {
+        rgb
+    } else {
+        owned = img.to_rgb8();
+        &owned
+    };
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let raw = rgb.into_raw();
-    run_mozjpeg(mozjpeg::ColorSpace::JCS_RGB, w, h, &raw, 3, quality, false, Some(((2, 2), (2, 2))), None, None)
+    run_mozjpeg(mozjpeg::ColorSpace::JCS_RGB, w, h, rgb.as_raw(), 3, quality, false, Some(((2, 2), (2, 2))), None, None)
 }
 
 #[cfg(test)]
@@ -763,7 +785,7 @@ mod tests {
         let bytes = encode_avif_to_vec(&img, 80, None, None).expect("AVIF encoding must succeed");
         assert!(is_avif(&bytes), "the encoder output must be an AVIF file");
         let (decoded, _icc, _exif) =
-            decode_avif(&bytes).expect("our AVIF decoder must read our own encoder output");
+            decode_avif(&bytes, false).expect("our AVIF decoder must read our own encoder output");
         assert!(decoded.color().has_alpha(), "AVIF lost the alpha channel");
         let rgba = decoded.to_rgba8();
         let left = rgba.get_pixel(0, 0).0[3];
@@ -787,7 +809,7 @@ mod tests {
             .expect("the PNG reference must be readable")
             .to_rgba8();
         let raw = std::fs::read(&avif_path).expect("the AVIF file must be readable");
-        let (decoded, _icc, _exif) = decode_avif(&raw).expect("the AVIF file must decode");
+        let (decoded, _icc, _exif) = decode_avif(&raw, false).expect("the AVIF file must decode");
         let avif_img = decoded.to_rgba8();
         assert_eq!(png_img.dimensions(), avif_img.dimensions(), "size mismatch");
 
@@ -1331,7 +1353,9 @@ mod dpi_tests {
         let img = sample_rgb();
         let c = print_config(crate::ImageFormat::Avif);
         let bytes = super::encode_to_vec(&img, &c, None, None).expect("avif");
-        let (_, _, exif) = crate::decode::decode_avif(&bytes).expect("avif decode");
+        let (_, _, exif_off) = crate::decode::decode_avif(&bytes, false).expect("avif decode");
+        assert!(exif_off.is_none());
+        let (_, _, exif) = crate::decode::decode_avif(&bytes, true).expect("avif decode");
         let blob = exif.expect("avif exif");
         assert_eq!(exif_dpi(&blob), Some((300, 300, 2)));
     }
@@ -1351,7 +1375,7 @@ mod dpi_tests {
         if super::avx2_available() {
             c.format = crate::ImageFormat::Avif;
             let avif = super::encode_to_vec(&img, &c, None, None).expect("avif");
-            let (_, _, exif) = crate::decode::decode_avif(&avif).expect("avif decode");
+            let (_, _, exif) = crate::decode::decode_avif(&avif, true).expect("avif decode");
             assert!(exif.is_none());
         }
     }
