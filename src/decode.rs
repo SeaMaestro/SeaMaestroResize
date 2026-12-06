@@ -66,16 +66,72 @@ impl Drop for MemPermit<'_> {
 }
 
 impl MemBudget {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(total: u64) -> Self {
+        Self {
+            total,
+            used: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        let _used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
     pub(crate) fn acquire(&self, need: u64) -> bool {
         if need > self.total {
             return false;
         }
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used + need > self.total {
+        while used.saturating_add(need) > self.total {
             used = self.cv.wait(used).unwrap_or_else(|e| e.into_inner());
         }
         *used += need;
         true
+    }
+
+    pub(crate) fn acquire_with_evict(
+        &self,
+        need: u64,
+        mut cache_gen: impl FnMut() -> u64,
+        mut evict_one: impl FnMut() -> bool,
+    ) -> bool {
+        if need > self.total {
+            return false;
+        }
+        loop {
+            let gen_before = cache_gen();
+            {
+                let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+                if used.saturating_add(need) <= self.total {
+                    *used += need;
+                    return true;
+                }
+            }
+            if evict_one() {
+                continue;
+            }
+            let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+            if used.saturating_add(need) <= self.total {
+                *used += need;
+                return true;
+            }
+            if cache_gen() != gen_before {
+                continue;
+            }
+            drop(self.cv.wait(used).unwrap_or_else(|e| e.into_inner()));
+        }
     }
 
     pub(crate) fn try_acquire(&self, need: u64) -> bool {
@@ -83,7 +139,7 @@ impl MemBudget {
             return false;
         }
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        if *used + need > self.total {
+        if used.saturating_add(need) > self.total {
             return false;
         }
         *used += need;

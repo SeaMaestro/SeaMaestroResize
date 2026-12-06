@@ -190,7 +190,7 @@ use std::io::IsTerminal;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::process;
 use std::io::Write;
 use std::collections::{HashMap, HashSet};
@@ -203,7 +203,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use encode::{encode_to_vec, set_avif_threads};
 use decode::{
     decode_image, is_heif, is_raw_bytes, looks_like_svg, mem_budget, parse_svg,
-    probe_dims, raster_need, JxlPrepared, MemPermit,
+    probe_dims, raster_need, JxlPrepared, MemBudget, MemPermit,
 };
 use rename::try_apply_single;
 use help::{boxed, pad_right, print_help_table};
@@ -2052,8 +2052,289 @@ struct MaxEngineResult {
     limit_met: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     passes: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    stage4_cache_hits: usize,
     applied_quality: Option<u8>,
     applied_cap: Option<u32>,
+}
+
+trait MemEvictor: Sync {
+    fn cache_gen(&self) -> u64;
+    fn evict_one(&self) -> bool;
+}
+
+fn acquire_budget_with_evict(
+    budget: &MemBudget,
+    need: u64,
+    evictor: Option<&dyn MemEvictor>,
+) -> bool {
+    match evictor {
+        Some(ev) => budget.acquire_with_evict(need, || ev.cache_gen(), || ev.evict_one()),
+        None => budget.acquire(need),
+    }
+}
+
+fn stage4_cache_enabled(config: &Config) -> bool {
+    max_size::quality_adjustment_allowed(config, false)
+        && max_size::quality_floor(config.format).is_some_and(|floor| config.quality > floor)
+}
+
+fn cached_decoded_weight(
+    img: &image::DynamicImage,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+) -> u64 {
+    raster_need(img.width(), img.height())
+        .saturating_add(icc.map_or(0, |v| v.len() as u64))
+        .saturating_add(exif.map_or(0, |v| v.len() as u64))
+}
+
+struct CachedDecoded<'a> {
+    img: image::DynamicImage,
+    icc: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    #[allow(dead_code)]
+    permit: MemPermit<'a>,
+    weight: u64,
+}
+
+struct Stage4CacheInner<'a, K> {
+    entries: HashMap<K, Arc<CachedDecoded<'a>>>,
+    used_bytes: u64,
+}
+
+struct Stage4Cache<'a, K> {
+    budget: &'a MemBudget,
+    quota: u64,
+    inner: Mutex<Stage4CacheInner<'a, K>>,
+    gen: AtomicU64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    hits: AtomicUsize,
+}
+
+struct CacheBorrow<'a, 'b, K> {
+    entry: Option<Arc<CachedDecoded<'a>>>,
+    cache: &'b Stage4Cache<'a, K>,
+}
+
+impl<'a, K> CacheBorrow<'a, '_, K> {
+    fn decoded(&self) -> &CachedDecoded<'a> {
+        self.entry.as_ref().unwrap()
+    }
+}
+
+impl<K> Drop for CacheBorrow<'_, '_, K> {
+    fn drop(&mut self) {
+        self.entry.take();
+        self.cache.gen.fetch_add(1, Ordering::SeqCst);
+        self.cache.budget.notify_waiters();
+    }
+}
+
+impl<'a, K: Eq + std::hash::Hash + Clone> Stage4Cache<'a, K> {
+    fn new(budget: &'a MemBudget) -> Self {
+        Self::new_with_quota(budget, budget.total() / 4)
+    }
+
+    fn new_with_quota(budget: &'a MemBudget, quota: u64) -> Self {
+        Self {
+            budget,
+            quota: quota.min(budget.total()),
+            inner: Mutex::new(Stage4CacheInner {
+                entries: HashMap::new(),
+                used_bytes: 0,
+            }),
+            gen: AtomicU64::new(0),
+            hits: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_insert_parts(
+        &self,
+        key: K,
+        img: image::DynamicImage,
+        icc: Option<Vec<u8>>,
+        exif: Option<Vec<u8>>,
+        existing_permit: Option<MemPermit<'a>>,
+    ) -> bool {
+        let weight = cached_decoded_weight(&img, icc.as_deref(), exif.as_deref());
+        if weight == 0 || weight > self.quota {
+            drop(existing_permit);
+            return false;
+        }
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.used_bytes.saturating_add(weight) > self.quota {
+                drop(inner);
+                drop(existing_permit);
+                return false;
+            }
+            inner.used_bytes = inner.used_bytes.saturating_add(weight);
+        }
+
+        let final_permit = match existing_permit {
+            Some(mut permit) => {
+                if permit.need >= weight {
+                    permit.shrink_to(weight);
+                    permit
+                } else {
+                    let delta = weight - permit.need;
+                    if self.budget.try_acquire(delta) {
+                        permit.need = weight;
+                        permit
+                    } else {
+                        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.used_bytes = inner.used_bytes.saturating_sub(weight);
+                        drop(inner);
+                        drop(permit);
+                        return false;
+                    }
+                }
+            }
+            None => {
+                if self.budget.try_acquire(weight) {
+                    MemPermit {
+                        budget: self.budget,
+                        need: weight,
+                    }
+                } else {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.used_bytes = inner.used_bytes.saturating_sub(weight);
+                    return false;
+                }
+            }
+        };
+
+        let replaced = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let old = inner.entries.insert(
+                key,
+                Arc::new(CachedDecoded {
+                    img,
+                    icc,
+                    exif,
+                    permit: final_permit,
+                    weight,
+                }),
+            );
+            if let Some(ref prev) = old {
+                inner.used_bytes = inner.used_bytes.saturating_sub(prev.weight);
+            }
+            old
+        };
+        drop(replaced);
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.budget.notify_waiters();
+        true
+    }
+
+    fn dims(&self, key: &K) -> Option<(u32, u32)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries
+            .get(key)
+            .map(|e| (e.img.width(), e.img.height()))
+    }
+
+    fn get_borrow(&self, key: &K) -> Option<CacheBorrow<'a, '_, K>> {
+        let entry = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries.get(key).cloned()
+        }?;
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(CacheBorrow {
+            entry: Some(entry),
+            cache: self,
+        })
+    }
+
+    fn trim_for_headroom(&self, required_headroom: u64) {
+        let max_allowed = self
+            .budget
+            .total()
+            .saturating_sub(required_headroom)
+            .min(self.quota);
+        let mut evicted: Vec<Arc<CachedDecoded<'a>>> = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.used_bytes > max_allowed {
+                let victim = inner
+                    .entries
+                    .iter()
+                    .filter(|(_, arc)| Arc::strong_count(arc) == 1)
+                    .max_by_key(|(_, arc)| arc.weight)
+                    .map(|(k, _)| k.clone());
+                let Some(key) = victim else {
+                    break;
+                };
+                if let Some(arc) = inner.entries.remove(&key) {
+                    inner.used_bytes = inner.used_bytes.saturating_sub(arc.weight);
+                    evicted.push(arc);
+                }
+            }
+        }
+        drop(evicted);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_bytes
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Stage4Cache<'static, K> {
+    fn try_insert_decoded(&self, key: K, mut decoded: Decoded) -> bool {
+        let permit = decoded.permit.take();
+        self.try_insert_parts(key, decoded.img, decoded.icc, decoded.exif, permit)
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone + Send + Sync> MemEvictor for Stage4Cache<'_, K> {
+    fn cache_gen(&self) -> u64 {
+        self.gen.load(Ordering::SeqCst)
+    }
+
+    fn evict_one(&self) -> bool {
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let victim = inner
+                .entries
+                .iter()
+                .filter(|(_, arc)| Arc::strong_count(arc) == 1)
+                .max_by_key(|(_, arc)| arc.weight)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(key) => {
+                    if let Some(arc) = inner.entries.remove(&key) {
+                        inner.used_bytes = inner.used_bytes.saturating_sub(arc.weight);
+                        Some(arc)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some(arc) = removed {
+            drop(arc);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn capped_target_size(base: Option<&Size>, cap_long_side: u32) -> Option<Size> {
@@ -2096,12 +2377,26 @@ fn finalize_staged_file(staged: &Path, final_path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 fn process_image_staged(
     input: &Path,
     final_path: &Path,
     staged_path: &Path,
     config: &Config,
     applied_cap: Option<u32>,
+) -> Result<StagedEntry> {
+    process_image_staged_with_cache(input, final_path, staged_path, config, applied_cap, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_image_staged_with_cache(
+    input: &Path,
+    final_path: &Path,
+    staged_path: &Path,
+    config: &Config,
+    applied_cap: Option<u32>,
+    cache_insert: Option<(&Stage4Cache<'static, usize>, usize)>,
+    evictor: Option<&dyn MemEvictor>,
 ) -> Result<StagedEntry> {
     if same_path(final_path, input) {
         anyhow::bail!("{}", msg().err_overwrite.replacen("{}", &input.display().to_string(), 1));
@@ -2110,7 +2405,7 @@ fn process_image_staged(
         anyhow::bail!("{}", msg().err_output_is_dir.replacen("{}", &final_path.display().to_string(), 1));
     }
     let in_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-    let (raw, file_permit) = read_input(input)?;
+    let (raw, file_permit) = read_input_with_evict(input, evictor)?;
 
     let svg = if looks_like_svg(&raw) {
         Some(parse_svg(&raw, Some(input))?)
@@ -2155,8 +2450,15 @@ fn process_image_staged(
         }
     }
 
-    let (mut decoded, upscale) =
-        run_pipeline(&raw, config, Some(input), svg.as_ref(), svg_render, Some(&file_permit))?;
+    let (mut decoded, upscale) = run_pipeline_with_evict(
+        &raw,
+        config,
+        Some(input),
+        svg.as_ref(),
+        svg_render,
+        Some(&file_permit),
+        evictor,
+    )?;
     drop(svg);
     drop(raw);
     drop(file_permit);
@@ -2164,8 +2466,12 @@ fn process_image_staged(
     let out_h = decoded.img.height();
     let exif = if config.keep_exif { decoded.exif.as_deref() } else { None };
     let bytes = encode_to_vec(&decoded.img, config, decoded.icc.as_deref(), exif)?;
-    decoded.release_permit();
-    drop(decoded);
+    if let Some((cache, key)) = cache_insert {
+        cache.try_insert_decoded(key, decoded);
+    } else {
+        decoded.release_permit();
+        drop(decoded);
+    }
     let out_bytes = bytes.len() as u64;
     ensure_dir(staged_path)?;
     fs::write(fs_path(staged_path), &bytes)?;
@@ -2187,6 +2493,66 @@ fn process_image_staged(
     })
 }
 
+fn encode_staged_from_cache(
+    prev: &StagedEntry,
+    staged_path: &Path,
+    file_cfg: &Config,
+    cache: &Stage4Cache<'static, usize>,
+    task_idx: usize,
+) -> Result<Option<StagedEntry>> {
+    let Some((w, h)) = cache.dims(&task_idx) else {
+        return Ok(None);
+    };
+    let encode_need = encode_need_for(w, h, file_cfg.format);
+    let budget = mem_budget();
+    if !budget.acquire_with_evict(encode_need, || cache.cache_gen(), || cache.evict_one()) {
+        anyhow::bail!(
+            "{}",
+            msg().err_mem_too_large
+                .replacen("{}", &(encode_need / (1024 * 1024)).to_string(), 1)
+                .replacen("{}", &(crate::decode::budget_total() / (1024 * 1024)).to_string(), 1)
+        );
+    }
+    let encode_permit = MemPermit {
+        budget,
+        need: encode_need,
+    };
+    let Some(borrow) = cache.get_borrow(&task_idx) else {
+        drop(encode_permit);
+        return Ok(None);
+    };
+    let cached = borrow.decoded();
+    let out_w = cached.img.width();
+    let out_h = cached.img.height();
+    let exif = if file_cfg.keep_exif {
+        cached.exif.as_deref()
+    } else {
+        None
+    };
+    let bytes = encode_to_vec(&cached.img, file_cfg, cached.icc.as_deref(), exif)?;
+    drop(borrow);
+    drop(encode_permit);
+    let out_bytes = bytes.len() as u64;
+    ensure_dir(staged_path)?;
+    fs::write(fs_path(staged_path), &bytes)?;
+
+    Ok(Some(StagedEntry {
+        input_path: prev.input_path.clone(),
+        final_path: prev.final_path.clone(),
+        staged_path: staged_path.to_path_buf(),
+        in_bytes: prev.in_bytes,
+        out_bytes,
+        out_w,
+        out_h,
+        current_quality: file_cfg.quality,
+        can_adjust_quality: max_size::quality_adjustment_allowed(file_cfg, false),
+        can_resize: true,
+        is_vector_pdf: false,
+        upscale_note: prev.upscale_note,
+        applied_cap: None,
+    }))
+}
+
 fn staged_file_path(staging_dir: &Path, pass_id: usize, task_idx: usize, ext: &str) -> PathBuf {
     staging_dir.join(format!("p{}_{}.{}", pass_id, task_idx, ext))
 }
@@ -2201,6 +2567,7 @@ fn sum_staged_bytes(entries: &[TaskOutcome]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reencode_subset(
     base: &CandidateSet,
     pass_id: usize,
@@ -2209,9 +2576,23 @@ fn reencode_subset(
     plan: &[(usize, Config, Option<u32>)],
     max_workers: usize,
     pb: &Option<ProgressBar>,
+    stage4_cache: Option<&Stage4Cache<'static, usize>>,
 ) -> CandidateSet {
     if plan.is_empty() {
         return base.clone();
+    }
+    if let Some(cache) = stage4_cache {
+        let max_encode_need = plan
+            .iter()
+            .filter(|(_, _, cap)| cap.is_none())
+            .filter_map(|(task_idx, fc, _)| {
+                cache
+                    .dims(task_idx)
+                    .map(|(w, h)| encode_need_for(w, h, fc.format))
+            })
+            .max()
+            .unwrap_or(0);
+        cache.trim_for_headroom(max_encode_need);
     }
     set_avif_threads(plan.len(), max_workers);
     if let Some(ref pb) = pb {
@@ -2235,12 +2616,25 @@ fn reencode_subset(
                 if let TaskOutcome::Ok(ref prev) = base.entries[task_idx] {
                     let staged_path = staged_file_path(staging_dir, pass_id, task_idx, ext);
                     let res = run_safely(|| {
-                        process_image_staged(
+                        if let (Some(cache), None) = (stage4_cache, applied_cap) {
+                            if let Some(entry) = encode_staged_from_cache(
+                                prev,
+                                &staged_path,
+                                file_cfg,
+                                cache,
+                                task_idx,
+                            )? {
+                                return Ok(entry);
+                            }
+                        }
+                        process_image_staged_with_cache(
                             &prev.input_path,
                             &prev.final_path,
                             &staged_path,
                             file_cfg,
                             applied_cap,
+                            None,
+                            stage4_cache.map(|c| c as &dyn MemEvictor),
                         )
                     });
                     if let Some(ref pb) = pb {
@@ -2387,6 +2781,12 @@ fn run_max_engine(
     let ext = config.format.extension();
     let total = final_tasks.len();
 
+    let stage4_cache: Option<Stage4Cache<'static, usize>> = if stage4_cache_enabled(config) {
+        Some(Stage4Cache::new(mem_budget()))
+    } else {
+        None
+    };
+
     // ── Stage 1 (Pass 0): normal parallel pass into staging ────
     set_avif_threads(total, max_workers);
     if let Some(ref pb) = pb {
@@ -2396,6 +2796,7 @@ fn run_max_engine(
     let task_idx = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let task_idx = &task_idx;
+    let stage4_cache_ref = stage4_cache.as_ref();
     let workers = max_workers.min(total).max(1);
 
     std::thread::scope(|s| {
@@ -2409,7 +2810,15 @@ fn run_max_engine(
                 let (input, final_path) = &final_tasks[idx];
                 let staged_path = staged_file_path(staging_dir, 0, idx, ext);
                 let res = run_safely(|| {
-                    process_image_staged(input, final_path, &staged_path, config, None)
+                    process_image_staged_with_cache(
+                        input,
+                        final_path,
+                        &staged_path,
+                        config,
+                        None,
+                        stage4_cache_ref.map(|c| (c, idx)),
+                        stage4_cache_ref.map(|c| c as &dyn MemEvictor),
+                    )
                 })
                 .map_err(|e| format!("{}", e));
                 if let Some(ref pb) = pb {
@@ -2489,6 +2898,7 @@ fn run_max_engine(
                             &plan1,
                             max_workers,
                             pb,
+                            stage4_cache.as_ref(),
                         );
                         passes += 1;
                         cand1.applied_quality = Some(q1);
@@ -2534,6 +2944,7 @@ fn run_max_engine(
                                             &plan_mid,
                                             max_workers,
                                             pb,
+                                            stage4_cache.as_ref(),
                                         );
                                         passes += 1;
                                         cand_mid.applied_quality = Some(q_mid);
@@ -2601,6 +3012,7 @@ fn run_max_engine(
                                             &plan2,
                                             max_workers,
                                             pb,
+                                            stage4_cache.as_ref(),
                                         );
                                         passes += 1;
                                         cand2.applied_quality = Some(q2);
@@ -2624,6 +3036,10 @@ fn run_max_engine(
             }
         }
     }
+
+    // Drop Stage 4 decoded cache immediately before Stage 5 / finalization.
+    let stage4_cache_hits = stage4_cache.as_ref().map_or(0, |c| c.hits());
+    drop(stage4_cache);
 
     // ── Stage 5: resolution capping (`cap_long_side`) ──────────
     if ok_count_0 > 0 && best.out_total > max_bytes {
@@ -2694,6 +3110,7 @@ fn run_max_engine(
                 &plan_r1,
                 max_workers,
                 pb,
+                None,
             );
             passes += 1;
             cand_r1.applied_quality = fast_jump_to_floor.or(current.applied_quality);
@@ -2759,6 +3176,7 @@ fn run_max_engine(
                                 &plan_r2,
                                 max_workers,
                                 pb,
+                                None,
                             );
                             passes += 1;
                             cand_r2.applied_quality = current.applied_quality;
@@ -2820,6 +3238,7 @@ fn run_max_engine(
         max_bytes,
         limit_met,
         passes,
+        stage4_cache_hits,
         applied_quality: best.applied_quality,
         applied_cap: best.applied_cap,
     }
@@ -3512,6 +3931,18 @@ fn run_pipeline(
     svg_render: Option<((u32, u32), bool)>,
     held: Option<&MemPermit<'_>>,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
+    run_pipeline_with_evict(raw, config, path, svg, svg_render, held, None)
+}
+
+fn run_pipeline_with_evict(
+    raw: &[u8],
+    config: &Config,
+    path: Option<&Path>,
+    svg: Option<&crate::decode::ParsedSvg>,
+    svg_render: Option<((u32, u32), bool)>,
+    held: Option<&MemPermit<'_>>,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<(Decoded, Option<UpscaleNote>)> {
     let jxl = JxlPrepared::prepare(raw);
     // When the container is one we cannot measure, remember that the dimensions are unknown:
     // a fabricated 32768x32768 estimate must not decide the memory gate, otherwise files we
@@ -3551,7 +3982,7 @@ fn run_pipeline(
         0
     };
     let budget = mem_budget();
-    if !budget.acquire(need) {
+    if !acquire_budget_with_evict(budget, need, evictor) {
         anyhow::bail!(
             "{}",
             msg().err_mem_too_large
@@ -3643,12 +4074,19 @@ fn run_pipeline(
 const MAX_INPUT_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
 fn read_input(path: &Path) -> Result<(Vec<u8>, MemPermit<'static>)> {
+    read_input_with_evict(path, None)
+}
+
+fn read_input_with_evict(
+    path: &Path,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<(Vec<u8>, MemPermit<'static>)> {
     let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if len > MAX_INPUT_SIZE {
         anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
     }
     let budget = mem_budget();
-    if !budget.acquire(len) {
+    if !acquire_budget_with_evict(budget, len, evictor) {
         anyhow::bail!(
             "{}",
             msg().err_mem_file_too_large
@@ -4501,6 +4939,297 @@ fn merge_path_plans(
     plans
 }
 
+fn merge_chunk_workers(slice_len: usize, config: &Config) -> usize {
+    if config.cut {
+        1
+    } else {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let max_w = if config.threads > 0 { config.threads } else { cpus };
+        max_w.min(slice_len).max(1)
+    }
+}
+
+struct PlannedMergeGroup<'a> {
+    out_file: PathBuf,
+    out_name: String,
+    ordered: Vec<&'a InputEntry>,
+}
+
+struct FlatMergeItem<'a> {
+    group_idx: usize,
+    is_first_in_group: bool,
+    is_last_in_group: bool,
+    entry: &'a InputEntry,
+}
+
+struct ActiveMergeSink {
+    out_file: PathBuf,
+    tmp: PathBuf,
+    sink: Option<crate::pdf::PdfSink<std::io::BufWriter<fs::File>>>,
+    written: usize,
+    failed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_groups_to_pdfs(
+    planned_groups: &[PlannedMergeGroup<'_>],
+    config: &Config,
+    pb: &Option<ProgressBar>,
+    progress: &AtomicUsize,
+    stat_in: &AtomicU64,
+    stat_out: &AtomicU64,
+    total: usize,
+    error_list: &mut Vec<(String, String)>,
+) -> bool {
+    let m = msg();
+    let mut flat: Vec<FlatMergeItem<'_>> = Vec::new();
+    for (g_idx, grp) in planned_groups.iter().enumerate() {
+        let len = grp.ordered.len();
+        for (p_idx, entry) in grp.ordered.iter().enumerate() {
+            flat.push(FlatMergeItem {
+                group_idx: g_idx,
+                is_first_in_group: p_idx == 0,
+                is_last_in_group: p_idx + 1 == len,
+                entry,
+            });
+        }
+    }
+    let total_flat = flat.len();
+    if total_flat == 0 {
+        return false;
+    }
+
+    let chunk = merge_chunk_len(total_flat, config);
+    let mut active: Option<ActiveMergeSink> = None;
+    let mut had_errors = false;
+
+    let mut offset = 0usize;
+    while offset < total_flat {
+        let end = (offset + chunk).min(total_flat);
+        let slice = &flat[offset..end];
+        let chunk_workers = merge_chunk_workers(slice.len(), config);
+        set_avif_threads(total_flat, chunk_workers);
+        let task_idx = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task_idx = &task_idx;
+
+        std::thread::scope(|s| {
+            for _ in 0..chunk_workers {
+                let tx = tx.clone();
+                s.spawn(move || loop {
+                    let local = task_idx.fetch_add(1, Ordering::Relaxed);
+                    if local >= slice.len() {
+                        break;
+                    }
+                    let item = &slice[local];
+                    let entry = item.entry;
+                    let out_name = planned_groups[item.group_idx].out_name.as_str();
+                    let name = entry.file.file_name().unwrap_or_default().to_string_lossy();
+                    let in_size = fs::metadata(&entry.file).map(|mt| mt.len()).unwrap_or(1);
+                    let res = run_safely(|| process_one_to_pdf(entry, config))
+                        .map_err(|e| format!("{:#}", e));
+
+                    let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(ref pb) = pb {
+                        pb.inc(1);
+                    }
+
+                    match &res {
+                        Ok((page, note)) => {
+                            let out_size = page.size_hint() as u64;
+                            let pct = (out_size as f64 / in_size as f64) * 100.0;
+                            let remark = if pct < 20.0 {
+                                m.remark_great
+                            } else if pct < 50.0 {
+                                m.remark_good
+                            } else if pct < 80.0 {
+                                m.remark_ok
+                            } else if pct < 100.0 {
+                                m.remark_bail
+                            } else {
+                                m.remark_gain
+                            };
+                            let change_pct =
+                                ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
+                            let diff_str = if out_size < in_size {
+                                m.diff_down
+                                    .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
+                                    .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                            } else {
+                                m.diff_up
+                                    .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
+                                    .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                            };
+                            let line = fill_braces(
+                                m.file_line,
+                                &[
+                                    current.to_string(),
+                                    total.to_string(),
+                                    short_name(&name, 28).to_string(),
+                                    short_name(out_name, 28).to_string(),
+                                    human_size(in_size).to_string(),
+                                    human_size(out_size).to_string(),
+                                    diff_str.to_string(),
+                                    remark.to_string(),
+                                ],
+                            );
+                            match pb {
+                                Some(pb) => pb.println(line),
+                                None => eprintln!("{}", line),
+                            }
+                            if let Some(note) = note {
+                                let text = msg()
+                                    .note_upscale
+                                    .replacen("{}", &note.w0.to_string(), 1)
+                                    .replacen("{}", &note.h0.to_string(), 1)
+                                    .replacen("{}", &note.tw.to_string(), 1)
+                                    .replacen("{}", &note.th.to_string(), 1);
+                                let line = format!("  {}  {}", name, text);
+                                match pb {
+                                    Some(pb) => pb.println(line),
+                                    None => eprintln!("{}", line),
+                                }
+                            }
+                            stat_in.fetch_add(in_size, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            let line = m
+                                .file_error
+                                .replacen("{}", &current.to_string(), 1)
+                                .replacen("{}", &total.to_string(), 1)
+                                .replacen("{}", &short_name(&name, 28), 1);
+                            match pb {
+                                Some(pb) => pb.println(line),
+                                None => eprintln!("{}", line),
+                            }
+                        }
+                    }
+
+                    let _ = tx.send((offset + local, res));
+                });
+            }
+            drop(tx);
+        });
+
+        let mut results: Vec<(usize, PdfTaskResult)> = rx.into_iter().collect();
+        results.sort_by_key(|(i, _)| *i);
+
+        for (flat_idx, res) in results {
+            let item = &flat[flat_idx];
+            if item.is_first_in_group {
+                let out_file = fs_path(&planned_groups[item.group_idx].out_file);
+                let tmp = temp_path(&out_file);
+                let opened = match crate::pdf::PdfSink::create(&tmp) {
+                    Ok(mut sink) => match sink.write_catalog() {
+                        Ok(()) => Ok(sink),
+                        Err(e) => {
+                            drop(sink);
+                            let _ = fs::remove_file(&tmp);
+                            Err(e)
+                        }
+                    },
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        Err(e)
+                    }
+                };
+                active = Some(match opened {
+                    Ok(sink) => ActiveMergeSink {
+                        out_file,
+                        tmp,
+                        sink: Some(sink),
+                        written: 0,
+                        failed: false,
+                    },
+                    Err(e) => {
+                        eprintln!("  {:#}", e);
+                        had_errors = true;
+                        ActiveMergeSink {
+                            out_file,
+                            tmp,
+                            sink: None,
+                            written: 0,
+                            failed: true,
+                        }
+                    }
+                });
+            }
+
+            match res {
+                Ok((page, _)) => {
+                    if let Some(ref mut act) = active {
+                        if !act.failed {
+                            if let Some(ref mut sink) = act.sink {
+                                match sink.write_page(&page, act.written) {
+                                    Ok(_) => act.written += 1,
+                                    Err(e) => {
+                                        act.sink.take();
+                                        let _ = fs::remove_file(&act.tmp);
+                                        eprintln!("  {:#}", e);
+                                        had_errors = true;
+                                        act.failed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    had_errors = true;
+                    let name = item.entry.file.file_name().unwrap_or_default().to_string_lossy();
+                    let line = format!("  MAYDAY! {} — {}", name, e);
+                    if let Some(pb) = pb {
+                        pb.println(line);
+                    } else {
+                        eprintln!("{}", line);
+                    }
+                    error_list.push((name.to_string(), e));
+                }
+            }
+
+            if item.is_last_in_group {
+                if let Some(mut act) = active.take() {
+                    if !act.failed {
+                        if act.written > 0 {
+                            if let Some(mut sink) = act.sink.take() {
+                                match sink.finish(act.written) {
+                                    Ok(size) => {
+                                        drop(sink);
+                                        match fs::rename(&act.tmp, &act.out_file) {
+                                            Ok(()) => {
+                                                stat_out.fetch_add(size, Ordering::Relaxed);
+                                            }
+                                            Err(e) => {
+                                                let _ = fs::remove_file(&act.tmp);
+                                                eprintln!("  {:#}", e);
+                                                had_errors = true;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        drop(sink);
+                                        let _ = fs::remove_file(&act.tmp);
+                                        eprintln!("  {:#}", e);
+                                        had_errors = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            act.sink.take();
+                            let _ = fs::remove_file(&act.tmp);
+                        }
+                    }
+                }
+            }
+        }
+        offset = end;
+    }
+
+    had_errors
+}
+
 fn process_merge(entries: &[InputEntry], config: &Config) {
     let total = entries.len();
     if total == 0 { captain_log(0); return; }
@@ -4551,6 +5280,9 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
     let mut error_list: Vec<(String, String)> = Vec::new();
 
     let mut base_to_unique: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut used_pdf_paths: HashSet<String> = HashSet::new();
+    let suffix = build_suffix(config);
+    let mut planned_groups: Vec<PlannedMergeGroup<'_>> = Vec::new();
 
     for (root, root_entries) in &by_root {
         let out_dir = if let Some(out) = &global_out_dir {
@@ -4590,12 +5322,35 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
                 HAD_ERRORS.store(true, Ordering::Relaxed);
                 continue;
             }
-            if let Some((_path, size)) = merge_group_to_pdf(
-                &groups[*idx], dir, name, config, &pb, &progress, &stat_in, total, &mut error_list,
-            ) {
-                stat_out.fetch_add(size, Ordering::Relaxed);
+            let out_file = unique_merge_pdf_reserved(dir, name, &suffix, &mut used_pdf_paths);
+            let out_name = out_file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let mut ordered: Vec<&InputEntry> = groups[*idx].files.to_vec();
+            ordered.sort_by_key(|a| path_key(&a.file));
+            if !ordered.is_empty() {
+                planned_groups.push(PlannedMergeGroup {
+                    out_file,
+                    out_name,
+                    ordered,
+                });
             }
         }
+    }
+
+    if merge_groups_to_pdfs(
+        &planned_groups,
+        config,
+        &pb,
+        &progress,
+        &stat_in,
+        &stat_out,
+        total,
+        &mut error_list,
+    ) {
+        HAD_ERRORS.store(true, Ordering::Relaxed);
     }
 
     if let Some(pb) = pb {
@@ -4653,7 +5408,18 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
 }
 
 fn process_one_to_pdf_path(path: &Path, config: &Config) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
-    let (raw, file_permit) = read_input(path)?;
+    process_one_to_pdf_path_with_cache(path, config, None, None)
+}
+
+type MergeStage4Cache = Stage4Cache<'static, (usize, usize)>;
+
+fn process_one_to_pdf_path_with_cache(
+    path: &Path,
+    config: &Config,
+    cache_insert: Option<(&MergeStage4Cache, (usize, usize))>,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
+    let (raw, file_permit) = read_input_with_evict(path, evictor)?;
 
     if let Some(page) = passthrough_jpeg_pdf(&raw, config) {
         return Ok((page, None));
@@ -4661,7 +5427,9 @@ fn process_one_to_pdf_path(path: &Path, config: &Config) -> Result<(crate::pdf::
 
     let svg = if looks_like_svg(&raw) {
         Some(parse_svg(&raw, Some(path))?)
-    } else { None };
+    } else {
+        None
+    };
     let svg_render = svg
         .as_ref()
         .map(|s| svg_target_dims((s.width, s.height), config.target_size.as_ref()));
@@ -4677,234 +5445,73 @@ fn process_one_to_pdf_path(path: &Path, config: &Config) -> Result<(crate::pdf::
         }
     }
 
-    let (decoded, upscale) = run_pipeline(&raw, config, None, svg.as_ref(), svg_render, Some(&file_permit))?;
+    let (mut decoded, upscale) = run_pipeline_with_evict(
+        &raw,
+        config,
+        None,
+        svg.as_ref(),
+        svg_render,
+        Some(&file_permit),
+        evictor,
+    )?;
     drop(svg);
     drop(raw);
     drop(file_permit);
-    Ok((crate::pdf::make_page(&decoded.img, config)?, upscale))
+    let page = crate::pdf::make_page(&decoded.img, config)?;
+    if let Some((cache, key)) = cache_insert {
+        // PDF merge pages do not embed ICC or EXIF, so release those before caching.
+        decoded.icc = None;
+        decoded.exif = None;
+        cache.try_insert_decoded(key, decoded);
+    } else {
+        decoded.release_permit();
+        drop(decoded);
+    }
+    Ok((page, upscale))
+}
+
+fn encode_pdf_page_from_cache(
+    file_cfg: &Config,
+    prev_upscale: Option<UpscaleNote>,
+    cache: &Stage4Cache<'static, (usize, usize)>,
+    key: (usize, usize),
+) -> Result<Option<(crate::pdf::PdfPage, Option<UpscaleNote>)>> {
+    let Some((w, h)) = cache.dims(&key) else {
+        return Ok(None);
+    };
+    let encode_need = encode_need_for(w, h, ImageFormat::Pdf);
+    let budget = mem_budget();
+    if !budget.acquire_with_evict(encode_need, || cache.cache_gen(), || cache.evict_one()) {
+        anyhow::bail!(
+            "{}",
+            msg().err_mem_too_large
+                .replacen("{}", &(encode_need / (1024 * 1024)).to_string(), 1)
+                .replacen("{}", &(crate::decode::budget_total() / (1024 * 1024)).to_string(), 1)
+        );
+    }
+    let encode_permit = MemPermit {
+        budget,
+        need: encode_need,
+    };
+    let Some(borrow) = cache.get_borrow(&key) else {
+        drop(encode_permit);
+        return Ok(None);
+    };
+    let page = crate::pdf::make_page(&borrow.decoded().img, file_cfg)?;
+    drop(borrow);
+    drop(encode_permit);
+    Ok(Some((page, prev_upscale)))
 }
 
 fn process_one_to_pdf(entry: &InputEntry, config: &Config) -> Result<(crate::pdf::PdfPage, Option<UpscaleNote>)> {
     process_one_to_pdf_path(&entry.file, config)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn merge_group_to_pdf(
-    group: &MergeGroup,
-    out_dir: &Path,
-    rel_name: &str,
-    config: &Config,
-    pb: &Option<ProgressBar>,
-    progress: &AtomicUsize,
-    stat_in: &AtomicU64,
-    total: usize,
-    error_list: &mut Vec<(String, String)>,
-) -> Option<(PathBuf, u64)> {
-    let m = msg();
-
-    let out_file = unique_merge_pdf(out_dir, rel_name, config);
-    let out_name = out_file.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let out_file = fs_path(&out_file);
-
-    let tmp = temp_path(&out_file);
-    let mut sink = match crate::pdf::PdfSink::create(&tmp) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            eprintln!("  {:#}", e);
-            HAD_ERRORS.store(true, Ordering::Relaxed);
-            return None;
-        }
-    };
-    if let Err(e) = sink.write_catalog() {
-        drop(sink);
-        let _ = fs::remove_file(&tmp);
-        eprintln!("  {:#}", e);
-        HAD_ERRORS.store(true, Ordering::Relaxed);
-        return None;
-    }
-
-    let mut ordered: Vec<&InputEntry> = group.files.to_vec();
-    ordered.sort_by_key(|a| path_key(&a.file));
-
-    let group_total = ordered.len();
-    let chunk = merge_chunk_len(group_total, config);
-    let mut written = 0usize;
-
-    let mut offset = 0usize;
-    while offset < group_total {
-        let end = (offset + chunk).min(group_total);
-        let slice = &ordered[offset..end];
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let chunk_workers = if config.cut { 1 } else { cpus.min(slice.len()) };
-        set_avif_threads(group_total, chunk_workers);
-        let task_idx = AtomicUsize::new(0);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let task_idx = &task_idx;
-        let out_name = out_name.as_str();
-
-        std::thread::scope(|s| {
-            for _ in 0..chunk_workers {
-                let tx = tx.clone();
-                s.spawn(move || {
-                    loop {
-                        let local = task_idx.fetch_add(1, Ordering::Relaxed);
-                        if local >= slice.len() { break; }
-                        let entry = slice[local];
-                        let idx = offset + local;
-                        let name = entry.file.file_name().unwrap_or_default().to_string_lossy();
-                        let in_size = fs::metadata(&entry.file).map(|mt| mt.len()).unwrap_or(1);
-                        let res = run_safely(|| process_one_to_pdf(entry, config)).map_err(|e| format!("{:#}", e));
-
-                        let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
-                        if let Some(ref pb) = pb {
-                            pb.inc(1);
-                        }
-
-                        match &res {
-                            Ok((page, note)) => {
-                                let out_size = page.size_hint() as u64;
-                                let pct = (out_size as f64 / in_size as f64) * 100.0;
-                                let remark = if pct < 20.0 { m.remark_great }
-                                    else if pct < 50.0 { m.remark_good }
-                                    else if pct < 80.0 { m.remark_ok }
-                                    else if pct < 100.0 { m.remark_bail }
-                                    else { m.remark_gain };
-                                let change_pct = ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
-                                let diff_str = if out_size < in_size {
-                                    m.diff_down
-                                        .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
-                                        .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
-                                } else {
-                                    m.diff_up
-                                        .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
-                                        .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
-                                };
-                                let line = fill_braces(
-                                    m.file_line,
-                                    &[
-                                        current.to_string(),
-                                        total.to_string(),
-                                        short_name(&name, 28).to_string(),
-                                        short_name(out_name, 28).to_string(),
-                                        human_size(in_size).to_string(),
-                                        human_size(out_size).to_string(),
-                                        diff_str.to_string(),
-                                        remark.to_string(),
-                                    ],
-                                );
-                                match pb {
-                                    Some(pb) => pb.println(line),
-                                    None => eprintln!("{}", line),
-                                }
-                                if let Some(note) = note {
-                                    let text = msg().note_upscale
-                                        .replacen("{}", &note.w0.to_string(), 1)
-                                        .replacen("{}", &note.h0.to_string(), 1)
-                                        .replacen("{}", &note.tw.to_string(), 1)
-                                        .replacen("{}", &note.th.to_string(), 1);
-                                    let line = format!("  {}  {}", name, text);
-                                    match pb {
-                                        Some(pb) => pb.println(line),
-                                        None => eprintln!("{}", line),
-                                    }
-                                }
-                                stat_in.fetch_add(in_size, Ordering::Relaxed);
-                            }
-                            Err(_) => {
-                                let line = m.file_error
-                                    .replacen("{}", &current.to_string(), 1)
-                                    .replacen("{}", &total.to_string(), 1)
-                                    .replacen("{}", &short_name(&name, 28), 1);
-                                match pb {
-                                    Some(pb) => pb.println(line),
-                                    None => eprintln!("{}", line),
-                                }
-                            }
-                        }
-
-                        let _ = tx.send((idx, res));
-                    }
-                });
-            }
-            drop(tx);
-        });
-
-        let mut results: Vec<(usize, PdfTaskResult)> = rx.into_iter().collect();
-        results.sort_by_key(|(i, _)| *i);
-
-        for (idx, res) in results {
-            match res {
-                Ok((page, _)) => {
-                    if let Err(e) = sink.write_page(&page, written) {
-                        drop(sink);
-                        let _ = fs::remove_file(&tmp);
-                        eprintln!("  {:#}", e);
-                        HAD_ERRORS.store(true, Ordering::Relaxed);
-                        return None;
-                    }
-                    written += 1;
-                }
-                Err(e) => {
-                    HAD_ERRORS.store(true, Ordering::Relaxed);
-                    let name = ordered[idx].file.file_name().unwrap_or_default().to_string_lossy();
-                    let line = format!("  MAYDAY! {} — {}", name, e);
-                    if let Some(pb) = pb {
-                        pb.println(line);
-                    } else {
-                        eprintln!("{}", line);
-                    }
-                    error_list.push((name.to_string(), e));
-                }
-            }
-        }
-        offset = end;
-    }
-
-    let out_total = if written > 0 {
-        match sink.finish(written) {
-            Ok(size) => size,
-            Err(e) => {
-                drop(sink);
-                let _ = fs::remove_file(&tmp);
-                eprintln!("  {:#}", e);
-                HAD_ERRORS.store(true, Ordering::Relaxed);
-                return None;
-            }
-        }
-    } else {
-        0
-    };
-    drop(sink);
-
-    if written > 0 {
-        if let Err(e) = fs::rename(&tmp, &out_file) {
-            let _ = fs::remove_file(&tmp);
-            eprintln!("  {:#}", e);
-            HAD_ERRORS.store(true, Ordering::Relaxed);
-            return None;
-        }
-    } else {
-        let _ = fs::remove_file(&tmp);
-        return None;
-    }
-
-    Some((out_file, out_total))
-}
-
-
-
+#[cfg(test)]
 fn unique_merge_pdf(out_dir: &Path, rel: &str, config: &Config) -> PathBuf {
-    let suffix = if config.keep_names { String::new() } else { build_suffix(config) };
-    let base = out_dir.join(format!("{}_Merged{}.pdf", rel, suffix));
-    if !fs_path(&base).exists() { return base; }
-    let (y, mo, d, h, mi, s) = local_now();
-    let stamp = format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, mi, s);
-    let candidate = out_dir.join(format!("{}_Merged{}_{}.pdf", rel, suffix, stamp));
-    if fs_path(&candidate).exists() {
-        return out_dir.join(format!("{}_Merged{}_{}_{}.pdf", rel, suffix, stamp, fastrand::u32(100..999)));
-    }
-    candidate
+    let suffix = build_suffix(config);
+    let mut used = HashSet::new();
+    unique_merge_pdf_reserved(out_dir, rel, &suffix, &mut used)
 }
 
 // ── --max Merge engine ────────────────────────────────────────
@@ -4981,6 +5588,8 @@ struct MaxMergeResult {
     limit_met: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     passes: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    stage4_cache_hits: usize,
     #[cfg_attr(not(test), allow(dead_code))]
     reused_pdfs: usize,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -5168,17 +5777,24 @@ fn read_pdf_stream(
     Ok(buf)
 }
 
-fn build_staged_merge_group(
-    spec: &MergeGroupSpec,
+struct FlatStagedBuildItem {
     group_idx: usize,
-    staging_dir: &Path,
-    config: &Config,
-    pb: &Option<ProgressBar>,
-) -> StagedPdfGroup {
-    let staged_pdf = staged_merge_pdf_path(staging_dir, 0, group_idx);
-    let staged_fs = fs_path(&staged_pdf);
+    page_idx: usize,
+    is_first_in_group: bool,
+    is_last_in_group: bool,
+}
 
-    let fail_all = |err: String| StagedPdfGroup {
+struct ActiveStagedBuild {
+    staged_pdf: PathBuf,
+    staged_fs: PathBuf,
+    sink: Option<crate::pdf::PdfSink<std::io::BufWriter<fs::File>>>,
+    pages_out: Vec<MergePageOutcome>,
+    written: usize,
+    failed: Option<String>,
+}
+
+fn fail_all_staged_group(spec: &MergeGroupSpec, err: String) -> StagedPdfGroup {
+    StagedPdfGroup {
         rel_name: spec.rel_name.clone(),
         final_path: spec.final_path.clone(),
         display_name: spec.display_name.clone(),
@@ -5189,33 +5805,55 @@ fn build_staged_merge_group(
             .iter()
             .map(|_| MergePageOutcome::Err(err.clone()))
             .collect(),
-    };
+    }
+}
 
-    let mut sink = match crate::pdf::PdfSink::create(&staged_fs) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = fs::remove_file(&staged_fs);
-            return fail_all(format!("{:#}", e));
+fn build_staged_merge_groups(
+    specs: &[MergeGroupSpec],
+    staging_dir: &Path,
+    config: &Config,
+    pb: &Option<ProgressBar>,
+    stage4_cache: Option<&Stage4Cache<'static, (usize, usize)>>,
+) -> Vec<StagedPdfGroup> {
+    let mut groups_out: Vec<Option<StagedPdfGroup>> = vec![None; specs.len()];
+    let mut flat: Vec<FlatStagedBuildItem> = Vec::new();
+    for (g_idx, spec) in specs.iter().enumerate() {
+        let len = spec.ordered_files.len();
+        if len == 0 {
+            groups_out[g_idx] = Some(StagedPdfGroup {
+                rel_name: spec.rel_name.clone(),
+                final_path: spec.final_path.clone(),
+                display_name: spec.display_name.clone(),
+                staged_pdf_path: None,
+                pdf_bytes: 0,
+                pages: Vec::new(),
+            });
+            continue;
         }
-    };
-    if let Err(e) = sink.write_catalog() {
-        drop(sink);
-        let _ = fs::remove_file(&staged_fs);
-        return fail_all(format!("{:#}", e));
+        for p_idx in 0..len {
+            flat.push(FlatStagedBuildItem {
+                group_idx: g_idx,
+                page_idx: p_idx,
+                is_first_in_group: p_idx == 0,
+                is_last_in_group: p_idx + 1 == len,
+            });
+        }
     }
 
-    let group_total = spec.ordered_files.len();
-    let chunk = merge_chunk_len(group_total, config);
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut pages_out: Vec<MergePageOutcome> = Vec::with_capacity(group_total);
-    let mut written = 0usize;
+    let total_flat = flat.len();
+    if total_flat == 0 {
+        return groups_out.into_iter().map(Option::unwrap).collect();
+    }
+
+    let chunk = merge_chunk_len(total_flat, config);
+    let mut active: Option<ActiveStagedBuild> = None;
 
     let mut offset = 0usize;
-    while offset < group_total {
-        let end = (offset + chunk).min(group_total);
-        let slice = &spec.ordered_files[offset..end];
-        let chunk_workers = if config.cut { 1 } else { cpus.min(slice.len()).max(1) };
-        set_avif_threads(group_total, chunk_workers);
+    while offset < total_flat {
+        let end = (offset + chunk).min(total_flat);
+        let slice = &flat[offset..end];
+        let chunk_workers = merge_chunk_workers(slice.len(), config);
+        set_avif_threads(total_flat, chunk_workers);
         let task_idx = AtomicUsize::new(0);
         let (tx, rx) = std::sync::mpsc::channel();
         let task_idx = &task_idx;
@@ -5228,10 +5866,19 @@ fn build_staged_merge_group(
                     if local >= slice.len() {
                         break;
                     }
-                    let path = &slice[local];
+                    let item = &slice[local];
+                    let path = &specs[item.group_idx].ordered_files[item.page_idx];
                     let in_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    let res = run_safely(|| process_one_to_pdf_path(path, config))
-                        .map_err(|e| format!("{:#}", e));
+                    let key = (item.group_idx, item.page_idx);
+                    let res = run_safely(|| {
+                        process_one_to_pdf_path_with_cache(
+                            path,
+                            config,
+                            stage4_cache.map(|c| (c, key)),
+                            stage4_cache.map(|c| c as &dyn MemEvictor),
+                        )
+                    })
+                    .map_err(|e| format!("{:#}", e));
                     if let Some(ref pb) = pb {
                         pb.inc(1);
                     }
@@ -5244,136 +5891,284 @@ fn build_staged_merge_group(
         let mut results: Vec<(usize, u64, PdfTaskResult)> = rx.into_iter().collect();
         results.sort_by_key(|(i, _, _)| *i);
 
-        for (idx, in_size, res) in results {
-            match res {
-                Ok((page, upscale)) => match sink.write_page(&page, written) {
-                    Ok(wp) => {
-                        let meta = page_meta_from_written(
-                            &spec.ordered_files[idx],
-                            in_size,
-                            &page,
-                            wp,
-                            &staged_pdf,
-                            config,
-                            upscale,
-                            None,
-                        );
-                        pages_out.push(MergePageOutcome::Ok(meta));
-                        written += 1;
-                    }
+        for (flat_idx, in_size, res) in results {
+            let item = &flat[flat_idx];
+            let spec = &specs[item.group_idx];
+
+            if item.is_first_in_group {
+                let staged_pdf = staged_merge_pdf_path(staging_dir, 0, item.group_idx);
+                let staged_fs = fs_path(&staged_pdf);
+                let opened = match crate::pdf::PdfSink::create(&staged_fs) {
+                    Ok(mut sink) => match sink.write_catalog() {
+                        Ok(()) => Ok(sink),
+                        Err(e) => {
+                            drop(sink);
+                            let _ = fs::remove_file(&staged_fs);
+                            Err(format!("{:#}", e))
+                        }
+                    },
                     Err(e) => {
-                        drop(sink);
                         let _ = fs::remove_file(&staged_fs);
-                        return fail_all(format!("{:#}", e));
+                        Err(format!("{:#}", e))
                     }
-                },
-                Err(e) => {
-                    pages_out.push(MergePageOutcome::Err(e));
+                };
+                active = Some(match opened {
+                    Ok(sink) => ActiveStagedBuild {
+                        staged_pdf,
+                        staged_fs,
+                        sink: Some(sink),
+                        pages_out: Vec::with_capacity(spec.ordered_files.len()),
+                        written: 0,
+                        failed: None,
+                    },
+                    Err(err) => ActiveStagedBuild {
+                        staged_pdf,
+                        staged_fs,
+                        sink: None,
+                        pages_out: Vec::new(),
+                        written: 0,
+                        failed: Some(err),
+                    },
+                });
+            }
+
+            if let Some(ref mut act) = active {
+                if act.failed.is_none() {
+                    match res {
+                        Ok((page, upscale)) => {
+                            if let Some(ref mut sink) = act.sink {
+                                match sink.write_page(&page, act.written) {
+                                    Ok(wp) => {
+                                        let meta = page_meta_from_written(
+                                            &spec.ordered_files[item.page_idx],
+                                            in_size,
+                                            &page,
+                                            wp,
+                                            &act.staged_pdf,
+                                            config,
+                                            upscale,
+                                            None,
+                                        );
+                                        act.pages_out.push(MergePageOutcome::Ok(meta));
+                                        act.written += 1;
+                                    }
+                                    Err(e) => {
+                                        act.sink.take();
+                                        let _ = fs::remove_file(&act.staged_fs);
+                                        act.failed = Some(format!("{:#}", e));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            act.pages_out.push(MergePageOutcome::Err(e));
+                        }
+                    }
+                }
+            }
+
+            if item.is_last_in_group {
+                if let Some(mut act) = active.take() {
+                    let built = if let Some(err) = act.failed {
+                        fail_all_staged_group(spec, err)
+                    } else if act.written == 0 {
+                        act.sink.take();
+                        let _ = fs::remove_file(&act.staged_fs);
+                        StagedPdfGroup {
+                            rel_name: spec.rel_name.clone(),
+                            final_path: spec.final_path.clone(),
+                            display_name: spec.display_name.clone(),
+                            staged_pdf_path: None,
+                            pdf_bytes: 0,
+                            pages: act.pages_out,
+                        }
+                    } else {
+                        match act.sink.take().unwrap().finish(act.written) {
+                            Ok(pdf_bytes) => StagedPdfGroup {
+                                rel_name: spec.rel_name.clone(),
+                                final_path: spec.final_path.clone(),
+                                display_name: spec.display_name.clone(),
+                                staged_pdf_path: Some(act.staged_pdf),
+                                pdf_bytes,
+                                pages: act.pages_out,
+                            },
+                            Err(e) => {
+                                let _ = fs::remove_file(&act.staged_fs);
+                                fail_all_staged_group(spec, format!("{:#}", e))
+                            }
+                        }
+                    };
+                    groups_out[item.group_idx] = Some(built);
                 }
             }
         }
         offset = end;
     }
 
-    if written == 0 {
-        drop(sink);
-        let _ = fs::remove_file(&staged_fs);
-        return StagedPdfGroup {
-            rel_name: spec.rel_name.clone(),
-            final_path: spec.final_path.clone(),
-            display_name: spec.display_name.clone(),
-            staged_pdf_path: None,
-            pdf_bytes: 0,
-            pages: pages_out,
-        };
-    }
-
-    let pdf_bytes = match sink.finish(written) {
-        Ok(size) => size,
-        Err(e) => {
-            drop(sink);
-            let _ = fs::remove_file(&staged_fs);
-            return fail_all(format!("{:#}", e));
-        }
-    };
-    drop(sink);
-
-    StagedPdfGroup {
-        rel_name: spec.rel_name.clone(),
-        final_path: spec.final_path.clone(),
-        display_name: spec.display_name.clone(),
-        staged_pdf_path: Some(staged_pdf),
-        pdf_bytes,
-        pages: pages_out,
-    }
+    groups_out.into_iter().map(Option::unwrap).collect()
 }
 
 type MergePagePlan = Option<(Config, Option<u32>)>;
 
-#[allow(clippy::too_many_arguments)]
-fn rebuild_staged_merge_group(
-    prev: &StagedPdfGroup,
+struct FlatRebuildItem {
     group_idx: usize,
+    page_idx: usize,
+    is_first_in_group: bool,
+    is_last_in_group: bool,
+    work: Option<(Config, Option<u32>)>,
+}
+
+struct RebuildWorkItem {
+    flat_idx: usize,
+    group_idx: usize,
+    page_idx: usize,
+    path: PathBuf,
+    cfg: Config,
+    cap: Option<u32>,
+    prev_upscale: Option<UpscaleNote>,
+}
+
+struct ActiveRebuildSink {
+    group_idx: usize,
+    new_pdf: PathBuf,
+    new_fs: PathBuf,
+    sink: Option<crate::pdf::PdfSink<std::io::BufWriter<fs::File>>>,
+    new_pages: Vec<MergePageOutcome>,
+    written: usize,
+    reused_pages: usize,
+    err: Option<anyhow::Error>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_merge_candidate(
+    base: &MergeCandidateSet,
     pass_id: usize,
     staging_dir: &Path,
     base_config: &Config,
-    page_plans: &[MergePagePlan],
+    group_plans: &[Vec<MergePagePlan>],
     pb: &Option<ProgressBar>,
-) -> Result<(StagedPdfGroup, usize, usize)> {
-    if prev.staged_pdf_path.is_none() {
-        return Ok((prev.clone(), 0, 0));
-    }
-    if page_plans.iter().all(|p| p.is_none()) {
-        let reused_pages = prev
-            .pages
-            .iter()
-            .filter(|o| matches!(o, MergePageOutcome::Ok(_)))
-            .count();
-        return Ok((prev.clone(), 1, reused_pages));
-    }
-
-    let new_pdf = staged_merge_pdf_path(staging_dir, pass_id, group_idx);
-    let new_fs = fs_path(&new_pdf);
-
-    let mut sink = crate::pdf::PdfSink::create(&new_fs)?;
-    if let Err(e) = sink.write_catalog() {
-        drop(sink);
-        let _ = fs::remove_file(&new_fs);
-        return Err(e);
-    }
-
-    let group_total = prev.pages.len();
-    let chunk = merge_chunk_len(group_total, base_config);
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut new_pages: Vec<MergePageOutcome> = Vec::with_capacity(group_total);
-    let mut file_cache: HashMap<PathBuf, fs::File> = HashMap::new();
-    let mut written = 0usize;
+    stage4_cache: Option<&Stage4Cache<'static, (usize, usize)>>,
+) -> (MergeCandidateSet, usize, usize) {
+    let mut out_groups: Vec<Option<StagedPdfGroup>> = vec![None; base.groups.len()];
+    let mut reused_pdfs = 0usize;
     let mut reused_pages = 0usize;
+    let mut flat: Vec<FlatRebuildItem> = Vec::new();
+    let mut work_count = 0u64;
+
+    for (g_idx, (prev_g, plans)) in base.groups.iter().zip(group_plans.iter()).enumerate() {
+        if prev_g.staged_pdf_path.is_none() {
+            out_groups[g_idx] = Some(prev_g.clone());
+            continue;
+        }
+        if plans.iter().all(|p| p.is_none()) {
+            reused_pdfs += 1;
+            reused_pages += prev_g
+                .pages
+                .iter()
+                .filter(|o| matches!(o, MergePageOutcome::Ok(_)))
+                .count();
+            out_groups[g_idx] = Some(prev_g.clone());
+            continue;
+        }
+        let len = prev_g.pages.len();
+        if len == 0 {
+            out_groups[g_idx] = Some(prev_g.clone());
+            continue;
+        }
+        for (p_idx, (outcome, plan)) in prev_g.pages.iter().zip(plans.iter()).enumerate() {
+            let work = if let MergePageOutcome::Ok(ref p) = outcome {
+                if let Some((ref fc, cap)) = plan {
+                    work_count += 1;
+                    Some((fc.clone(), *cap))
+                } else if p.is_vector_pdf || p.stream_offset.is_none() || p.stream_len.is_none() {
+                    work_count += 1;
+                    Some((base_config.clone(), p.applied_cap))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            flat.push(FlatRebuildItem {
+                group_idx: g_idx,
+                page_idx: p_idx,
+                is_first_in_group: p_idx == 0,
+                is_last_in_group: p_idx + 1 == len,
+                work,
+            });
+        }
+    }
+
+    if let Some(ref pb) = pb {
+        pb.set_length(work_count.max(1));
+        pb.set_position(0);
+    }
+
+    if let Some(cache) = stage4_cache {
+        let max_encode_need = flat
+            .iter()
+            .filter_map(|item| {
+                let (_, cap) = item.work.as_ref()?;
+                if cap.is_some() {
+                    return None;
+                }
+                cache
+                    .dims(&(item.group_idx, item.page_idx))
+                    .map(|(w, h)| encode_need_for(w, h, ImageFormat::Pdf))
+            })
+            .max()
+            .unwrap_or(0);
+        cache.trim_for_headroom(max_encode_need);
+    }
+
+    let chunk_work_limit = merge_chunk_len((work_count as usize).max(1), base_config);
+    let mut active: Option<ActiveRebuildSink> = None;
+    let mut file_cache: HashMap<PathBuf, fs::File> = HashMap::new();
 
     let mut offset = 0usize;
-    while offset < group_total {
-        let end = (offset + chunk).min(group_total);
-        let mut work: Vec<(usize, PathBuf, Config, Option<u32>)> = Vec::new();
-        for (idx, (outcome, plan)) in prev
-            .pages
-            .iter()
-            .zip(page_plans.iter())
-            .enumerate()
-            .take(end)
-            .skip(offset)
-        {
-            if let MergePageOutcome::Ok(ref p) = outcome {
-                if let Some((ref fc, cap)) = plan {
-                    work.push((idx, p.input_path.clone(), fc.clone(), *cap));
-                } else if p.is_vector_pdf || p.stream_offset.is_none() || p.stream_len.is_none() {
-                    work.push((idx, p.input_path.clone(), base_config.clone(), p.applied_cap));
+    while offset < flat.len() {
+        let mut end = offset;
+        let mut work_in_chunk = 0usize;
+        while end < flat.len() {
+            let is_work = flat[end].work.is_some();
+            if is_work && work_in_chunk >= chunk_work_limit {
+                break;
+            }
+            if is_work {
+                work_in_chunk += 1;
+            }
+            end += 1;
+        }
+
+        let mut work: Vec<RebuildWorkItem> = Vec::with_capacity(work_in_chunk);
+        for (flat_idx, item) in flat.iter().enumerate().take(end).skip(offset) {
+            if let Some((ref fc, cap)) = item.work {
+                if active
+                    .as_ref()
+                    .is_some_and(|a| a.group_idx == item.group_idx && a.err.is_some())
+                {
+                    if let Some(ref pb) = pb {
+                        pb.inc(1);
+                    }
+                    continue;
+                }
+                if let MergePageOutcome::Ok(ref prev_p) = base.groups[item.group_idx].pages[item.page_idx] {
+                    work.push(RebuildWorkItem {
+                        flat_idx,
+                        group_idx: item.group_idx,
+                        page_idx: item.page_idx,
+                        path: prev_p.input_path.clone(),
+                        cfg: fc.clone(),
+                        cap,
+                        prev_upscale: prev_p.upscale_note,
+                    });
                 }
             }
         }
 
         let mut fresh: HashMap<usize, (PdfTaskResult, Config, Option<u32>)> = HashMap::new();
         if !work.is_empty() {
-            let chunk_workers = if base_config.cut { 1 } else { cpus.min(work.len()).max(1) };
+            let chunk_workers = merge_chunk_workers(work.len(), base_config);
             set_avif_threads(work.len(), chunk_workers);
             let task_idx = AtomicUsize::new(0);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -5388,235 +6183,267 @@ fn rebuild_staged_merge_group(
                         if i >= work_ref.len() {
                             break;
                         }
-                        let (page_idx, ref path, ref fc, cap) = work_ref[i];
-                        let res = run_safely(|| process_one_to_pdf_path(path, fc))
-                            .map_err(|e| format!("{:#}", e));
+                        let w = &work_ref[i];
+                        let res = run_safely(|| {
+                            if let (Some(cache), None) = (stage4_cache, w.cap) {
+                                if let Some(cached_page) = encode_pdf_page_from_cache(
+                                    &w.cfg,
+                                    w.prev_upscale,
+                                    cache,
+                                    (w.group_idx, w.page_idx),
+                                )? {
+                                    return Ok(cached_page);
+                                }
+                            }
+                            process_one_to_pdf_path_with_cache(
+                                &w.path,
+                                &w.cfg,
+                                None,
+                                stage4_cache.map(|c| c as &dyn MemEvictor),
+                            )
+                        })
+                        .map_err(|e| format!("{:#}", e));
                         if let Some(ref pb) = pb {
                             pb.inc(1);
                         }
-                        let _ = tx.send((page_idx, res, fc.clone(), cap));
+                        let _ = tx.send((w.flat_idx, res, w.cfg.clone(), w.cap));
                     });
                 }
                 drop(tx);
             });
 
-            for (page_idx, res, fc, cap) in rx {
-                fresh.insert(page_idx, (res, fc, cap));
+            for (flat_idx, res, fc, cap) in rx {
+                fresh.insert(flat_idx, (res, fc, cap));
             }
         }
 
-        for idx in offset..end {
-            match &prev.pages[idx] {
-                MergePageOutcome::Err(e) => {
-                    new_pages.push(MergePageOutcome::Err(e.clone()));
-                }
-                MergePageOutcome::Ok(prev_p) => {
-                    if let Some((res, fc, cap)) = fresh.remove(&idx) {
-                        match res {
-                            Ok((page, upscale)) => {
-                                let wp = match sink.write_page(&page, written) {
-                                    Ok(wp) => wp,
+        for (flat_idx, item) in flat.iter().enumerate().take(end).skip(offset) {
+            let prev_g = &base.groups[item.group_idx];
+
+            if item.is_first_in_group {
+                let new_pdf = staged_merge_pdf_path(staging_dir, pass_id, item.group_idx);
+                let new_fs = fs_path(&new_pdf);
+                let opened = match crate::pdf::PdfSink::create(&new_fs) {
+                    Ok(mut sink) => match sink.write_catalog() {
+                        Ok(()) => Ok(sink),
+                        Err(e) => {
+                            drop(sink);
+                            let _ = fs::remove_file(&new_fs);
+                            Err(e)
+                        }
+                    },
+                    Err(e) => {
+                        let _ = fs::remove_file(&new_fs);
+                        Err(e)
+                    }
+                };
+                active = Some(match opened {
+                    Ok(sink) => ActiveRebuildSink {
+                        group_idx: item.group_idx,
+                        new_pdf,
+                        new_fs,
+                        sink: Some(sink),
+                        new_pages: Vec::with_capacity(prev_g.pages.len()),
+                        written: 0,
+                        reused_pages: 0,
+                        err: None,
+                    },
+                    Err(e) => ActiveRebuildSink {
+                        group_idx: item.group_idx,
+                        new_pdf,
+                        new_fs,
+                        sink: None,
+                        new_pages: Vec::new(),
+                        written: 0,
+                        reused_pages: 0,
+                        err: Some(e),
+                    },
+                });
+            }
+
+            if let Some(ref mut act) = active {
+                if act.err.is_none() {
+                    match &prev_g.pages[item.page_idx] {
+                        MergePageOutcome::Err(e) => {
+                            act.new_pages.push(MergePageOutcome::Err(e.clone()));
+                        }
+                        MergePageOutcome::Ok(prev_p) => {
+                            if let Some((res, fc, cap)) = fresh.remove(&flat_idx) {
+                                match res {
+                                    Ok((page, upscale)) => {
+                                        let wp = act.sink.as_mut().unwrap().write_page(&page, act.written);
+                                        match wp {
+                                            Ok(wp) => {
+                                                let meta = page_meta_from_written(
+                                                    &prev_p.input_path,
+                                                    prev_p.in_bytes,
+                                                    &page,
+                                                    wp,
+                                                    &act.new_pdf,
+                                                    &fc,
+                                                    upscale,
+                                                    cap,
+                                                );
+                                                act.new_pages.push(MergePageOutcome::Ok(meta));
+                                                act.written += 1;
+                                            }
+                                            Err(e) => {
+                                                act.sink.take();
+                                                let _ = fs::remove_file(&act.new_fs);
+                                                act.err = Some(e);
+                                            }
+                                        }
+                                    }
                                     Err(e) => {
-                                        drop(sink);
-                                        let _ = fs::remove_file(&new_fs);
-                                        return Err(e);
+                                        if let (Some(off), Some(len)) = (prev_p.stream_offset, prev_p.stream_len) {
+                                            let name = prev_p
+                                                .input_path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy();
+                                            let warn = format!("  ⚠ {} — {}", name, e);
+                                            if let Some(ref pb) = pb {
+                                                pb.println(warn);
+                                            } else {
+                                                eprintln!("{}", warn);
+                                            }
+                                            match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
+                                                Ok(data) => {
+                                                    let page = crate::pdf::PdfPage::Raster {
+                                                        width: prev_p.width,
+                                                        height: prev_p.height,
+                                                        page_w: prev_p.page_w,
+                                                        page_h: prev_p.page_h,
+                                                        gray: prev_p.gray,
+                                                        dct: prev_p.dct,
+                                                        data,
+                                                    };
+                                                    match act.sink.as_mut().unwrap().write_page(&page, act.written) {
+                                                        Ok(wp) => {
+                                                            let mut kept = prev_p.clone();
+                                                            kept.prev_pdf_path = act.new_pdf.clone();
+                                                            kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
+                                                            kept.stream_len = wp.raster_stream.map(|(_, l)| l);
+                                                            act.new_pages.push(MergePageOutcome::Ok(kept));
+                                                            act.written += 1;
+                                                            act.reused_pages += 1;
+                                                        }
+                                                        Err(io_e) => {
+                                                            act.sink.take();
+                                                            let _ = fs::remove_file(&act.new_fs);
+                                                            act.err = Some(io_e);
+                                                        }
+                                                    }
+                                                }
+                                                Err(io_e) => {
+                                                    act.sink.take();
+                                                    let _ = fs::remove_file(&act.new_fs);
+                                                    act.err = Some(io_e);
+                                                }
+                                            }
+                                        } else {
+                                            act.sink.take();
+                                            let _ = fs::remove_file(&act.new_fs);
+                                            act.err = Some(anyhow::anyhow!("{}", e));
+                                        }
                                     }
-                                };
-                                let meta = page_meta_from_written(
-                                    &prev_p.input_path,
-                                    prev_p.in_bytes,
-                                    &page,
-                                    wp,
-                                    &new_pdf,
-                                    &fc,
-                                    upscale,
-                                    cap,
-                                );
-                                new_pages.push(MergePageOutcome::Ok(meta));
-                                written += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                // Fallback to previous valid raster stream if available, else abort rebuild.
+                                }
+                            } else {
+                                // Unchanged raster page: reuse compressed stream directly from prev_pdf_path.
                                 if let (Some(off), Some(len)) = (prev_p.stream_offset, prev_p.stream_len) {
-                                    let name = prev_p
-                                        .input_path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy();
-                                    let warn = format!("  ⚠ {} — {}", name, e);
-                                    if let Some(ref pb) = pb {
-                                        pb.println(warn);
-                                    } else {
-                                        eprintln!("{}", warn);
+                                    match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
+                                        Ok(data) => {
+                                            let page = crate::pdf::PdfPage::Raster {
+                                                width: prev_p.width,
+                                                height: prev_p.height,
+                                                page_w: prev_p.page_w,
+                                                page_h: prev_p.page_h,
+                                                gray: prev_p.gray,
+                                                dct: prev_p.dct,
+                                                data,
+                                            };
+                                            match act.sink.as_mut().unwrap().write_page(&page, act.written) {
+                                                Ok(wp) => {
+                                                    let mut kept = prev_p.clone();
+                                                    kept.prev_pdf_path = act.new_pdf.clone();
+                                                    kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
+                                                    kept.stream_len = wp.raster_stream.map(|(_, l)| l);
+                                                    act.new_pages.push(MergePageOutcome::Ok(kept));
+                                                    act.written += 1;
+                                                    act.reused_pages += 1;
+                                                }
+                                                Err(e) => {
+                                                    act.sink.take();
+                                                    let _ = fs::remove_file(&act.new_fs);
+                                                    act.err = Some(e);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            act.sink.take();
+                                            let _ = fs::remove_file(&act.new_fs);
+                                            act.err = Some(e);
+                                        }
                                     }
-                                    let data = match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
-                                        Ok(d) => d,
-                                        Err(io_e) => {
-                                            drop(sink);
-                                            let _ = fs::remove_file(&new_fs);
-                                            return Err(io_e);
-                                        }
-                                    };
-                                    let page = crate::pdf::PdfPage::Raster {
-                                        width: prev_p.width,
-                                        height: prev_p.height,
-                                        page_w: prev_p.page_w,
-                                        page_h: prev_p.page_h,
-                                        gray: prev_p.gray,
-                                        dct: prev_p.dct,
-                                        data,
-                                    };
-                                    let wp = match sink.write_page(&page, written) {
-                                        Ok(wp) => wp,
-                                        Err(io_e) => {
-                                            drop(sink);
-                                            let _ = fs::remove_file(&new_fs);
-                                            return Err(io_e);
-                                        }
-                                    };
-                                    let mut kept = prev_p.clone();
-                                    kept.prev_pdf_path = new_pdf.clone();
-                                    kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
-                                    kept.stream_len = wp.raster_stream.map(|(_, l)| l);
-                                    new_pages.push(MergePageOutcome::Ok(kept));
-                                    written += 1;
-                                    reused_pages += 1;
-                                    continue;
                                 } else {
-                                    drop(sink);
-                                    let _ = fs::remove_file(&new_fs);
-                                    anyhow::bail!("{}", e);
+                                    act.sink.take();
+                                    let _ = fs::remove_file(&act.new_fs);
+                                    act.err = Some(anyhow::anyhow!(
+                                        "missing raster stream offset for reused page"
+                                    ));
                                 }
                             }
                         }
                     }
+                }
+            }
 
-                    // Unchanged raster page: reuse compressed stream directly from prev_pdf_path.
-                    let (Some(off), Some(len)) = (prev_p.stream_offset, prev_p.stream_len) else {
-                        drop(sink);
-                        let _ = fs::remove_file(&new_fs);
-                        anyhow::bail!("missing raster stream offset for reused page");
-                    };
-                    let data = match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            drop(sink);
-                            let _ = fs::remove_file(&new_fs);
-                            return Err(e);
+            if item.is_last_in_group {
+                file_cache.clear();
+                if let Some(mut act) = active.take() {
+                    let result = if let Some(err) = act.err {
+                        Err(err)
+                    } else {
+                        match act.sink.take().unwrap().finish(act.written) {
+                            Ok(pdf_bytes) => Ok((
+                                StagedPdfGroup {
+                                    rel_name: prev_g.rel_name.clone(),
+                                    final_path: prev_g.final_path.clone(),
+                                    display_name: prev_g.display_name.clone(),
+                                    staged_pdf_path: Some(act.new_pdf),
+                                    pdf_bytes,
+                                    pages: act.new_pages,
+                                },
+                                act.reused_pages,
+                            )),
+                            Err(e) => {
+                                let _ = fs::remove_file(&act.new_fs);
+                                Err(e)
+                            }
                         }
                     };
-                    let page = crate::pdf::PdfPage::Raster {
-                        width: prev_p.width,
-                        height: prev_p.height,
-                        page_w: prev_p.page_w,
-                        page_h: prev_p.page_h,
-                        gray: prev_p.gray,
-                        dct: prev_p.dct,
-                        data,
-                    };
-                    let wp = match sink.write_page(&page, written) {
-                        Ok(wp) => wp,
-                        Err(e) => {
-                            drop(sink);
-                            let _ = fs::remove_file(&new_fs);
-                            return Err(e);
+                    match result {
+                        Ok((new_g, rp_pages)) => {
+                            reused_pages += rp_pages;
+                            out_groups[item.group_idx] = Some(new_g);
                         }
-                    };
-                    let mut kept = prev_p.clone();
-                    kept.prev_pdf_path = new_pdf.clone();
-                    kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
-                    kept.stream_len = wp.raster_stream.map(|(_, l)| l);
-                    new_pages.push(MergePageOutcome::Ok(kept));
-                    written += 1;
-                    reused_pages += 1;
+                        Err(err) => {
+                            let warn = format!("  ⚠ {} — {:#}", prev_g.display_name, err);
+                            if let Some(ref pb) = pb {
+                                pb.println(warn);
+                            } else {
+                                eprintln!("{}", warn);
+                            }
+                            out_groups[item.group_idx] = Some(prev_g.clone());
+                        }
+                    }
                 }
             }
         }
         offset = end;
     }
 
-    drop(file_cache);
-    let pdf_bytes = match sink.finish(written) {
-        Ok(size) => size,
-        Err(e) => {
-            drop(sink);
-            let _ = fs::remove_file(&new_fs);
-            return Err(e);
-        }
-    };
-    drop(sink);
-
-    Ok((
-        StagedPdfGroup {
-            rel_name: prev.rel_name.clone(),
-            final_path: prev.final_path.clone(),
-            display_name: prev.display_name.clone(),
-            staged_pdf_path: Some(new_pdf),
-            pdf_bytes,
-            pages: new_pages,
-        },
-        0,
-        reused_pages,
-    ))
-}
-
-fn rebuild_merge_candidate(
-    base: &MergeCandidateSet,
-    pass_id: usize,
-    staging_dir: &Path,
-    base_config: &Config,
-    group_plans: &[Vec<MergePagePlan>],
-    pb: &Option<ProgressBar>,
-) -> (MergeCandidateSet, usize, usize) {
-    let mut work_count = 0u64;
-    for (g, plans) in base.groups.iter().zip(group_plans.iter()) {
-        if g.staged_pdf_path.is_none() || plans.iter().all(|p| p.is_none()) {
-            continue;
-        }
-        for (page, plan) in g.pages.iter().zip(plans.iter()) {
-            if let MergePageOutcome::Ok(p) = page {
-                if plan.is_some() || p.is_vector_pdf || p.stream_offset.is_none() {
-                    work_count += 1;
-                }
-            }
-        }
-    }
-    if let Some(ref pb) = pb {
-        pb.set_length(work_count.max(1));
-        pb.set_position(0);
-    }
-
-    let mut groups = Vec::with_capacity(base.groups.len());
-    let mut reused_pdfs = 0usize;
-    let mut reused_pages = 0usize;
-    for (g_idx, (prev_g, plans)) in base.groups.iter().zip(group_plans.iter()).enumerate() {
-        match rebuild_staged_merge_group(
-            prev_g,
-            g_idx,
-            pass_id,
-            staging_dir,
-            base_config,
-            plans,
-            pb,
-        ) {
-            Ok((new_g, rp_pdf, rp_pages)) => {
-                reused_pdfs += rp_pdf;
-                reused_pages += rp_pages;
-                groups.push(new_g);
-            }
-            Err(err) => {
-                let warn = format!("  ⚠ {} — {:#}", prev_g.display_name, err);
-                if let Some(ref pb) = pb {
-                    pb.println(warn);
-                } else {
-                    eprintln!("{}", warn);
-                }
-                // Keep previous valid staged PDF on unexpected rebuild error.
-                groups.push(prev_g.clone());
-            }
-        }
-    }
+    let groups: Vec<StagedPdfGroup> = out_groups.into_iter().map(Option::unwrap).collect();
     let out_total = groups.iter().map(|g| g.pdf_bytes).fold(0u64, u64::saturating_add);
     (
         MergeCandidateSet {
@@ -5784,11 +6611,20 @@ fn run_max_merge_engine(
         pb.set_position(0);
     }
 
+    let stage4_cache: Option<Stage4Cache<'static, (usize, usize)>> = if stage4_cache_enabled(config) {
+        Some(Stage4Cache::new(mem_budget()))
+    } else {
+        None
+    };
+
     // ── Stage 1 (Pass 0): build all PDFs into staging ──────────
-    let mut groups0 = Vec::with_capacity(specs.len());
-    for (g_idx, spec) in specs.iter().enumerate() {
-        groups0.push(build_staged_merge_group(spec, g_idx, staging_dir, config, pb));
-    }
+    let groups0 = build_staged_merge_groups(
+        specs,
+        staging_dir,
+        config,
+        pb,
+        stage4_cache.as_ref(),
+    );
     let out_total_0 = groups0.iter().map(|g| g.pdf_bytes).fold(0u64, u64::saturating_add);
     let ok_pdfs_0 = groups0.iter().filter(|g| g.staged_pdf_path.is_some()).count();
 
@@ -5846,6 +6682,7 @@ fn run_max_merge_engine(
                             config,
                             &plans1,
                             pb,
+                            stage4_cache.as_ref(),
                         );
                         passes += 1;
                         total_reused_pdfs += rp_pdf;
@@ -5896,6 +6733,7 @@ fn run_max_merge_engine(
                                             config,
                                             &plans_mid,
                                             pb,
+                                            stage4_cache.as_ref(),
                                         );
                                         passes += 1;
                                         total_reused_pdfs += rp_pdf;
@@ -5957,6 +6795,7 @@ fn run_max_merge_engine(
                                             config,
                                             &plans2,
                                             pb,
+                                            stage4_cache.as_ref(),
                                         );
                                         passes += 1;
                                         total_reused_pdfs += rp_pdf;
@@ -5982,6 +6821,10 @@ fn run_max_merge_engine(
             }
         }
     }
+
+    // Drop Stage 4 decoded cache immediately before Stage 5 / finalization.
+    let stage4_cache_hits = stage4_cache.as_ref().map_or(0, |c| c.hits());
+    drop(stage4_cache);
 
     // ── Stage 5: resolution capping (`cap_long_side`) ──────────
     if ok_pdfs_0 > 0 && best.out_total > max_bytes {
@@ -6037,6 +6880,7 @@ fn run_max_merge_engine(
                 config,
                 &plans_r1,
                 pb,
+                None,
             );
             passes += 1;
             total_reused_pdfs += rp_pdf;
@@ -6096,6 +6940,7 @@ fn run_max_merge_engine(
                                 config,
                                 &plans_r2,
                                 pb,
+                                None,
                             );
                             passes += 1;
                             total_reused_pdfs += rp_pdf;
@@ -6188,6 +7033,7 @@ fn run_max_merge_engine(
         max_bytes,
         limit_met,
         passes,
+        stage4_cache_hits,
         reused_pdfs: total_reused_pdfs,
         reused_pages: total_reused_pages,
         applied_quality: best.applied_quality,
@@ -8097,6 +8943,435 @@ mod max_tests {
             m_remaining
         );
         drop(m_staging);
+    }
+
+    #[test]
+    fn stage4_cache_enforces_quota_shrinks_permit_and_releases_budget_on_drop() {
+        let budget = MemBudget::new_for_test(400_000);
+        // Default quota is budget.total() / 4 = 100_000 bytes.
+        let cache: Stage4Cache<'_, usize> = Stage4Cache::new(&budget);
+
+        // Simulate Pass 0 holding a larger encode permit (180_000) before moving into cache.
+        assert!(budget.acquire(180_000));
+        let permit0 = MemPermit { budget: &budget, need: 180_000 };
+        let img0 = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(100, 100, image::Rgb([11, 22, 33])));
+        let icc0 = Some(vec![7u8; 1_000]);
+        let exif0 = Some(vec![9u8; 500]);
+        // Weight = 100*100*4 + 1000 + 500 = 41_500.
+        assert!(cache.try_insert_parts(0, img0, icc0.clone(), exif0.clone(), Some(permit0)));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.used_bytes(), 41_500);
+        assert_eq!(budget.used(), 41_500, "permit must shrink to exact cached frame weight");
+
+        // Second frame (weight = 40_000) fits in remaining quota (41_500 + 40_000 = 81_500 <= 100_000).
+        let img1 = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(100, 100, image::Rgb([44, 55, 66])));
+        assert!(cache.try_insert_parts(1, img1, None, None, None));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 81_500);
+        assert_eq!(budget.used(), 81_500);
+
+        // Third frame (weight = 40_000) exceeds quota (121_500 > 100_000) -> rejected and permit released.
+        assert!(budget.acquire(60_000));
+        let permit2 = MemPermit { budget: &budget, need: 60_000 };
+        let img2 = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(100, 100, image::Rgb([77, 88, 99])));
+        assert!(!cache.try_insert_parts(2, img2, None, None, Some(permit2)));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 81_500);
+        assert_eq!(budget.used(), 81_500, "rejected frame must release its existing permit");
+
+        // Borrow verifies zero-copy read and hit counting.
+        {
+            let borrow = cache.get_borrow(&0).expect("entry 0 must be cached");
+            assert_eq!(borrow.decoded().img.width(), 100);
+            assert_eq!(borrow.decoded().icc, icc0);
+            assert_eq!(borrow.decoded().exif, exif0);
+        }
+        assert_eq!(cache.hits(), 1);
+        assert!(cache.get_borrow(&2).is_none());
+
+        // Dropping the local cache must return MemBudget usage to 0.
+        drop(cache);
+        assert_eq!(budget.used(), 0, "dropping Stage4Cache must release all MemPermits");
+    }
+
+    #[test]
+    fn stage4_cache_trim_and_evict_prevent_deadlock_under_tight_budget() {
+        // 1. Proactive trim_for_headroom frees cached frames before Stage 4 acquires encode_need.
+        let budget = MemBudget::new_for_test(100_000);
+        let cache: Stage4Cache<'_, usize> = Stage4Cache::new_with_quota(&budget, 30_000);
+        let img_a = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(50, 50, image::Rgb([1, 2, 3])));
+        let img_b = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(50, 50, image::Rgb([4, 5, 6])));
+        assert!(cache.try_insert_parts(0, img_a, None, None, None)); // 10_000
+        assert!(cache.try_insert_parts(1, img_b, None, None, None)); // 10_000
+        assert_eq!(budget.used(), 20_000);
+
+        // Need 92_000 out of 100_000 -> headroom leaves max 8_000 for cache -> both 10_000 frames evicted.
+        cache.trim_for_headroom(92_000);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(budget.used(), 0);
+        assert!(budget.acquire(92_000));
+        drop(MemPermit { budget: &budget, need: 92_000 });
+        assert_eq!(budget.used(), 0);
+
+        // 2. Reactive acquire_with_evict under tight budget with a concurrently borrowed entry must not deadlock.
+        let img_c = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(60, 50, image::Rgb([7, 8, 9])));
+        let img_d = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(60, 50, image::Rgb([10, 11, 12])));
+        assert!(cache.try_insert_parts(10, img_c, None, None, None)); // 12_000
+        assert!(cache.try_insert_parts(11, img_d, None, None, None)); // 12_000
+        assert_eq!(budget.used(), 24_000);
+
+        let borrow_10 = cache.get_borrow(&10).expect("entry 10 must be present");
+        let acquired = std::sync::Arc::new(AtomicBool::new(false));
+        let acquired_clone = Arc::clone(&acquired);
+
+        std::thread::scope(|s| {
+            let budget_ref = &budget;
+            let cache_ref = &cache;
+            s.spawn(move || {
+                let ok = budget_ref.acquire_with_evict(
+                    95_000,
+                    || cache_ref.cache_gen(),
+                    || cache_ref.evict_one(),
+                );
+                assert!(ok, "acquire_with_evict must succeed once borrowed entry is released");
+                acquired_clone.store(true, Ordering::SeqCst);
+                drop(MemPermit { budget: budget_ref, need: 95_000 });
+            });
+
+            // Hold borrow briefly so the other thread hits the busy-entry wait path, then drop.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(borrow_10);
+        });
+
+        assert!(acquired.load(Ordering::SeqCst));
+        drop(cache);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn stage4_cache_hits_avoid_redecode_and_match_disk_encode_byte_for_byte() {
+        let dir = TempTestDir::new("stage4_cache_e2e");
+        let in1 = dir.path().join("photo1.png");
+        let in2 = dir.path().join("photo2.png");
+        make_noisy_png(&in1, 800, 600, 501);
+        make_noisy_png(&in2, 800, 600, 502);
+
+        // 1. Standard --max engine: Stage 4 quality pass hits cache and matches disk encode byte-for-byte.
+        let mut cfg85 = config_default();
+        cfg85.quality = 85;
+        let mut cfg60 = cfg85.clone();
+        cfg60.quality = 60;
+        let sum85 = measure_jpeg_size(&in1, &cfg85) + measure_jpeg_size(&in2, &cfg85);
+        let sum60 = measure_jpeg_size(&in1, &cfg60) + measure_jpeg_size(&in2, &cfg60);
+        let limit = (sum85 + sum60) / 2;
+
+        let mut cfg = cfg85.clone();
+        cfg.max_bytes = Some(limit);
+        let out_dir = dir.path().join("out_cached");
+        let tasks = vec![
+            (in1.clone(), compute_output_path(&in1, &cfg, &out_dir, None)),
+            (in2.clone(), compute_output_path(&in2, &cfg, &out_dir, None)),
+        ];
+
+        let res = run_engine_in_dir(dir.path(), &tasks, &cfg, limit);
+        assert!(res.limit_met, "Stage 4 must fit: {} <= {}", res.out_total, limit);
+        assert_eq!(res.applied_cap, None, "must not resize when Stage 4 suffices");
+        let q = res.applied_quality.expect("Stage 4 must adjust quality");
+        assert!(
+            res.stage4_cache_hits >= 2,
+            "Stage 4 must encode both frames from cache, got {} hits",
+            res.stage4_cache_hits
+        );
+
+        // Verify byte-for-byte identity against fresh disk decode+encode at the same quality.
+        let mut disk_cfg = config_default();
+        disk_cfg.quality = q;
+        for (idx, src) in [&in1, &in2].iter().enumerate() {
+            let cached_bytes = fs::read(ok_final_path(&res.entries[idx])).unwrap();
+            let ref_staged = dir.path().join(format!("ref_{}.jpg", idx));
+            let ref_final = dir.path().join(format!("ref_final_{}.jpg", idx));
+            process_image_staged(src, &ref_final, &ref_staged, &disk_cfg, None).unwrap();
+            let disk_bytes = fs::read(&ref_staged).unwrap();
+            assert_eq!(
+                cached_bytes, disk_bytes,
+                "Stage 4 cached encode must be byte-for-byte identical to disk encode for file #{idx}"
+            );
+        }
+
+        // 2. Fallback when quota is too small to cache anything -> 0 hits, still byte-for-byte identical.
+        let tiny_cache: Stage4Cache<'static, usize> = Stage4Cache::new_with_quota(mem_budget(), 1);
+        let fb_staging = max_size::StagingDir::create_near(dir.path()).unwrap();
+        let p0_0 = staged_file_path(fb_staging.path(), 0, 0, "jpg");
+        let e0 = process_image_staged_with_cache(
+            &in1,
+            &dir.path().join("fb0.jpg"),
+            &p0_0,
+            &cfg85,
+            None,
+            Some((&tiny_cache, 0)),
+            Some(&tiny_cache),
+        )
+        .unwrap();
+        assert_eq!(tiny_cache.len(), 0, "1-byte quota must reject caching");
+        let base_set = CandidateSet {
+            entries: vec![TaskOutcome::Ok(e0)],
+            out_total: 0,
+            applied_quality: None,
+            applied_cap: None,
+        };
+        let fb_cand = reencode_subset(
+            &base_set,
+            1,
+            fb_staging.path(),
+            "jpg",
+            &[(0, disk_cfg.clone(), None)],
+            2,
+            &None,
+            Some(&tiny_cache),
+        );
+        assert_eq!(tiny_cache.hits(), 0, "uncached frame must fall back to disk");
+        let fb_staged = match &fb_cand.entries[0] {
+            TaskOutcome::Ok(e) => &e.staged_path,
+            TaskOutcome::Err(err) => panic!("fallback reencode failed: {err}"),
+        };
+        assert_eq!(
+            fs::read(fb_staged).unwrap(),
+            fs::read(ok_final_path(&res.entries[0])).unwrap(),
+            "fallback disk reencode must match cached encode byte-for-byte"
+        );
+        drop(fb_staging);
+        drop(tiny_cache);
+
+        // 3. Stage 4 disabled (explicit quality / lossless / quality <= floor) -> cache disabled & 0 hits.
+        let mut explicit_cfg = cfg85.clone();
+        explicit_cfg.quality_explicit = true;
+        assert!(!stage4_cache_enabled(&explicit_cfg));
+        let mut png_cfg = cfg85.clone();
+        png_cfg.format = ImageFormat::Png;
+        assert!(!stage4_cache_enabled(&png_cfg));
+        let mut floor_cfg = cfg85.clone();
+        floor_cfg.quality = 60;
+        assert!(!stage4_cache_enabled(&floor_cfg));
+
+        // 4. Pass 0 immediate hit -> 0 Stage 4 hits.
+        let res_pass0 = run_engine_in_dir(dir.path(), &tasks, &cfg, 10_000_000);
+        assert!(res_pass0.limit_met);
+        assert_eq!(res_pass0.passes, 1);
+        assert_eq!(res_pass0.stage4_cache_hits, 0);
+
+        // 5. Merge + --max Stage 4 cache hits + exact JPEG raster stream identity.
+        let mroot = dir.path().join("MergeCache");
+        let ma = mroot.join("DirA");
+        let mb = mroot.join("DirB");
+        fs::create_dir_all(&ma).unwrap();
+        fs::create_dir_all(&mb).unwrap();
+        let mf1 = ma.join("01.png");
+        let mf2 = ma.join("02.png");
+        let mf3 = mb.join("01.png");
+        let mf4 = mb.join("02.png");
+        make_noisy_png(&mf1, 800, 600, 511);
+        make_noisy_png(&mf2, 800, 600, 512);
+        make_noisy_png(&mf3, 800, 600, 513);
+        make_noisy_png(&mf4, 800, 600, 514);
+        let mentries = merge_entries_for_root(&mroot, &[mf1.clone(), mf2, mf3, mf4]);
+
+        let mut m85 = config_default();
+        m85.merge = true;
+        m85.format = ImageFormat::Pdf;
+        m85.quality = 85;
+        let mut m60 = m85.clone();
+        m60.quality = 60;
+        let mt85: u64 = measure_merge_group_bytes(&mentries, &m85).into_iter().sum();
+        let mt60: u64 = measure_merge_group_bytes(&mentries, &m60).into_iter().sum();
+        let mlimit = (mt85 + mt60) / 2;
+
+        let mut mcfg = m85;
+        mcfg.max_bytes = Some(mlimit);
+        mcfg.output = Some(dir.path().join("merge_cached_out").to_string_lossy().into_owned());
+        let mres = run_merge_engine_in_dir(dir.path(), &mentries, &mcfg, mlimit);
+        assert!(mres.limit_met);
+        assert_eq!(mres.applied_cap, None);
+        let mq = mres.applied_quality.expect("merge Stage 4 must adjust quality");
+        assert!(
+            mres.stage4_cache_hits >= 4,
+            "Merge Stage 4 must encode all 4 pages from cache, got {} hits",
+            mres.stage4_cache_hits
+        );
+
+        let mut ref_mcfg = config_default();
+        ref_mcfg.merge = true;
+        ref_mcfg.format = ImageFormat::Pdf;
+        ref_mcfg.quality = mq;
+        let (ref_page, _) = process_one_to_pdf_path(&mf1, &ref_mcfg).unwrap();
+        let ref_jpeg = match ref_page {
+            crate::pdf::PdfPage::Raster { data, .. } => data,
+            _ => panic!("expected raster page"),
+        };
+        let pdf_bytes = fs::read(&mres.groups[0].final_path).unwrap();
+        assert!(
+            pdf_bytes.windows(ref_jpeg.len()).any(|w| w == ref_jpeg.as_slice()),
+            "cached Merge Stage 4 PDF must contain byte-identical JPEG stream"
+        );
+    }
+
+    #[test]
+    fn cross_group_merge_and_max_merge_handle_many_small_folders_and_corrupt_files() {
+        let dir = TempTestDir::new("cross_group_merge");
+        let root = dir.path().join("Tree");
+        let mut all_files: Vec<PathBuf> = Vec::new();
+        let mut expected_dims: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+
+        // 8 valid small folders (1–2 files each) with distinct per-page dimensions to verify exact ordering.
+        for i in 1..=8usize {
+            let folder_name = format!("Folder{:02}", i);
+            let folder = root.join(&folder_name);
+            fs::create_dir_all(&folder).unwrap();
+            let count = if i % 2 == 0 { 2 } else { 1 };
+            let mut dims = Vec::new();
+            for p in 1..=count {
+                let w = 600 + (i as u32) * 20;
+                let h = 420 + (p as u32) * 20;
+                let file = folder.join(format!("{:02}_page.png", p));
+                make_noisy_png(&file, w, h, (i * 100 + p) as u64);
+                all_files.push(file);
+                dims.push((w, h));
+            }
+            expected_dims.insert(folder_name, dims);
+        }
+
+        // Folder 09: mixed valid + corrupt + valid -> 2-page PDF in exact order + 1 error.
+        let mixed_dir = root.join("Folder09_Mixed");
+        fs::create_dir_all(&mixed_dir).unwrap();
+        let mx1 = mixed_dir.join("01_ok.png");
+        let mx_bad = mixed_dir.join("02_corrupt.jpg");
+        let mx2 = mixed_dir.join("03_ok.png");
+        make_noisy_png(&mx1, 710, 510, 901);
+        fs::write(&mx_bad, b"corrupt jpeg payload").unwrap();
+        make_noisy_png(&mx2, 730, 530, 903);
+        all_files.extend([mx1, mx_bad, mx2]);
+        expected_dims.insert("Folder09_Mixed".to_string(), vec![(710, 510), (730, 530)]);
+
+        // Folder 10: all corrupt -> no PDF emitted + 2 errors.
+        let broken_dir = root.join("Folder10_AllBad");
+        fs::create_dir_all(&broken_dir).unwrap();
+        let bad1 = broken_dir.join("01_bad.jpg");
+        let bad2 = broken_dir.join("02_bad.png");
+        fs::write(&bad1, b"not a jpeg").unwrap();
+        fs::write(&bad2, b"not a png").unwrap();
+        all_files.extend([bad1, bad2]);
+
+        let entries = merge_entries_for_root(&root, &all_files);
+
+        // ── Part A: Normal cross-group Merge ──────────────────
+        let normal_out = dir.path().join("normal_out");
+        fs::create_dir_all(&normal_out).unwrap();
+        let mut normal_cfg = config_default();
+        normal_cfg.merge = true;
+        normal_cfg.format = ImageFormat::Pdf;
+        normal_cfg.quality = 85;
+
+        let refs: Vec<&InputEntry> = entries.iter().collect();
+        let groups = group_by_parent(&refs);
+        let plans = merge_path_plans(&groups, &root, &normal_out);
+        let suffix = build_suffix(&normal_cfg);
+        let mut used_paths = HashSet::new();
+        let mut planned_groups: Vec<PlannedMergeGroup<'_>> = Vec::new();
+        for (idx, out_d, rel_name) in &plans {
+            fs::create_dir_all(fs_path(out_d)).unwrap();
+            let out_file = unique_merge_pdf_reserved(out_d, rel_name, &suffix, &mut used_paths);
+            let out_name = out_file.file_name().unwrap().to_string_lossy().to_string();
+            let mut ordered = groups[*idx].files.to_vec();
+            ordered.sort_by_key(|a| path_key(&a.file));
+            planned_groups.push(PlannedMergeGroup {
+                out_file,
+                out_name,
+                ordered,
+            });
+        }
+
+        let progress = AtomicUsize::new(0);
+        let stat_in = AtomicU64::new(0);
+        let stat_out = AtomicU64::new(0);
+        let mut error_list = Vec::new();
+        let had_err = merge_groups_to_pdfs(
+            &planned_groups,
+            &normal_cfg,
+            &None,
+            &progress,
+            &stat_in,
+            &stat_out,
+            entries.len(),
+            &mut error_list,
+        );
+        assert!(had_err, "corrupt files must report errors");
+        assert_eq!(error_list.len(), 3, "expected exactly 3 corrupt-file errors");
+        assert_eq!(progress.load(Ordering::Relaxed), entries.len());
+        assert!(stat_out.load(Ordering::Relaxed) > 0);
+
+        // Verify all 9 valid PDFs exist with exact names, page counts, and page order; no PDF for Folder10.
+        assert!(!normal_out.join("Tree_Folder10_AllBad_Merged_q85.pdf").exists());
+        for (folder, dims) in &expected_dims {
+            let pdf_path = normal_out.join(format!("Tree_{}_Merged_q85.pdf", folder));
+            let bytes = assert_valid_pdf_with_pages(&pdf_path, dims.len());
+            let text = String::from_utf8_lossy(&bytes);
+            let mut cursor = 0usize;
+            for &(w, h) in dims {
+                let marker = format!("/Width {} /Height {}", w, h);
+                let found = text[cursor..]
+                    .find(&marker)
+                    .unwrap_or_else(|| panic!("missing page {marker} in {folder}"));
+                cursor += found + marker.len();
+            }
+        }
+
+        // ── Part B: Cross-group Merge + --max (Stage 4 quality fit) ──
+        let mut cfg60 = normal_cfg.clone();
+        cfg60.quality = 60;
+        let total85: u64 = measure_merge_group_bytes(&entries, &normal_cfg).into_iter().sum();
+        let total60: u64 = measure_merge_group_bytes(&entries, &cfg60).into_iter().sum();
+        assert!(total60 < total85);
+        let limit = (total85 + total60) / 2;
+
+        let mut max_cfg = normal_cfg.clone();
+        max_cfg.max_bytes = Some(limit);
+        max_cfg.output = Some(dir.path().join("max_out").to_string_lossy().into_owned());
+        let res = run_merge_engine_in_dir(dir.path(), &entries, &max_cfg, limit);
+        assert!(res.limit_met, "10-folder --max merge must fit: {} <= {}", res.out_total, limit);
+        assert_eq!(res.ok_pdfs, 9, "9 valid folders must emit PDFs");
+        assert_eq!(res.error_list.len(), 3, "3 corrupt files must be reported");
+        assert!(res.applied_quality.is_some_and(|q| (60..85).contains(&q)));
+        assert_eq!(res.applied_cap, None);
+        assert!(
+            res.stage4_cache_hits >= 14,
+            "all 14 valid pages should hit Stage 4 cache, got {}",
+            res.stage4_cache_hits
+        );
+
+        let mut disk_sum = 0u64;
+        for g in &res.groups {
+            if g.rel_name == "Tree_Folder10_AllBad" {
+                assert!(g.staged_pdf_path.is_none());
+                assert!(!g.final_path.exists());
+                continue;
+            }
+            let folder_key = g.rel_name.strip_prefix("Tree_").unwrap_or(&g.rel_name);
+            let dims = expected_dims
+                .get(folder_key)
+                .unwrap_or_else(|| panic!("unexpected group {}", g.rel_name));
+            let bytes = assert_valid_pdf_with_pages(&g.final_path, dims.len());
+            disk_sum += bytes.len() as u64;
+            let text = String::from_utf8_lossy(&bytes);
+            let mut cursor = 0usize;
+            for &(w, h) in dims {
+                let marker = format!("/Width {} /Height {}", w, h);
+                let found = text[cursor..]
+                    .find(&marker)
+                    .unwrap_or_else(|| panic!("wrong page order/dims {marker} in {}", g.rel_name));
+                cursor += found + marker.len();
+            }
+        }
+        assert_eq!(disk_sum, res.out_total);
+        assert!(disk_sum <= limit);
     }
 }
 
