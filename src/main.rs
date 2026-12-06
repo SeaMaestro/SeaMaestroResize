@@ -104,6 +104,23 @@ fn path_key(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+#[cfg(windows)]
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    p
+}
+
 fn normalize_path(p: &Path) -> PathBuf {
     static CWD: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     let joined = if p.is_absolute() {
@@ -123,7 +140,24 @@ fn normalize_path(p: &Path) -> PathBuf {
             other => folded.push(other.as_os_str()),
         }
     }
-    folded
+    let mut tail = Vec::new();
+    let mut cur = folded.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(fs_path(cur)) {
+            let mut out = strip_verbatim_prefix(canon);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return strip_verbatim_prefix(folded),
+        }
+    }
 }
 
 fn normalized_path_key(p: &Path) -> String {
@@ -737,6 +771,13 @@ fn pause() {
 }
 
 fn normalize_oneline_args(args: Vec<String>) -> Vec<String> {
+    normalize_oneline_args_with_exists(args, |p| fs_path(Path::new(p)).exists())
+}
+
+fn normalize_oneline_args_with_exists(
+    args: Vec<String>,
+    mut path_exists: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0usize;
     let mut after_sep = false;
@@ -755,7 +796,7 @@ fn normalize_oneline_args(args: Vec<String>) -> Vec<String> {
         }
         if a == "--trim" {
             if let Some(next) = args.get(i + 1) {
-                if trim::is_cli_trim_value(next) {
+                if !path_exists(next) && trim::is_cli_trim_value(next) {
                     out.push(format!("--trim={}", next));
                     i += 2;
                     continue;
@@ -3532,10 +3573,28 @@ fn write_final_preview(
                 None,
             ) {
                 PermitUpgrade::Kept(p) => p,
-                PermitUpgrade::Reacquired(p) => {
-                    let reread = fs::read(&entry.final_path).with_context(|| {
-                        msg().err_read.replacen("{}", &entry.final_path.display().to_string(), 1)
-                    })?;
+                PermitUpgrade::Reacquired(mut p) => {
+                    let reread = read_file_bounded(&entry.final_path, MAX_INPUT_SIZE)?;
+                    if let Some((rjw, rjh)) = JxlPrepared::prepare(&reread).map(|j| j.dims()) {
+                        let r_decode_need = raster_need(rjw, rjh)
+                            .saturating_mul(8)
+                            .saturating_add(256 * 1024 * 1024);
+                        let r_full_need = r_decode_need.saturating_add(reread.len() as u64);
+                        if r_full_need > p.need {
+                            if r_full_need > budget.total()
+                                || !try_grow_permit_with_evict(&mut p, r_full_need, None)
+                            {
+                                return Err(mem_too_large_err(r_full_need, budget.total()));
+                            }
+                        } else {
+                            p.shrink_to(r_full_need);
+                        }
+                    } else if reread.len() as u64 > p.need {
+                        let need = reread.len() as u64;
+                        if need > budget.total() || !try_grow_permit_with_evict(&mut p, need, None) {
+                            return Err(mem_too_large_err(need, budget.total()));
+                        }
+                    }
                     raw_opt = Some(reread);
                     p
                 }
@@ -3558,6 +3617,10 @@ fn write_final_preview(
         };
         write_preview_avoiding(&img, config, &stem, preview_avoid)
     }
+}
+
+fn verified_applied_cap(applied_cap: Option<u32>, max_actual_side: u32) -> Option<u32> {
+    applied_cap.filter(|&cap| max_actual_side <= cap)
 }
 
 fn format_max_summary_lines(
@@ -3790,8 +3853,9 @@ fn process_files_with_max(
             .replacen("{}", &total.to_string(), 1)
             .replacen("{}", &format_elapsed(start.elapsed()), 1)
     );
-    if errors > 0 {
-        eprintln!("  {}", m.voyage_errors.replacen("{}", &errors.to_string(), 1));
+    let total_errors = errors.saturating_add(outcome.reencode_errors);
+    if total_errors > 0 {
+        eprintln!("  {}", m.voyage_errors.replacen("{}", &total_errors.to_string(), 1));
     }
 
     let (diff_str, pct_total, arrow) = if in_total > out_total {
@@ -3834,13 +3898,23 @@ fn process_files_with_max(
     }
 
     if outcome.ok_count > 0 {
+        let max_actual_side = outcome
+            .entries
+            .iter()
+            .filter_map(|item| match item {
+                TaskOutcome::Ok(e) if !e.is_vector_pdf => Some(e.long_side()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let summary_cap = verified_applied_cap(outcome.applied_cap, max_actual_side);
         for line in format_max_summary_lines(
             m,
             out_total,
             outcome.max_bytes,
             outcome.limit_met,
             outcome.applied_quality,
-            outcome.applied_cap,
+            summary_cap,
         ) {
             eprintln!("{}", line);
         }
@@ -3972,7 +4046,8 @@ fn preflight_with_orient(
     let ((tw, th), exact) = svg_target_dims(logical, config.target_size.as_ref());
     let exact = exact && config.trim.is_none();
     let skip_dct = (matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan))
-        || (config.cut && config.trim.is_some());
+        || (config.cut && config.trim.is_some())
+        || matches!(config.target_size, Some(Size::Percent(_)));
     let dct_n = if !is_svg && !skip_dct && is_jpeg && (tw < logical.0 || th < logical.1) {
         let s = (tw as f64 / logical.0 as f64).max(th as f64 / logical.1 as f64);
         let n = (s * 8.0).ceil() as u32;
@@ -4148,6 +4223,43 @@ fn grayscale_stage(img: image::DynamicImage, config: &Config) -> image::DynamicI
     image::DynamicImage::ImageRgba8(out)
 }
 
+fn try_grow_permit_with_evict(
+    permit: &mut MemPermit<'_>,
+    new_need: u64,
+    evictor: Option<&dyn MemEvictor>,
+) -> bool {
+    match evictor {
+        Some(ev) => permit.try_grow_to_with_evict(new_need, || ev.evict_one()),
+        None => permit.try_grow_to_with_evict(new_need, || false),
+    }
+}
+
+struct StageBudget<'a> {
+    permit: &'a mut MemPermit<'static>,
+    held_already: u64,
+    evictor: Option<&'a dyn MemEvictor>,
+}
+
+impl StageBudget<'_> {
+    fn ensure_peak(&mut self, peak_bytes: u64) -> Result<()> {
+        let max_alloc = crate::decode::max_alloc();
+        if peak_bytes > max_alloc {
+            return Err(mem_too_large_err(peak_bytes, max_alloc));
+        }
+        let budget_total = self.permit.budget.total();
+        if peak_bytes > budget_total {
+            return Err(mem_too_large_err(peak_bytes, budget_total));
+        }
+        let needed_on_permit = peak_bytes.saturating_sub(self.held_already);
+        if needed_on_permit > self.permit.need
+            && !try_grow_permit_with_evict(self.permit, needed_on_permit, self.evictor)
+        {
+            return Err(mem_too_large_err(peak_bytes, budget_total));
+        }
+        Ok(())
+    }
+}
+
 fn apply_stages(
     mut img: image::DynamicImage,
     stages: &[Stage],
@@ -4155,7 +4267,8 @@ fn apply_stages(
     orient: bool,
     config: &Config,
     preflight: &Preflight,
-) -> (image::DynamicImage, Option<UpscaleNote>) {
+    stage_budget: &mut StageBudget<'_>,
+) -> Result<(image::DynamicImage, Option<UpscaleNote>)> {
     let mut upscale = None;
     for stage in stages {
         img = match stage {
@@ -4166,7 +4279,11 @@ fn apply_stages(
                 if preflight.exact && img.width() == preflight.target.0 && img.height() == preflight.target.1 {
                     img
                 } else {
-                    let (next, note) = apply_resize(img, config.target_size.as_ref().unwrap());
+                    let (next, note) = apply_resize(
+                        img,
+                        config.target_size.as_ref().unwrap(),
+                        Some(stage_budget),
+                    )?;
                     if upscale.is_none() {
                         upscale = note;
                     }
@@ -4178,7 +4295,7 @@ fn apply_stages(
             Stage::Scan => crate::scan::smart_scan(img),
         };
     }
-    (img, upscale)
+    Ok((img, upscale))
 }
 
 fn ensure_dir(out: &Path) -> Result<()> {
@@ -4262,6 +4379,9 @@ fn strip_jpeg_metadata(raw: &[u8]) -> Option<Vec<u8>> {
                 }
                 out.push(0xFF);
                 out.push(0xD9);
+                if out.capacity() > out.len() + 64 * 1024 {
+                    out.shrink_to_fit();
+                }
                 return Some(out);
             }
             0xD8 | 0x01 | 0xD0..=0xD7 => {
@@ -4415,6 +4535,7 @@ fn finish_pipeline_stages(
     orient: bool,
     config: &Config,
     decode_secs: std::time::Duration,
+    stage_budget: &mut StageBudget<'_>,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
     let mut upscale = None;
     let mut already_oriented = false;
@@ -4438,7 +4559,11 @@ fn finish_pipeline_stages(
     #[cfg(feature = "bg")]
     if resize_before_cut {
         decoded.img = downscale_depth(decoded.img, config);
-        let (img, note) = apply_resize(decoded.img, config.target_size.as_ref().unwrap());
+        let (img, note) = apply_resize(
+            decoded.img,
+            config.target_size.as_ref().unwrap(),
+            Some(stage_budget),
+        )?;
         decoded.img = img;
         if upscale.is_none() {
             upscale = note;
@@ -4453,7 +4578,13 @@ fn finish_pipeline_stages(
             decoded.img = apply_orient(decoded.img, raw_orient);
             already_oriented = true;
         }
-        decoded.img = trim::trim_image(decoded.img, margin, config.dpi);
+        decoded.img = trim::trim_image_with_guard(
+            decoded.img,
+            margin,
+            config.dpi,
+            crate::decode::max_alloc(),
+            |peak| stage_budget.ensure_peak(peak),
+        )?;
     }
     if should_flatten(config) && decoded.img.color().has_alpha() {
         let rgb = match config.bg_color.as_deref() {
@@ -4474,7 +4605,15 @@ fn finish_pipeline_stages(
     };
     let orient = orient && !already_oriented;
     let t_effects = std::time::Instant::now();
-    let (img, note) = apply_stages(decoded.img, &stages, raw_orient, orient, config, preflight);
+    let (img, note) = apply_stages(
+        decoded.img,
+        &stages,
+        raw_orient,
+        orient,
+        config,
+        preflight,
+        stage_budget,
+    )?;
     decoded.img = img;
     if upscale.is_none() {
         upscale = note;
@@ -4561,6 +4700,11 @@ fn run_pipeline(
         permit.need = need;
     }
 
+    let mut stage_budget = StageBudget {
+        permit: &mut permit,
+        held_already: held.map_or(0, |p| p.need),
+        evictor: None,
+    };
     let (mut decoded, upscale) = finish_pipeline_stages(
         decoded,
         &pf,
@@ -4568,6 +4712,7 @@ fn run_pipeline(
         orient,
         config,
         decode_secs,
+        &mut stage_budget,
     )?;
     let encode_need = encode_need_for(decoded.img.width(), decoded.img.height(), config.format);
     let encode_only_need = additional_need(
@@ -4589,7 +4734,7 @@ fn run_pipeline_owned_with_evict(
     evictor: Option<&dyn MemEvictor>,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
     let jxl_dims = JxlPrepared::prepare(&raw).map(|j| j.dims());
-    let (native, dims_known) = if let Some(s) = &svg {
+    let (native, mut dims_known) = if let Some(s) = &svg {
         ((s.width, s.height), true)
     } else if let Some(dims) = jxl_dims {
         (dims, true)
@@ -4632,12 +4777,8 @@ fn run_pipeline_owned_with_evict(
             evictor,
         ) {
             PermitUpgrade::Kept(p) => p,
-            PermitUpgrade::Reacquired(p) => {
-                let reread = fs::read(path)
-                    .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
-                if reread.len() as u64 > MAX_INPUT_SIZE {
-                    anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
-                }
+            PermitUpgrade::Reacquired(mut p) => {
+                let reread = read_file_bounded(path, MAX_INPUT_SIZE)?;
                 svg = if looks_like_svg(&reread) {
                     Some(parse_svg(&reread, Some(path))?)
                 } else {
@@ -4646,14 +4787,47 @@ fn run_pipeline_owned_with_evict(
                 svg_render = svg
                     .as_ref()
                     .map(|s| svg_render_dims((s.width, s.height), config));
-                let r_native = if let Some(s) = &svg {
-                    (s.width, s.height)
-                } else if let Some(dims) = JxlPrepared::prepare(&reread).map(|j| j.dims()) {
-                    dims
+                let r_jxl_dims = JxlPrepared::prepare(&reread).map(|j| j.dims());
+                let (r_native, r_dims_known) = if let Some(s) = &svg {
+                    ((s.width, s.height), true)
+                } else if let Some(dims) = r_jxl_dims {
+                    (dims, true)
                 } else {
-                    probe_dims(&reread).unwrap_or(native)
+                    match probe_dims(&reread) {
+                        Some(dims) => (dims, true),
+                        None => (native, false),
+                    }
                 };
                 pf = preflight(&reread, config, svg.is_some(), r_native);
+                if !r_dims_known {
+                    dims_known = false;
+                } else {
+                    let r_decode_dims = match pf.dct_n {
+                        Some(n) => ((r_native.0 * n / 8).max(1), (r_native.1 * n / 8).max(1)),
+                        None => r_native,
+                    };
+                    let r_cut_dims = cut_stage_dims(r_decode_dims, pf.target, config);
+                    let r_full_need = compute_need_inner(
+                        &reread,
+                        r_native.0,
+                        r_native.1,
+                        r_decode_dims.0,
+                        r_decode_dims.1,
+                        r_cut_dims,
+                        svg.is_some(),
+                        config,
+                    )
+                    .saturating_add(reread.len() as u64);
+                    if r_full_need > p.need {
+                        if r_full_need > budget.total()
+                            || !try_grow_permit_with_evict(&mut p, r_full_need, evictor)
+                        {
+                            return Err(mem_too_large_err(r_full_need, budget.total()));
+                        }
+                    } else {
+                        p.shrink_to(r_full_need);
+                    }
+                }
                 raw_opt = Some(reread);
                 p
             }
@@ -4698,6 +4872,11 @@ fn run_pipeline_owned_with_evict(
         };
     }
 
+    let mut stage_budget = StageBudget {
+        permit: &mut permit,
+        held_already: 0,
+        evictor,
+    };
     let (mut decoded, upscale) = finish_pipeline_stages(
         decoded,
         &pf,
@@ -4705,6 +4884,7 @@ fn run_pipeline_owned_with_evict(
         orient,
         config,
         decode_secs,
+        &mut stage_budget,
     )?;
     let encode_need = encode_need_for(decoded.img.width(), decoded.img.height(), config.format);
     permit.shrink_to(encode_need);
@@ -4714,6 +4894,20 @@ fn run_pipeline_owned_with_evict(
 
 const MAX_INPUT_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
+fn read_file_bounded(path: &Path, max_size: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(fs_path(path))
+        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+    let mut buf = Vec::new();
+    file.take(max_size.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+    if buf.len() as u64 > max_size {
+        anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
+    }
+    Ok(buf)
+}
+
 fn read_input(path: &Path) -> Result<(Vec<u8>, MemPermit<'static>)> {
     read_input_with_evict(path, None)
 }
@@ -4722,7 +4916,7 @@ fn read_input_with_evict(
     path: &Path,
     evictor: Option<&dyn MemEvictor>,
 ) -> Result<(Vec<u8>, MemPermit<'static>)> {
-    let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let len = fs::metadata(fs_path(path)).map(|m| m.len()).unwrap_or(0);
     if len > MAX_INPUT_SIZE {
         anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
     }
@@ -4735,8 +4929,16 @@ fn read_input_with_evict(
                 .replacen("{}", &(crate::decode::budget_total() / (1024 * 1024)).to_string(), 1)
         );
     }
-    let permit = MemPermit { budget, need: len };
-    let raw = fs::read(path).with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+    let mut permit = MemPermit { budget, need: len };
+    let raw = read_file_bounded(path, MAX_INPUT_SIZE)?;
+    let actual_len = raw.len() as u64;
+    if actual_len > permit.need {
+        if actual_len > budget.total() || !try_grow_permit_with_evict(&mut permit, actual_len, evictor) {
+            return Err(mem_too_large_err(actual_len, budget.total()));
+        }
+    } else {
+        permit.shrink_to(actual_len);
+    }
     Ok((raw, permit))
 }
 
@@ -4851,7 +5053,42 @@ struct UpscaleNote {
 
 type PdfTaskResult = Result<(crate::pdf::PdfPage, Option<UpscaleNote>), String>;
 
-fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, Option<UpscaleNote>) {
+fn check_resize_target(
+    src_w: u32,
+    src_h: u32,
+    tw: u32,
+    th: u32,
+    bpp: u64,
+    stage_budget: &mut Option<&mut StageBudget<'_>>,
+) -> Result<()> {
+    if tw > trim::MAX_CANVAS_DIM || th > trim::MAX_CANVAS_DIM {
+        anyhow::bail!(
+            "Target image dimensions {}×{} exceed the {} px limit",
+            tw,
+            th,
+            trim::MAX_CANVAS_DIM
+        );
+    }
+    let max_alloc = crate::decode::max_alloc();
+    let src_bytes = (src_w as u64).saturating_mul(src_h as u64).saturating_mul(bpp);
+    let dst_bytes = (tw as u64)
+        .checked_mul(th as u64)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| mem_too_large_err(u64::MAX, max_alloc))?;
+    let peak = src_bytes.saturating_add(dst_bytes);
+    if let Some(sb) = stage_budget.as_deref_mut() {
+        sb.ensure_peak(peak)?;
+    } else if dst_bytes > max_alloc || peak > max_alloc {
+        return Err(mem_too_large_err(peak, max_alloc));
+    }
+    Ok(())
+}
+
+fn apply_resize(
+    img: image::DynamicImage,
+    size: &Size,
+    mut stage_budget: Option<&mut StageBudget<'_>>,
+) -> Result<(image::DynamicImage, Option<UpscaleNote>)> {
     let (w0, h0) = (img.width().max(1), img.height().max(1));
     let (tw, th) = planned_dims(size, w0, h0);
     let note = if tw > w0 || th > h0 {
@@ -4859,6 +5096,16 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, 
     } else {
         None
     };
+    let is_noop = match size {
+        Size::LongEdge(n) => *n == w0.max(h0),
+        Size::MaxLongEdge(n) => *n >= w0.max(h0),
+        _ => false,
+    };
+    if is_noop {
+        return Ok((img, None));
+    }
+    let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
+    check_resize_target(w0, h0, tw, th, bpp, &mut stage_budget)?;
     let out = match size {
         Size::Width(tw) => {
             let h = ((img.height() as f64 * *tw as f64 / img.width() as f64) as u32).max(1);
@@ -4883,21 +5130,20 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, 
                 let mut dst = image::DynamicImage::new(*tw, *th, img.color());
                 let mut resizer = Resizer::new();
                 if resizer.resize(&img, &mut dst, &opts).is_ok() {
-                    return (dst, note);
+                    return Ok((dst, note));
                 }
             }
             let ratio = (*tw as f64 / img.width() as f64).max(*th as f64 / img.height() as f64);
             let iw = (img.width() as f64 * ratio).ceil() as u32;
             let ih = (img.height() as f64 * ratio).ceil() as u32;
+            check_resize_target(w0, h0, iw, ih, bpp, &mut stage_budget)?;
             let tmp = img.resize_exact(iw, ih, FilterType::Lanczos3);
             let x = (iw.saturating_sub(*tw)) / 2;
             let y = (ih.saturating_sub(*th)) / 2;
             tmp.crop_imm(x, y, *tw, *th)
         }
         Size::LongEdge(n) => {
-            if *n == img.width().max(img.height()) {
-                img
-            } else if img.width() >= img.height() {
+            if img.width() >= img.height() {
                 let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
                 resize_dynamic(img, *n, h, ResizeOptions::new())
             } else {
@@ -4906,9 +5152,7 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, 
             }
         }
         Size::MaxLongEdge(n) => {
-            if *n >= img.width().max(img.height()) {
-                img
-            } else if img.width() >= img.height() {
+            if img.width() >= img.height() {
                 let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
                 resize_dynamic(img, *n, h, ResizeOptions::new())
             } else {
@@ -4922,7 +5166,7 @@ fn apply_resize(img: image::DynamicImage, size: &Size) -> (image::DynamicImage, 
             resize_dynamic(img, w, h, ResizeOptions::new())
         }
     };
-    (out, note)
+    Ok((out, note))
 }
 
 fn svg_target_dims(native: (u32, u32), size: Option<&Size>) -> ((u32, u32), bool) {
@@ -4979,6 +5223,9 @@ fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
         return ((tw, th), exact);
     }
     let (nw, nh) = (native.0.max(1), native.1.max(1));
+    if matches!(config.target_size, Some(Size::Percent(_))) {
+        return ((nw.min(trim::MAX_CANVAS_DIM), nh.min(trim::MAX_CANVAS_DIM)), false);
+    }
     let scale = 1.0f64
         .max(tw as f64 / nw as f64)
         .max(th as f64 / nh as f64);
@@ -5469,14 +5716,15 @@ fn group_by_parent<'a>(entries: &[&'a InputEntry]) -> Vec<MergeGroup<'a>> {
 struct MergeWindowState {
     next_claim: usize,
     next_write: usize,
+    reserved_bytes: u64,
     buffered_bytes: u64,
 }
 
 /// Bounds worker lookahead and completed-page RAM in streaming Merge pipelines
 /// without risking deadlock: the head-of-line item (`next_claim == next_write`)
-/// is always permitted regardless of `buffered_bytes`.
+/// is always permitted regardless of `reserved_bytes + buffered_bytes`.
 struct MergeWindow {
-    total: usize,
+    estimates: Vec<u64>,
     max_ahead: usize,
     max_bytes: u64,
     state: Mutex<MergeWindowState>,
@@ -5484,44 +5732,53 @@ struct MergeWindow {
 }
 
 impl MergeWindow {
-    fn new(total: usize, workers: usize) -> Self {
+    fn new(estimates: Vec<u64>, workers: usize) -> Self {
         let max_bytes = (usable_ram() / 8).clamp(64 * 1024 * 1024, 256 * 1024 * 1024);
+        Self::with_max_bytes(estimates, workers, max_bytes)
+    }
+
+    fn with_max_bytes(estimates: Vec<u64>, workers: usize, max_bytes: u64) -> Self {
         Self {
-            total,
+            estimates,
             max_ahead: workers.saturating_mul(2).max(2),
             max_bytes,
             state: Mutex::new(MergeWindowState {
                 next_claim: 0,
                 next_write: 0,
+                reserved_bytes: 0,
                 buffered_bytes: 0,
             }),
             cv: std::sync::Condvar::new(),
         }
     }
 
-    fn claim(&self) -> Option<usize> {
+    fn claim(&self) -> Option<(usize, u64)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if st.next_claim >= self.total {
+            if st.next_claim >= self.estimates.len() {
                 return None;
             }
             let is_head = st.next_claim == st.next_write;
             let ahead = st.next_claim.saturating_sub(st.next_write);
-            if is_head || (ahead < self.max_ahead && st.buffered_bytes < self.max_bytes) {
+            let committed = st.reserved_bytes.saturating_add(st.buffered_bytes);
+            if is_head || (ahead < self.max_ahead && committed < self.max_bytes) {
                 let idx = st.next_claim;
+                let est = self.estimates[idx];
                 st.next_claim += 1;
-                return Some(idx);
+                st.reserved_bytes = st.reserved_bytes.saturating_add(est);
+                return Some((idx, est));
             }
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn add_buffered(&self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
+    fn settle(&self, reserved_est: u64, actual_bytes: u64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
+        st.reserved_bytes = st.reserved_bytes.saturating_sub(reserved_est);
+        st.buffered_bytes = st.buffered_bytes.saturating_add(actual_bytes);
+        if actual_bytes < reserved_est {
+            self.cv.notify_all();
+        }
     }
 
     fn mark_written(&self, new_next_write: usize, freed_bytes: u64) {
@@ -5530,6 +5787,13 @@ impl MergeWindow {
         st.buffered_bytes = st.buffered_bytes.saturating_sub(freed_bytes);
         self.cv.notify_all();
     }
+}
+
+fn estimate_merge_item_bytes(path: &Path) -> u64 {
+    fs::metadata(fs_path(path))
+        .map(|m| m.len())
+        .unwrap_or(256 * 1024)
+        .max(64 * 1024)
 }
 
 fn cap_name_parts(parts: &[String]) -> String {
@@ -5657,7 +5921,12 @@ fn merge_chunk_workers(slice_len: usize, config: &Config) -> usize {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let max_w = if config.threads > 0 { config.threads } else { cpus };
+        let cap = cpus.saturating_mul(2).clamp(1, 64);
+        let max_w = if config.threads > 0 {
+            config.threads.min(cap)
+        } else {
+            cpus.min(cap)
+        };
         max_w.min(slice_len).max(1)
     }
 }
@@ -5714,229 +5983,257 @@ fn merge_groups_to_pdfs(
 
     let workers = merge_chunk_workers(total_flat, config);
     set_avif_threads(total_flat, workers);
-    let window = MergeWindow::new(total_flat, workers);
+    let estimates: Vec<u64> = flat
+        .iter()
+        .map(|item| estimate_merge_item_bytes(&item.entry.file))
+        .collect();
+    let window = MergeWindow::new(estimates, workers);
     let window = &window;
     let flat_ref = &flat;
     let mut active: Option<ActiveMergeSink> = None;
     let mut had_errors = false;
 
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, PdfTaskResult, u64)>();
+    let run_worker_item = |flat_idx: usize| -> (PdfTaskResult, u64) {
+        let item = &flat_ref[flat_idx];
+        let entry = item.entry;
+        let out_name = planned_groups[item.group_idx].out_name.as_str();
+        let name = entry.file.file_name().unwrap_or_default().to_string_lossy();
+        let in_size = fs::metadata(fs_path(&entry.file)).map(|mt| mt.len()).unwrap_or(1);
+        let res = run_safely(|| process_one_to_pdf(entry, config))
+            .map_err(|e| format!("{:#}", e));
 
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let tx = tx.clone();
-            s.spawn(move || {
-                while let Some(flat_idx) = window.claim() {
-                    let item = &flat_ref[flat_idx];
-                    let entry = item.entry;
-                    let out_name = planned_groups[item.group_idx].out_name.as_str();
-                    let name = entry.file.file_name().unwrap_or_default().to_string_lossy();
-                    let in_size = fs::metadata(&entry.file).map(|mt| mt.len()).unwrap_or(1);
-                    let res = run_safely(|| process_one_to_pdf(entry, config))
-                        .map_err(|e| format!("{:#}", e));
+        let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(ref pb) = pb {
+            pb.inc(1);
+        }
 
-                    let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(ref pb) = pb {
-                        pb.inc(1);
+        match &res {
+            Ok((page, note)) => {
+                let out_size = page.size_hint() as u64;
+                let pct = (out_size as f64 / in_size as f64) * 100.0;
+                let remark = if pct < 20.0 {
+                    m.remark_great
+                } else if pct < 50.0 {
+                    m.remark_good
+                } else if pct < 80.0 {
+                    m.remark_ok
+                } else if pct < 100.0 {
+                    m.remark_bail
+                } else {
+                    m.remark_gain
+                };
+                let change_pct =
+                    ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
+                let diff_str = if out_size < in_size {
+                    m.diff_down
+                        .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
+                        .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                } else {
+                    m.diff_up
+                        .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
+                        .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
+                };
+                let line = fill_braces(
+                    m.file_line,
+                    &[
+                        current.to_string(),
+                        total.to_string(),
+                        short_name(&name, 28).to_string(),
+                        short_name(out_name, 28).to_string(),
+                        human_size(in_size).to_string(),
+                        human_size(out_size).to_string(),
+                        diff_str.to_string(),
+                        remark.to_string(),
+                    ],
+                );
+                match pb {
+                    Some(pb) => pb.println(line),
+                    None => eprintln!("{}", line),
+                }
+                if let Some(note) = note {
+                    let text = msg()
+                        .note_upscale
+                        .replacen("{}", &note.w0.to_string(), 1)
+                        .replacen("{}", &note.h0.to_string(), 1)
+                        .replacen("{}", &note.tw.to_string(), 1)
+                        .replacen("{}", &note.th.to_string(), 1);
+                    let line = format!("  {}  {}", name, text);
+                    match pb {
+                        Some(pb) => pb.println(line),
+                        None => eprintln!("{}", line),
                     }
+                }
+                stat_in.fetch_add(in_size, Ordering::Relaxed);
+            }
+            Err(_) => {
+                let line = m
+                    .file_error
+                    .replacen("{}", &current.to_string(), 1)
+                    .replacen("{}", &total.to_string(), 1)
+                    .replacen("{}", &short_name(&name, 28), 1);
+                match pb {
+                    Some(pb) => pb.println(line),
+                    None => eprintln!("{}", line),
+                }
+            }
+        }
 
-                    match &res {
-                        Ok((page, note)) => {
-                            let out_size = page.size_hint() as u64;
-                            let pct = (out_size as f64 / in_size as f64) * 100.0;
-                            let remark = if pct < 20.0 {
-                                m.remark_great
-                            } else if pct < 50.0 {
-                                m.remark_good
-                            } else if pct < 80.0 {
-                                m.remark_ok
-                            } else if pct < 100.0 {
-                                m.remark_bail
-                            } else {
-                                m.remark_gain
-                            };
-                            let change_pct =
-                                ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
-                            let diff_str = if out_size < in_size {
-                                m.diff_down
-                                    .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
-                                    .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
-                            } else {
-                                m.diff_up
-                                    .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
-                                    .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
-                            };
-                            let line = fill_braces(
-                                m.file_line,
-                                &[
-                                    current.to_string(),
-                                    total.to_string(),
-                                    short_name(&name, 28).to_string(),
-                                    short_name(out_name, 28).to_string(),
-                                    human_size(in_size).to_string(),
-                                    human_size(out_size).to_string(),
-                                    diff_str.to_string(),
-                                    remark.to_string(),
-                                ],
-                            );
-                            match pb {
-                                Some(pb) => pb.println(line),
-                                None => eprintln!("{}", line),
-                            }
-                            if let Some(note) = note {
-                                let text = msg()
-                                    .note_upscale
-                                    .replacen("{}", &note.w0.to_string(), 1)
-                                    .replacen("{}", &note.h0.to_string(), 1)
-                                    .replacen("{}", &note.tw.to_string(), 1)
-                                    .replacen("{}", &note.th.to_string(), 1);
-                                let line = format!("  {}  {}", name, text);
-                                match pb {
-                                    Some(pb) => pb.println(line),
-                                    None => eprintln!("{}", line),
-                                }
-                            }
-                            stat_in.fetch_add(in_size, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            let line = m
-                                .file_error
-                                .replacen("{}", &current.to_string(), 1)
-                                .replacen("{}", &total.to_string(), 1)
-                                .replacen("{}", &short_name(&name, 28), 1);
-                            match pb {
-                                Some(pb) => pb.println(line),
-                                None => eprintln!("{}", line),
-                            }
-                        }
+        let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
+        (res, page_bytes)
+    };
+    let run_worker_item = &run_worker_item;
+
+    let mut consume_item = |flat_idx: usize, res: PdfTaskResult| {
+        let item = &flat_ref[flat_idx];
+        if item.is_first_in_group {
+            let out_file = fs_path(&planned_groups[item.group_idx].out_file);
+            let tmp = temp_path(&out_file);
+            let opened = match crate::pdf::PdfSink::create(&tmp) {
+                Ok(mut sink) => match sink.write_catalog() {
+                    Ok(()) => Ok(sink),
+                    Err(e) => {
+                        drop(sink);
+                        let _ = fs::remove_file(&tmp);
+                        Err(e)
                     }
-
-                    let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
-                    window.add_buffered(page_bytes);
-                    let _ = tx.send((flat_idx, res, page_bytes));
+                },
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    Err(e)
+                }
+            };
+            active = Some(match opened {
+                Ok(sink) => ActiveMergeSink {
+                    out_file,
+                    tmp,
+                    sink: Some(sink),
+                    written: 0,
+                    failed: false,
+                },
+                Err(e) => {
+                    eprintln!("  {:#}", e);
+                    had_errors = true;
+                    ActiveMergeSink {
+                        out_file,
+                        tmp,
+                        sink: None,
+                        written: 0,
+                        failed: true,
+                    }
                 }
             });
         }
+
+        match res {
+            Ok((page, _)) => {
+                if let Some(ref mut act) = active {
+                    if !act.failed {
+                        if let Some(ref mut sink) = act.sink {
+                            match sink.write_page(&page, act.written) {
+                                Ok(_) => act.written += 1,
+                                Err(e) => {
+                                    act.sink.take();
+                                    let _ = fs::remove_file(&act.tmp);
+                                    eprintln!("  {:#}", e);
+                                    had_errors = true;
+                                    act.failed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(page);
+            }
+            Err(e) => {
+                had_errors = true;
+                let name = item.entry.file.file_name().unwrap_or_default().to_string_lossy();
+                let line = format!("  MAYDAY! {} — {}", name, e);
+                if let Some(pb) = pb {
+                    pb.println(line);
+                } else {
+                    eprintln!("{}", line);
+                }
+                error_list.push((name.to_string(), e));
+            }
+        }
+
+        if item.is_last_in_group {
+            if let Some(mut act) = active.take() {
+                if !act.failed {
+                    if act.written > 0 {
+                        if let Some(mut sink) = act.sink.take() {
+                            match sink.finish(act.written) {
+                                Ok(size) => {
+                                    drop(sink);
+                                    match fs::rename(&act.tmp, &act.out_file) {
+                                        Ok(()) => {
+                                            stat_out.fetch_add(size, Ordering::Relaxed);
+                                        }
+                                        Err(e) => {
+                                            let _ = fs::remove_file(&act.tmp);
+                                            eprintln!("  {:#}", e);
+                                            had_errors = true;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    drop(sink);
+                                    let _ = fs::remove_file(&act.tmp);
+                                    eprintln!("  {:#}", e);
+                                    had_errors = true;
+                                }
+                            }
+                        }
+                    } else {
+                        act.sink.take();
+                        let _ = fs::remove_file(&act.tmp);
+                    }
+                }
+            }
+        }
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, PdfTaskResult, u64)>();
+
+    std::thread::scope(|s| {
+        let mut spawned = 0usize;
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let spawn_res = std::thread::Builder::new().spawn_scoped(s, move || {
+                while let Some((flat_idx, reserved)) = window.claim() {
+                    let (res, page_bytes) = run_worker_item(flat_idx);
+                    window.settle(reserved, page_bytes);
+                    let _ = tx.send((flat_idx, res, page_bytes));
+                }
+            });
+            if spawn_res.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
         drop(tx);
 
-        // Stream completed pages into PdfSink in exact order on the main thread
-        // as soon as `next_idx` becomes ready, freeing each page immediately.
-        let mut pending: std::collections::BTreeMap<usize, (PdfTaskResult, u64)> =
-            std::collections::BTreeMap::new();
-        let mut next_idx = 0usize;
-        for (flat_idx, res, page_bytes) in rx {
-            pending.insert(flat_idx, (res, page_bytes));
-            while let Some((res, freed_bytes)) = pending.remove(&next_idx) {
-                let item = &flat_ref[next_idx];
-                if item.is_first_in_group {
-                    let out_file = fs_path(&planned_groups[item.group_idx].out_file);
-                    let tmp = temp_path(&out_file);
-                    let opened = match crate::pdf::PdfSink::create(&tmp) {
-                        Ok(mut sink) => match sink.write_catalog() {
-                            Ok(()) => Ok(sink),
-                            Err(e) => {
-                                drop(sink);
-                                let _ = fs::remove_file(&tmp);
-                                Err(e)
-                            }
-                        },
-                        Err(e) => {
-                            let _ = fs::remove_file(&tmp);
-                            Err(e)
-                        }
-                    };
-                    active = Some(match opened {
-                        Ok(sink) => ActiveMergeSink {
-                            out_file,
-                            tmp,
-                            sink: Some(sink),
-                            written: 0,
-                            failed: false,
-                        },
-                        Err(e) => {
-                            eprintln!("  {:#}", e);
-                            had_errors = true;
-                            ActiveMergeSink {
-                                out_file,
-                                tmp,
-                                sink: None,
-                                written: 0,
-                                failed: true,
-                            }
-                        }
-                    });
+        if spawned == 0 {
+            while let Some((flat_idx, reserved)) = window.claim() {
+                let (res, page_bytes) = run_worker_item(flat_idx);
+                window.settle(reserved, page_bytes);
+                consume_item(flat_idx, res);
+                window.mark_written(flat_idx + 1, page_bytes);
+            }
+        } else {
+            // Stream completed pages into PdfSink in exact order on the main thread
+            // as soon as `next_idx` becomes ready, freeing each page immediately.
+            let mut pending: std::collections::BTreeMap<usize, (PdfTaskResult, u64)> =
+                std::collections::BTreeMap::new();
+            let mut next_idx = 0usize;
+            for (flat_idx, res, page_bytes) in rx {
+                pending.insert(flat_idx, (res, page_bytes));
+                while let Some((res, freed_bytes)) = pending.remove(&next_idx) {
+                    consume_item(next_idx, res);
+                    next_idx += 1;
+                    window.mark_written(next_idx, freed_bytes);
                 }
-
-                match res {
-                    Ok((page, _)) => {
-                        if let Some(ref mut act) = active {
-                            if !act.failed {
-                                if let Some(ref mut sink) = act.sink {
-                                    match sink.write_page(&page, act.written) {
-                                        Ok(_) => act.written += 1,
-                                        Err(e) => {
-                                            act.sink.take();
-                                            let _ = fs::remove_file(&act.tmp);
-                                            eprintln!("  {:#}", e);
-                                            had_errors = true;
-                                            act.failed = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        drop(page);
-                    }
-                    Err(e) => {
-                        had_errors = true;
-                        let name = item.entry.file.file_name().unwrap_or_default().to_string_lossy();
-                        let line = format!("  MAYDAY! {} — {}", name, e);
-                        if let Some(pb) = pb {
-                            pb.println(line);
-                        } else {
-                            eprintln!("{}", line);
-                        }
-                        error_list.push((name.to_string(), e));
-                    }
-                }
-
-                if item.is_last_in_group {
-                    if let Some(mut act) = active.take() {
-                        if !act.failed {
-                            if act.written > 0 {
-                                if let Some(mut sink) = act.sink.take() {
-                                    match sink.finish(act.written) {
-                                        Ok(size) => {
-                                            drop(sink);
-                                            match fs::rename(&act.tmp, &act.out_file) {
-                                                Ok(()) => {
-                                                    stat_out.fetch_add(size, Ordering::Relaxed);
-                                                }
-                                                Err(e) => {
-                                                    let _ = fs::remove_file(&act.tmp);
-                                                    eprintln!("  {:#}", e);
-                                                    had_errors = true;
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            drop(sink);
-                                            let _ = fs::remove_file(&act.tmp);
-                                            eprintln!("  {:#}", e);
-                                            had_errors = true;
-                                        }
-                                    }
-                                }
-                            } else {
-                                act.sink.take();
-                                let _ = fs::remove_file(&act.tmp);
-                            }
-                        }
-                    }
-                }
-
-                next_idx += 1;
-                window.mark_written(next_idx, freed_bytes);
             }
         }
     });
@@ -6575,161 +6872,189 @@ fn build_staged_merge_groups(
 
     let workers = merge_chunk_workers(total_flat, config);
     set_avif_threads(total_flat, workers);
-    let window = MergeWindow::new(total_flat, workers);
+    let estimates: Vec<u64> = flat
+        .iter()
+        .map(|item| estimate_merge_item_bytes(&specs[item.group_idx].ordered_files[item.page_idx]))
+        .collect();
+    let window = MergeWindow::new(estimates, workers);
     let window = &window;
     let flat_ref = &flat;
     let mut active: Option<ActiveStagedBuild> = None;
 
+    let run_worker_item = |flat_idx: usize| -> (u64, PdfTaskResult, u64) {
+        let item = &flat_ref[flat_idx];
+        let path = &specs[item.group_idx].ordered_files[item.page_idx];
+        let in_size = fs::metadata(fs_path(path)).map(|m| m.len()).unwrap_or(0);
+        let key = (item.group_idx, item.page_idx);
+        let res = run_safely(|| {
+            process_one_to_pdf_path_with_cache(
+                path,
+                config,
+                stage4_cache.map(|c| (c, key)),
+                stage4_cache.map(|c| c as &dyn MemEvictor),
+            )
+        })
+        .map_err(|e| format!("{:#}", e));
+        if let Some(ref pb) = pb {
+            pb.inc(1);
+        }
+        let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
+        (in_size, res, page_bytes)
+    };
+    let run_worker_item = &run_worker_item;
+
+    let mut consume_item = |flat_idx: usize, in_size: u64, res: PdfTaskResult| {
+        let item = &flat_ref[flat_idx];
+        let spec = &specs[item.group_idx];
+
+        if item.is_first_in_group {
+            let staged_pdf = staged_merge_pdf_path(staging_dir, 0, item.group_idx);
+            let staged_fs = fs_path(&staged_pdf);
+            let opened = match crate::pdf::PdfSink::create(&staged_fs) {
+                Ok(mut sink) => match sink.write_catalog() {
+                    Ok(()) => Ok(sink),
+                    Err(e) => {
+                        drop(sink);
+                        let _ = fs::remove_file(&staged_fs);
+                        Err(format!("{:#}", e))
+                    }
+                },
+                Err(e) => {
+                    let _ = fs::remove_file(&staged_fs);
+                    Err(format!("{:#}", e))
+                }
+            };
+            active = Some(match opened {
+                Ok(sink) => ActiveStagedBuild {
+                    staged_pdf,
+                    staged_fs,
+                    sink: Some(sink),
+                    pages_out: Vec::with_capacity(spec.ordered_files.len()),
+                    written: 0,
+                    failed: None,
+                },
+                Err(err) => ActiveStagedBuild {
+                    staged_pdf,
+                    staged_fs,
+                    sink: None,
+                    pages_out: Vec::new(),
+                    written: 0,
+                    failed: Some(err),
+                },
+            });
+        }
+
+        if let Some(ref mut act) = active {
+            if act.failed.is_none() {
+                match res {
+                    Ok((page, upscale)) => {
+                        if let Some(ref mut sink) = act.sink {
+                            match sink.write_page(&page, act.written) {
+                                Ok(wp) => {
+                                    let meta = page_meta_from_written(
+                                        &spec.ordered_files[item.page_idx],
+                                        in_size,
+                                        &page,
+                                        wp,
+                                        &act.staged_pdf,
+                                        config,
+                                        upscale,
+                                        None,
+                                    );
+                                    act.pages_out.push(MergePageOutcome::Ok(meta));
+                                    act.written += 1;
+                                }
+                                Err(e) => {
+                                    act.sink.take();
+                                    let _ = fs::remove_file(&act.staged_fs);
+                                    act.failed = Some(format!("{:#}", e));
+                                }
+                            }
+                        }
+                        drop(page);
+                    }
+                    Err(e) => {
+                        act.pages_out.push(MergePageOutcome::Err(e));
+                    }
+                }
+            }
+        }
+
+        if item.is_last_in_group {
+            if let Some(mut act) = active.take() {
+                let built = if let Some(err) = act.failed {
+                    fail_all_staged_group(spec, err)
+                } else if act.written == 0 {
+                    act.sink.take();
+                    let _ = fs::remove_file(&act.staged_fs);
+                    StagedPdfGroup {
+                        rel_name: spec.rel_name.clone(),
+                        final_path: spec.final_path.clone(),
+                        display_name: spec.display_name.clone(),
+                        staged_pdf_path: None,
+                        pdf_bytes: 0,
+                        pages: act.pages_out,
+                    }
+                } else {
+                    match act.sink.take().unwrap().finish(act.written) {
+                        Ok(pdf_bytes) => StagedPdfGroup {
+                            rel_name: spec.rel_name.clone(),
+                            final_path: spec.final_path.clone(),
+                            display_name: spec.display_name.clone(),
+                            staged_pdf_path: Some(act.staged_pdf),
+                            pdf_bytes,
+                            pages: act.pages_out,
+                        },
+                        Err(e) => {
+                            let _ = fs::remove_file(&act.staged_fs);
+                            fail_all_staged_group(spec, format!("{:#}", e))
+                        }
+                    }
+                };
+                groups_out[item.group_idx] = Some(built);
+            }
+        }
+    };
+
     let (tx, rx) = std::sync::mpsc::channel::<(usize, u64, PdfTaskResult, u64)>();
 
     std::thread::scope(|s| {
+        let mut spawned = 0usize;
         for _ in 0..workers {
             let tx = tx.clone();
-            s.spawn(move || {
-                while let Some(flat_idx) = window.claim() {
-                    let item = &flat_ref[flat_idx];
-                    let path = &specs[item.group_idx].ordered_files[item.page_idx];
-                    let in_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    let key = (item.group_idx, item.page_idx);
-                    let res = run_safely(|| {
-                        process_one_to_pdf_path_with_cache(
-                            path,
-                            config,
-                            stage4_cache.map(|c| (c, key)),
-                            stage4_cache.map(|c| c as &dyn MemEvictor),
-                        )
-                    })
-                    .map_err(|e| format!("{:#}", e));
-                    if let Some(ref pb) = pb {
-                        pb.inc(1);
-                    }
-                    let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
-                    window.add_buffered(page_bytes);
+            let spawn_res = std::thread::Builder::new().spawn_scoped(s, move || {
+                while let Some((flat_idx, reserved)) = window.claim() {
+                    let (in_size, res, page_bytes) = run_worker_item(flat_idx);
+                    window.settle(reserved, page_bytes);
                     let _ = tx.send((flat_idx, in_size, res, page_bytes));
                 }
             });
+            if spawn_res.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
         }
         drop(tx);
 
-        let mut pending: std::collections::BTreeMap<usize, (u64, PdfTaskResult, u64)> =
-            std::collections::BTreeMap::new();
-        let mut next_idx = 0usize;
-        for (flat_idx, in_size, res, page_bytes) in rx {
-            pending.insert(flat_idx, (in_size, res, page_bytes));
-            while let Some((in_size, res, freed_bytes)) = pending.remove(&next_idx) {
-                let item = &flat_ref[next_idx];
-                let spec = &specs[item.group_idx];
-
-                if item.is_first_in_group {
-                    let staged_pdf = staged_merge_pdf_path(staging_dir, 0, item.group_idx);
-                    let staged_fs = fs_path(&staged_pdf);
-                    let opened = match crate::pdf::PdfSink::create(&staged_fs) {
-                        Ok(mut sink) => match sink.write_catalog() {
-                            Ok(()) => Ok(sink),
-                            Err(e) => {
-                                drop(sink);
-                                let _ = fs::remove_file(&staged_fs);
-                                Err(format!("{:#}", e))
-                            }
-                        },
-                        Err(e) => {
-                            let _ = fs::remove_file(&staged_fs);
-                            Err(format!("{:#}", e))
-                        }
-                    };
-                    active = Some(match opened {
-                        Ok(sink) => ActiveStagedBuild {
-                            staged_pdf,
-                            staged_fs,
-                            sink: Some(sink),
-                            pages_out: Vec::with_capacity(spec.ordered_files.len()),
-                            written: 0,
-                            failed: None,
-                        },
-                        Err(err) => ActiveStagedBuild {
-                            staged_pdf,
-                            staged_fs,
-                            sink: None,
-                            pages_out: Vec::new(),
-                            written: 0,
-                            failed: Some(err),
-                        },
-                    });
+        if spawned == 0 {
+            while let Some((flat_idx, reserved)) = window.claim() {
+                let (in_size, res, page_bytes) = run_worker_item(flat_idx);
+                window.settle(reserved, page_bytes);
+                consume_item(flat_idx, in_size, res);
+                window.mark_written(flat_idx + 1, page_bytes);
+            }
+        } else {
+            let mut pending: std::collections::BTreeMap<usize, (u64, PdfTaskResult, u64)> =
+                std::collections::BTreeMap::new();
+            let mut next_idx = 0usize;
+            for (flat_idx, in_size, res, page_bytes) in rx {
+                pending.insert(flat_idx, (in_size, res, page_bytes));
+                while let Some((in_size, res, freed_bytes)) = pending.remove(&next_idx) {
+                    consume_item(next_idx, in_size, res);
+                    next_idx += 1;
+                    window.mark_written(next_idx, freed_bytes);
                 }
-
-                if let Some(ref mut act) = active {
-                    if act.failed.is_none() {
-                        match res {
-                            Ok((page, upscale)) => {
-                                if let Some(ref mut sink) = act.sink {
-                                    match sink.write_page(&page, act.written) {
-                                        Ok(wp) => {
-                                            let meta = page_meta_from_written(
-                                                &spec.ordered_files[item.page_idx],
-                                                in_size,
-                                                &page,
-                                                wp,
-                                                &act.staged_pdf,
-                                                config,
-                                                upscale,
-                                                None,
-                                            );
-                                            act.pages_out.push(MergePageOutcome::Ok(meta));
-                                            act.written += 1;
-                                        }
-                                        Err(e) => {
-                                            act.sink.take();
-                                            let _ = fs::remove_file(&act.staged_fs);
-                                            act.failed = Some(format!("{:#}", e));
-                                        }
-                                    }
-                                }
-                                drop(page);
-                            }
-                            Err(e) => {
-                                act.pages_out.push(MergePageOutcome::Err(e));
-                            }
-                        }
-                    }
-                }
-
-                if item.is_last_in_group {
-                    if let Some(mut act) = active.take() {
-                        let built = if let Some(err) = act.failed {
-                            fail_all_staged_group(spec, err)
-                        } else if act.written == 0 {
-                            act.sink.take();
-                            let _ = fs::remove_file(&act.staged_fs);
-                            StagedPdfGroup {
-                                rel_name: spec.rel_name.clone(),
-                                final_path: spec.final_path.clone(),
-                                display_name: spec.display_name.clone(),
-                                staged_pdf_path: None,
-                                pdf_bytes: 0,
-                                pages: act.pages_out,
-                            }
-                        } else {
-                            match act.sink.take().unwrap().finish(act.written) {
-                                Ok(pdf_bytes) => StagedPdfGroup {
-                                    rel_name: spec.rel_name.clone(),
-                                    final_path: spec.final_path.clone(),
-                                    display_name: spec.display_name.clone(),
-                                    staged_pdf_path: Some(act.staged_pdf),
-                                    pdf_bytes,
-                                    pages: act.pages_out,
-                                },
-                                Err(e) => {
-                                    let _ = fs::remove_file(&act.staged_fs);
-                                    fail_all_staged_group(spec, format!("{:#}", e))
-                                }
-                            }
-                        };
-                        groups_out[item.group_idx] = Some(built);
-                    }
-                }
-
-                next_idx += 1;
-                window.mark_written(next_idx, freed_bytes);
             }
         }
     });
@@ -7131,51 +7456,68 @@ fn rebuild_merge_candidate(
     } else {
         let workers = merge_chunk_workers(work.len(), base_config);
         set_avif_threads(work.len(), workers);
-        let window = MergeWindow::new(work.len(), workers);
+        let estimates: Vec<u64> = work
+            .iter()
+            .map(|w| match &base.groups[w.group_idx].pages[w.page_idx] {
+                MergePageOutcome::Ok(p) if p.out_bytes > 0 => p.out_bytes.max(64 * 1024),
+                _ => estimate_merge_item_bytes(&w.path),
+            })
+            .collect();
+        let window = MergeWindow::new(estimates, workers);
         let window = &window;
         let work_ref = &work;
+        let run_work_item = |w_idx: usize| -> (Option<PdfTaskResult>, u64) {
+            let w = &work_ref[w_idx];
+            if group_failed_ref[w.group_idx].load(Ordering::Relaxed) {
+                if let Some(ref pb) = pb {
+                    pb.inc(1);
+                }
+                return (None, 0);
+            }
+            let res = run_safely(|| {
+                if let (Some(cache), None) = (stage4_cache, w.cap) {
+                    if let Some(cached_page) = encode_pdf_page_from_cache(
+                        &w.cfg,
+                        w.prev_upscale,
+                        cache,
+                        (w.group_idx, w.page_idx),
+                    )? {
+                        return Ok(cached_page);
+                    }
+                }
+                process_one_to_pdf_path_with_cache(
+                    &w.path,
+                    &w.cfg,
+                    None,
+                    stage4_cache.map(|c| c as &dyn MemEvictor),
+                )
+            })
+            .map_err(|e| format!("{:#}", e));
+            if let Some(ref pb) = pb {
+                pb.inc(1);
+            }
+            let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
+            (Some(res), page_bytes)
+        };
+        let run_work_item = &run_work_item;
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<PdfTaskResult>, u64)>();
 
         std::thread::scope(|s| {
+            let mut spawned = 0usize;
             for _ in 0..workers {
                 let tx = tx.clone();
-                s.spawn(move || {
-                    while let Some(w_idx) = window.claim() {
-                        let w = &work_ref[w_idx];
-                        if group_failed_ref[w.group_idx].load(Ordering::Relaxed) {
-                            if let Some(ref pb) = pb {
-                                pb.inc(1);
-                            }
-                            let _ = tx.send((w_idx, None, 0));
-                            continue;
-                        }
-                        let res = run_safely(|| {
-                            if let (Some(cache), None) = (stage4_cache, w.cap) {
-                                if let Some(cached_page) = encode_pdf_page_from_cache(
-                                    &w.cfg,
-                                    w.prev_upscale,
-                                    cache,
-                                    (w.group_idx, w.page_idx),
-                                )? {
-                                    return Ok(cached_page);
-                                }
-                            }
-                            process_one_to_pdf_path_with_cache(
-                                &w.path,
-                                &w.cfg,
-                                None,
-                                stage4_cache.map(|c| c as &dyn MemEvictor),
-                            )
-                        })
-                        .map_err(|e| format!("{:#}", e));
-                        if let Some(ref pb) = pb {
-                            pb.inc(1);
-                        }
-                        let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
-                        window.add_buffered(page_bytes);
-                        let _ = tx.send((w_idx, Some(res), page_bytes));
+                let spawn_res = std::thread::Builder::new().spawn_scoped(s, move || {
+                    while let Some((w_idx, reserved)) = window.claim() {
+                        let (opt_res, page_bytes) = run_work_item(w_idx);
+                        window.settle(reserved, page_bytes);
+                        let _ = tx.send((w_idx, opt_res, page_bytes));
                     }
                 });
+                if spawn_res.is_ok() {
+                    spawned += 1;
+                } else {
+                    break;
+                }
             }
             drop(tx);
 
@@ -7185,23 +7527,41 @@ fn rebuild_merge_candidate(
                 next_flat += 1;
             }
 
-            let mut pending: std::collections::BTreeMap<usize, (Option<PdfTaskResult>, u64)> =
-                std::collections::BTreeMap::new();
-            let mut next_work = 0usize;
-            for (w_idx, opt_res, page_bytes) in rx {
-                pending.insert(w_idx, (opt_res, page_bytes));
-                while let Some((opt_res, freed_bytes)) = pending.remove(&next_work) {
-                    let w = &work_ref[next_work];
+            if spawned == 0 {
+                while let Some((w_idx, reserved)) = window.claim() {
+                    let (opt_res, page_bytes) = run_work_item(w_idx);
+                    window.settle(reserved, page_bytes);
+                    let w = &work_ref[w_idx];
                     debug_assert_eq!(w.flat_idx, next_flat);
                     let fresh = opt_res.map(|res| (res, w.cfg.clone(), w.cap));
                     apply_flat_item(&flat[next_flat], fresh);
-                    next_work += 1;
                     next_flat += 1;
-                    window.mark_written(next_work, freed_bytes);
+                    window.mark_written(w_idx + 1, page_bytes);
 
                     while next_flat < flat.len() && flat[next_flat].work.is_none() {
                         apply_flat_item(&flat[next_flat], None);
                         next_flat += 1;
+                    }
+                }
+            } else {
+                let mut pending: std::collections::BTreeMap<usize, (Option<PdfTaskResult>, u64)> =
+                    std::collections::BTreeMap::new();
+                let mut next_work = 0usize;
+                for (w_idx, opt_res, page_bytes) in rx {
+                    pending.insert(w_idx, (opt_res, page_bytes));
+                    while let Some((opt_res, freed_bytes)) = pending.remove(&next_work) {
+                        let w = &work_ref[next_work];
+                        debug_assert_eq!(w.flat_idx, next_flat);
+                        let fresh = opt_res.map(|res| (res, w.cfg.clone(), w.cap));
+                        apply_flat_item(&flat[next_flat], fresh);
+                        next_work += 1;
+                        next_flat += 1;
+                        window.mark_written(next_work, freed_bytes);
+
+                        while next_flat < flat.len() && flat[next_flat].work.is_none() {
+                            apply_flat_item(&flat[next_flat], None);
+                            next_flat += 1;
+                        }
                     }
                 }
             }
@@ -8013,11 +8373,12 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
             .replacen("{}", &total.to_string(), 1)
             .replacen("{}", &format_elapsed(start.elapsed()), 1)
     );
-    if !outcome.error_list.is_empty() {
+    let total_errors = outcome.error_list.len().saturating_add(outcome.reencode_errors);
+    if total_errors > 0 {
         eprintln!(
             "  {}",
             m.voyage_errors
-                .replacen("{}", &outcome.error_list.len().to_string(), 1)
+                .replacen("{}", &total_errors.to_string(), 1)
         );
     }
 
@@ -8061,13 +8422,25 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
     }
 
     if outcome.ok_pdfs > 0 {
+        let max_actual_side = outcome
+            .groups
+            .iter()
+            .filter(|g| g.staged_pdf_path.is_some())
+            .flat_map(|g| g.pages.iter())
+            .filter_map(|item| match item {
+                MergePageOutcome::Ok(p) if !p.is_vector_pdf => Some(p.long_side()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let summary_cap = verified_applied_cap(outcome.applied_cap, max_actual_side);
         for line in format_max_summary_lines(
             m,
             out_total,
             outcome.max_bytes,
             outcome.limit_met,
             outcome.applied_quality,
-            outcome.applied_cap,
+            summary_cap,
         ) {
             eprintln!("{}", line);
         }
@@ -10565,20 +10938,25 @@ mod max_tests {
     }
 
     #[test]
-    fn unknown_dims_ppm_reserves_post_decode_permit_instead_of_zero() {
-        let dir = TempTestDir::new("ppm_post_decode_permit");
-        let ppm_path = dir.path().join("tiny.ppm");
-        // P6 binary PPM 4x4: probe_dims returns None (!dims_known).
-        let mut ppm = b"P6\n4 4\n255\n".to_vec();
-        ppm.extend_from_slice(&[120u8; 4 * 4 * 3]);
-        assert!(probe_dims(&ppm).is_none(), "PPM must exercise !dims_known path");
-        fs::write(&ppm_path, &ppm).unwrap();
+    fn unknown_dims_tga_reserves_post_decode_permit_instead_of_zero() {
+        let dir = TempTestDir::new("tga_post_decode_permit");
+        let tga_path = dir.path().join("tiny.tga");
+        // TGA has no magic bytes, so probe_dims returns None (!dims_known).
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2;  // uncompressed true-color
+        tga[12] = 4; // width = 4
+        tga[14] = 4; // height = 4
+        tga[16] = 24;
+        tga[17] = 32;
+        tga.extend_from_slice(&[120u8; 4 * 4 * 3]);
+        assert!(probe_dims(&tga).is_none(), "TGA must exercise !dims_known path");
+        fs::write(&tga_path, &tga).unwrap();
 
         let mut cfg = config_default();
         cfg.format = ImageFormat::Jpeg;
-        let (raw, file_permit) = read_input(&ppm_path).unwrap();
+        let (raw, file_permit) = read_input(&tga_path).unwrap();
         let (mut decoded, _) =
-            run_pipeline_owned_with_evict(raw, &cfg, &ppm_path, None, None, file_permit, None)
+            run_pipeline_owned_with_evict(raw, &cfg, &tga_path, None, None, file_permit, None)
                 .unwrap();
         let expected_encode = encode_need_for(4, 4, ImageFormat::Jpeg);
         assert_eq!(
@@ -10908,6 +11286,230 @@ mod trim_tests {
         assert!(written.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn percent_size_with_trim_does_not_double_apply_on_jpeg_or_svg() {
+        // 1) JPEG 400x300 + --trim=0 --size 50% -> exactly 200x150 (not 100x75)
+        let rgb = image::RgbImage::from_pixel(400, 300, image::Rgb([40, 120, 200]));
+        let mut enc_cfg = config_default();
+        enc_cfg.format = ImageFormat::Jpeg;
+        enc_cfg.quality = 90;
+        let jpeg = crate::encode::encode_to_vec(&image::DynamicImage::ImageRgb8(rgb), &enc_cfg, None, None).unwrap();
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(0));
+        cfg.target_size = Some(Size::Percent(0.5));
+
+        let pf = preflight_with_orient(true, &cfg, false, (4000, 3000), None);
+        assert_eq!(pf.dct_n, None, "Size::Percent must disable JPEG DCT pre-downscale");
+
+        let (mut decoded, _) = run_pipeline(&jpeg, &cfg, None, None, None, None).unwrap();
+        assert_eq!(
+            (decoded.img.width(), decoded.img.height()),
+            (200, 150),
+            "JPEG 400x300 + --trim=0 --size 50% must yield 200x150, not 100x75"
+        );
+        decoded.release_permit();
+
+        // 2) SVG 100x100 + --trim=0 --size 200% -> exactly 200x200 (not 400x400)
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect x="0" y="0" width="100" height="100" fill="#ff3300"/></svg>"##;
+        let parsed = parse_svg(svg_bytes, None).unwrap();
+        let mut svg_cfg = config_default();
+        svg_cfg.format = ImageFormat::Png;
+        svg_cfg.trim = Some(TrimMargin::Px(0));
+        svg_cfg.target_size = Some(Size::Percent(2.0));
+
+        let svg_render = svg_render_dims((parsed.width, parsed.height), &svg_cfg);
+        assert_eq!(svg_render, ((100, 100), false), "SVG + --trim + Percent must render at native size");
+
+        let (mut decoded_svg, _) = run_pipeline(svg_bytes, &svg_cfg, None, Some(&parsed), Some(svg_render), None).unwrap();
+        assert_eq!(
+            (decoded_svg.img.width(), decoded_svg.img.height()),
+            (200, 200),
+            "SVG 100x100 + --trim=0 --size 200% must yield 200x200, not 400x400"
+        );
+        decoded_svg.release_permit();
+    }
+
+    #[test]
+    fn narrow_trimmed_strip_with_large_width_fails_cleanly_without_oom() {
+        // 32x1024 transparent canvas containing a 1x1024 vertical opaque strip.
+        // After --trim=0 -> 1x1024. Then --size w4096 requests 4096x4_194_304 (> 32768 px, ~64 GiB).
+        let mut rgba = RgbaImage::from_pixel(32, 1024, Rgba([0, 0, 0, 0]));
+        for y in 0..1024 {
+            rgba.put_pixel(16, y, Rgba([255, 255, 255, 255]));
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(0));
+        cfg.target_size = Some(Size::Width(4096));
+
+        let res = run_pipeline(&png, &cfg, None, None, None, None);
+        assert!(res.is_err(), "1x1024 trimmed strip resized to w4096 must return a clean error");
+        let err_msg = res.err().unwrap().to_string();
+        assert!(
+            err_msg.contains("32768") || err_msg.contains("limit") || err_msg.contains("MB"),
+            "unexpected error message: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn cli_trim_space_args_reject_bad_units_and_keep_existing_numeric_dir() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let parse_with = |raw_args: &[&str], existing_dir: Option<&str>| -> Result<(Cli, Config)> {
+            let norm = normalize_oneline_args_with_exists(
+                raw_args.iter().map(|s| s.to_string()).collect(),
+                |p| existing_dir.is_some_and(|e| e == p),
+            );
+            let matches = Cli::command().try_get_matches_from(norm)?;
+            let cli = Cli::from_arg_matches(&matches)?;
+            let mut cfg = config_default();
+            apply_cli_flags(&mut cfg, &cli, &matches)?;
+            Ok((cli, cfg))
+        };
+
+        assert!(
+            parse_with(&["seamaestro", "--trim", "5cm", "photo.png"], None).is_err(),
+            "--trim 5cm photo.png must fail explicitly"
+        );
+        assert!(
+            parse_with(&["seamaestro", "--trim", "2,5%", "photo.png"], None).is_err(),
+            "--trim 2,5% photo.png must fail explicitly"
+        );
+        assert!(
+            parse_with(&["seamaestro", "--trim", "-5", "photo.png"], None).is_err(),
+            "--trim -5 photo.png must fail explicitly"
+        );
+
+        let (cli, cfg) = parse_with(&["seamaestro", "--trim", "2024"], Some("2024"))
+            .expect("existing directory '2024' must stay in input paths with default 2% trim");
+        assert_eq!(cfg.trim, Some(TrimMargin::Percent(2.0)));
+        assert_eq!(cli.files, vec!["2024".to_string()]);
+    }
+
+    #[test]
+    fn merge_chunk_workers_caps_excessive_threads_and_merge_window_reserves_inflight() {
+        let mut cfg = config_default();
+        cfg.threads = 9999;
+        let w = merge_chunk_workers(10_000, &cfg);
+        assert!(w <= 64, "merge_chunk_workers must cap excessive --threads to <= 64 (got {w})");
+        assert!(w >= 1);
+
+        // Verify MergeWindow reserves estimates at claim() and wakes waiters on settle().
+        let win = MergeWindow::with_max_bytes(vec![80, 80, 80], 4, 100);
+        let (idx0, est0) = win.claim().unwrap();
+        assert_eq!((idx0, est0), (0, 80));
+        // Second item can still be claimed while committed (80) < max_bytes (100).
+        let (idx1, est1) = win.claim().unwrap();
+        assert_eq!((idx1, est1), (1, 80));
+        // Now committed = 160 >= 100, so claiming item 2 must block until settle reduces committed < 100.
+        let win_ref = &win;
+        let claimed2 = std::sync::atomic::AtomicBool::new(false);
+        let claimed2_ref = &claimed2;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let (idx2, _) = win_ref.claim().unwrap();
+                assert_eq!(idx2, 2);
+                claimed2_ref.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                !claimed2.load(Ordering::SeqCst),
+                "item 2 must wait while in-flight reserved bytes >= max_bytes"
+            );
+            // Settle item 0 and item 1 to much smaller actual sizes (10 + 10 = 20 < 100).
+            win.settle(est0, 10);
+            win.settle(est1, 10);
+        });
+        assert!(claimed2.load(Ordering::SeqCst), "item 2 must proceed once settle frees reserved bytes");
+    }
+
+    #[test]
+    fn verified_applied_cap_omits_cap_when_rollback_left_larger_frame() {
+        assert_eq!(verified_applied_cap(Some(1000), 1000), Some(1000));
+        assert_eq!(verified_applied_cap(Some(1000), 800), Some(1000));
+        assert_eq!(verified_applied_cap(Some(1000), 1600), None);
+        assert_eq!(verified_applied_cap(None, 800), None);
+    }
+
+    #[test]
+    fn strip_jpeg_metadata_shrinks_capacity_after_removing_large_segments() {
+        let rgb = image::RgbImage::from_pixel(16, 16, image::Rgb([100, 150, 200]));
+        let mut base = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut base, 85)
+            .encode_image(&rgb)
+            .unwrap();
+        // Inject two 60 KB COM (0xFE) segments right after SOI (0xFF 0xD8).
+        let mut bloated = Vec::with_capacity(base.len() + 130_000);
+        bloated.extend_from_slice(&base[..2]);
+        for _ in 0..2 {
+            let payload_len = 60_000usize;
+            let seg_len = (payload_len + 2) as u16;
+            bloated.push(0xFF);
+            bloated.push(0xFE);
+            bloated.extend_from_slice(&seg_len.to_be_bytes());
+            bloated.extend(std::iter::repeat_n(b'X', payload_len));
+        }
+        bloated.extend_from_slice(&base[2..]);
+
+        let stripped = strip_jpeg_metadata(&bloated).expect("valid JPEG must strip cleanly");
+        assert!(stripped.len() < 10_000);
+        assert!(
+            stripped.capacity() < bloated.len() / 2,
+            "capacity ({}) should shrink after removing >120 KB of metadata (orig {})",
+            stripped.capacity(),
+            bloated.len()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_resolves_windows_junctions_for_existing_and_planned_files() {
+        let root = std::env::temp_dir().join(format!(
+            "seamaestro_junc_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        let real_dir = root.join("real");
+        let junc_dir = root.join("junc");
+        fs::create_dir_all(&real_dir).unwrap();
+        let existing_real = real_dir.join("photo.jpg");
+        fs::write(&existing_real, b"data").unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status();
+
+        if status.is_ok_and(|s| s.success()) {
+            let existing_via_junc = junc_dir.join("photo.jpg");
+            assert!(
+                same_path(&existing_real, &existing_via_junc),
+                "existing file through junction must match real path"
+            );
+
+            let planned_real = real_dir.join("sub").join("out_q85.jpg");
+            let planned_via_junc = junc_dir.join("sub").join("out_q85.jpg");
+            assert!(
+                same_path(&planned_real, &planned_via_junc),
+                "planned non-existent output through junction must match real path"
+            );
+
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "rmdir", &junc_dir.to_string_lossy()])
+                .status();
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

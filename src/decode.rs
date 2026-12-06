@@ -61,6 +61,23 @@ impl MemPermit<'_> {
             self.budget.release(delta);
         }
     }
+
+    pub(crate) fn try_grow_to_with_evict(
+        &mut self,
+        new_need: u64,
+        evict_one: impl FnMut() -> bool,
+    ) -> bool {
+        if new_need <= self.need {
+            return true;
+        }
+        let add = new_need - self.need;
+        if self.budget.try_acquire_with_evict(add, evict_one) {
+            self.need = new_need;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for MemPermit<'_> {
@@ -229,6 +246,10 @@ pub(crate) fn budget_total() -> u64 {
     runtime_limits().budget
 }
 
+pub(crate) fn max_alloc() -> u64 {
+    runtime_limits().max_alloc
+}
+
 pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
     if looks_like_svg(raw) {
         return probe_svg_dims(raw);
@@ -300,6 +321,13 @@ pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
     }
     if raw.len() >= 6 && raw[0..4] == [0, 0, 1, 0] {
         return ico_dims(raw);
+    }
+    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(raw)).with_guessed_format() {
+        if let Ok((w, h)) = reader.into_dimensions() {
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
     }
     None
 }
@@ -1003,11 +1031,11 @@ pub(crate) fn decode_image(
             return Ok((img, icc, exif));
         }
     }
-    let is_tiff_ext = path.is_some_and(|p| {
+    let is_plain_tiff = path.is_some_and(|p| {
         p.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
-    });
-    if is_raw_bytes(raw) && !is_tiff_ext {
+    }) && !tiff_has_raw_tags(raw);
+    if is_raw_bytes(raw) && !is_plain_tiff {
         let raw_img = match path {
             Some(p) => decode_raw(p).ok().or_else(|| decode_raw_bytes(raw).ok()),
             None => decode_raw_bytes(raw).ok(),
@@ -1727,6 +1755,42 @@ pub(crate) fn decode_avif(
 
 // ── RAW helpers ───────────────────────────────────────────────
 
+/// Inspects IFD0 of a TIFF container for explicit RAW camera tags
+/// (`DNGVersion` 0xC612, `CFARepeatPatternDim` 0x828D, `CFAPattern` 0x828E).
+pub(crate) fn tiff_has_raw_tags(raw: &[u8]) -> bool {
+    if raw.len() < 8 {
+        return false;
+    }
+    let little = if raw.starts_with(b"II*\0") {
+        true
+    } else if raw.starts_with(b"MM\0*") {
+        false
+    } else {
+        return false;
+    };
+    let Some(ifd0) = read32(raw, 4, little).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(n) = read16(raw, ifd0, little).map(|v| v as usize) else {
+        return false;
+    };
+    for i in 0..n {
+        let Some(e) = ifd0.checked_add(2).and_then(|o| o.checked_add(i.saturating_mul(12))) else {
+            break;
+        };
+        if e.saturating_add(12) > raw.len() {
+            break;
+        }
+        let Some(tag) = read16(raw, e, little) else {
+            break;
+        };
+        if matches!(tag, 0xC612 | 0x828D | 0x828E) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_raw_bytes(raw: &[u8]) -> bool {
     if raw.len() >= 4 && (&raw[0..4] == b"II*\0" || &raw[0..4] == b"MM\0*") {
         return true;
@@ -2176,6 +2240,34 @@ mod tests {
             "at least one thread must take the release-and-reacquire path"
         );
         assert_eq!(budget.used(), 0, "all permits must be released after threads exit");
+    }
+
+    #[test]
+    fn probe_dims_recognises_binary_ppm_without_decoding_pixels() {
+        let mut ppm = b"P6\n16 12\n255\n".to_vec();
+        ppm.extend(vec![128u8; 16 * 12 * 3]);
+        assert_eq!(probe_dims(&ppm), Some((16, 12)));
+    }
+
+    #[test]
+    fn tiff_has_raw_tags_distinguishes_plain_tiff_from_dng_and_cfa() {
+        let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        let plain = crate::metadata::encode_tiff(4, 4, rgb.as_raw(), 3, None, None).unwrap();
+        assert!(!tiff_has_raw_tags(&plain), "plain RGB TIFF must not be flagged as RAW");
+
+        // Minimal little-endian TIFF with 1 IFD0 entry carrying a RAW tag.
+        for tag in [0xC612u16, 0x828Du16, 0x828Eu16] {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"II*\0");
+            raw.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+            raw.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+            raw.extend_from_slice(&tag.to_le_bytes());
+            raw.extend_from_slice(&1u16.to_le_bytes()); // BYTE
+            raw.extend_from_slice(&4u32.to_le_bytes()); // count
+            raw.extend_from_slice(&[1, 4, 0, 0]);       // inline value
+            raw.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+            assert!(tiff_has_raw_tags(&raw), "TIFF with IFD0 tag 0x{tag:04X} must be flagged as RAW");
+        }
     }
 }
 

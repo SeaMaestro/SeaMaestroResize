@@ -213,6 +213,17 @@ mod tests {
             assert!(has_trim, "[{code}] help_table is missing a trim row");
         }
     }
+
+    #[test]
+    fn every_language_documents_max_in_help_table() {
+        for code in ["en", "ru", "uk", "de", "es", "fr", "el", "fil"] {
+            let m = messages(Lang::from_code(code).expect("known language code"));
+            let has_max = m.help_table.iter().any(|row| {
+                matches!(row, HelpRow::Pair(k, v) if k.contains("max") && !v.trim().is_empty())
+            });
+            assert!(has_max, "[{code}] help_table is missing a max row");
+        }
+    }
 }
 
 pub const WEATHER_ICONS: [&str; 12] = [

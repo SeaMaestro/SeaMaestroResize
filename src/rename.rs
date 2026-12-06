@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::sync::{Mutex, OnceLock};
 
@@ -375,27 +376,11 @@ fn cut_format_default(config: &mut Config, format_named: bool) {
 fn names_format(tokens: &[String]) -> bool {
     for token in tokens {
         let mut parts = Vec::new();
-        if split_parts_rec(token, &mut parts) {
-            if parts.iter().any(|p| ImageFormat::from_str(p).is_some()) {
-                return true;
-            }
-            continue;
-        }
-        let mut remaining: &str = token;
-        loop {
-            if remaining.is_empty() {
-                break;
-            }
-            let Some((matched, rest)) = try_match_at_start(remaining) else {
-                break;
-            };
-            if ImageFormat::from_str(matched).is_some() {
-                return true;
-            }
-            if rest.len() == remaining.len() {
-                break;
-            }
-            remaining = rest;
+        let mut failed = HashSet::new();
+        if split_parts_rec(token, &mut parts, &mut failed)
+            && parts.iter().any(|p| ImageFormat::from_str(p).is_some())
+        {
+            return true;
         }
     }
     false
@@ -436,63 +421,105 @@ pub(crate) fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
     true
 }
 
-fn split_parts_rec<'a>(remaining: &'a str, out: &mut Vec<&'a str>) -> bool {
+fn split_parts_rec<'a>(
+    remaining: &'a str,
+    out: &mut Vec<&'a str>,
+    failed: &mut HashSet<usize>,
+) -> bool {
     if remaining.is_empty() {
         return true;
     }
+    if failed.contains(&remaining.len()) {
+        return false;
+    }
     if let Some(candidates) = max_match_candidates(remaining).or_else(|| trim_match_candidates(remaining)) {
         for (matched, rest) in candidates {
+            if rest.len() == remaining.len() {
+                continue;
+            }
             let len = out.len();
             out.push(matched);
-            if split_parts_rec(rest, out) {
+            if split_parts_rec(rest, out, failed) {
                 return true;
             }
             out.truncate(len);
         }
+        failed.insert(remaining.len());
         return false;
     }
     let Some((matched, rest)) = try_match_at_start(remaining) else {
+        failed.insert(remaining.len());
         return false;
     };
     if rest.len() == remaining.len() {
+        failed.insert(remaining.len());
         return false;
     }
     out.push(matched);
-    split_parts_rec(rest, out)
+    if split_parts_rec(rest, out, failed) {
+        true
+    } else {
+        out.pop();
+        failed.insert(remaining.len());
+        false
+    }
 }
 
 fn apply_parts(config: &mut Config, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
-    apply_parts_rec(config, token)
+    let mut failed = HashSet::new();
+    apply_parts_rec(config, token, &mut failed)
 }
 
-fn apply_parts_rec(config: &mut Config, remaining: &str) -> bool {
+fn apply_parts_rec(config: &mut Config, remaining: &str, failed: &mut HashSet<usize>) -> bool {
     if remaining.is_empty() {
         return true;
     }
+    if failed.contains(&remaining.len()) {
+        return false;
+    }
     if let Some(candidates) = max_match_candidates(remaining).or_else(|| trim_match_candidates(remaining)) {
         for (matched, rest) in candidates {
+            if rest.len() == remaining.len() {
+                continue;
+            }
             let mut branch = config.clone();
-            if try_apply_single(&mut branch, matched) && apply_parts_rec(&mut branch, rest) {
+            if try_apply_single(&mut branch, matched) && apply_parts_rec(&mut branch, rest, failed) {
                 *config = branch;
                 return true;
             }
         }
+        failed.insert(remaining.len());
         return false;
     }
     let Some((matched, rest)) = try_match_at_start(remaining) else {
+        failed.insert(remaining.len());
         return false;
     };
-    if let Some(l) = Lang::from_code(matched) {
-        config.lang = l;
-        return apply_parts_rec(config, rest);
-    }
-    if !try_apply_single(config, matched) {
+    if rest.len() == remaining.len() {
+        failed.insert(remaining.len());
         return false;
     }
-    apply_parts_rec(config, rest)
+    if let Some(l) = Lang::from_code(matched) {
+        config.lang = l;
+        if apply_parts_rec(config, rest, failed) {
+            return true;
+        }
+        failed.insert(remaining.len());
+        return false;
+    }
+    if !try_apply_single(config, matched) {
+        failed.insert(remaining.len());
+        return false;
+    }
+    if apply_parts_rec(config, rest, failed) {
+        true
+    } else {
+        failed.insert(remaining.len());
+        false
+    }
 }
 
 static Q_RE: OnceLock<Regex> = OnceLock::new();
@@ -1226,5 +1253,31 @@ mod tests {
         assert_eq!(Config::from_stem("SeaMaestro_trim9999").unwrap().trim, None);
         assert_eq!(Config::from_stem("SeaMaestro_trim200p").unwrap().trim, None);
         assert_eq!(Config::from_stem("SeaMaestro_trimabc").unwrap().trim, None);
+    }
+
+    #[test]
+    fn repeated_glued_max_tokens_with_trailing_junk_finish_linearly() {
+        let evil = format!("{}z", "max1mbw10".repeat(25));
+        let start = std::time::Instant::now();
+        let mut c = config();
+        assert!(!decompose_and_apply(&mut c, &evil));
+        assert!(!names_format(&[evil]));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "memoized backtracking must reject repeated glued tokens instantaneously"
+        );
+    }
+
+    #[test]
+    fn rejected_glued_token_does_not_override_cut_png_default() {
+        let stem = "SeaMaestroCut_trim20pngZ";
+        let mut c = Config::from_stem(stem).expect("stem parses with ignored token");
+        assert!(c.cut);
+        assert!(!names_format(&stem_tokens(stem)), "rejected token must not count as naming a format");
+        cut_format_default(&mut c, names_format(&stem_tokens(stem)));
+        assert!(
+            matches!(c.format, ImageFormat::Png),
+            "Cut build must keep default PNG when glued format token was rejected"
+        );
     }
 }
