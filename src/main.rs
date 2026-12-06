@@ -410,7 +410,7 @@ struct Cli {
     #[arg(long, value_name = "SIZE", help_heading = "RESIZE")]
     max: Option<String>,
     #[arg(long, default_value_t = 300, help_heading = "PRINT",
-          help = "DPI written into the file when a print size in cm is used: w20cm, h10cm (default 300)")]
+          help = "DPI written into the file when a print size in cm/mm is used: w20cm, w200mm, h10cm (default 300)")]
     dpi: u32,
     #[arg(long, default_value_t = 85, help_heading = "RESIZE")]
     quality: u8,
@@ -557,7 +557,7 @@ pub(crate) fn resolve_print(config: &mut Config) -> Result<()> {
 fn is_size_token(part: &str) -> bool {
     let t = part.to_lowercase();
     if let Some(rest) = t.strip_prefix('w').or_else(|| t.strip_prefix('h')) {
-        if let Some(num) = rest.strip_suffix("cm") {
+        if let Some(num) = rest.strip_suffix("cm").or_else(|| rest.strip_suffix("mm")) {
             return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.');
         }
         return rest.parse::<u32>().map(|v| v > 0).unwrap_or(false);
@@ -617,10 +617,11 @@ fn apply_size_spec(config: &mut Config, spec: &str) -> Result<bool> {
     let mut applied = false;
     for part in parts {
         let lower = part.to_lowercase();
-        if lower.starts_with('w') && lower.ends_with("cm") && scratch.print_w_cm.is_some() {
+        let is_print_unit = lower.ends_with("cm") || lower.ends_with("mm");
+        if lower.starts_with('w') && is_print_unit && scratch.print_w_cm.is_some() {
             return Ok(false);
         }
-        if lower.starts_with('h') && lower.ends_with("cm") && scratch.print_h_cm.is_some() {
+        if lower.starts_with('h') && is_print_unit && scratch.print_h_cm.is_some() {
             return Ok(false);
         }
         let before = scratch.target_size.clone();
@@ -9691,6 +9692,67 @@ mod print_tests {
         resolve_print(&mut c).unwrap();
         assert!(matches!(c.target_size, Some(Size::Width(1181))));
     }
+
+    #[test]
+    fn size_argument_supports_mm_symmetry_mixed_units_and_rejects_bad_mm() {
+        // 35x45 mm passport photo @ 300 DPI -> 413x531 px
+        let mut c = config_default();
+        c.dpi = 300;
+        assert!(apply_size_spec(&mut c, "w35mm_h45mm").unwrap());
+        assert_eq!(c.print_w_cm, Some(3.5));
+        assert_eq!(c.print_h_cm, Some(4.5));
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Dimensions(413, 531))));
+
+        // Mixed mm and cm
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w200mm_h10cm").unwrap());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+        resolve_print(&mut c).unwrap();
+        assert!(matches!(c.target_size, Some(Size::Dimensions(2362, 1181))));
+
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w20cm_h100mm").unwrap());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+
+        // Glued mm, fractional mm, A4 mm
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w200mmh100mm").unwrap());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w210mm_h297mm").unwrap());
+        assert_eq!(c.print_w_cm, Some(21.0));
+        assert_eq!(c.print_h_cm, Some(29.7));
+
+        let mut c = config_default();
+        assert!(apply_size_spec(&mut c, "w35.5mm").unwrap());
+        assert_eq!(c.print_w_cm, Some(3.55));
+
+        // Single 'm', duplicates, out-of-range, and mixing with pixels must be rejected
+        let mut c = config_default();
+        assert!(!apply_size_spec(&mut c, "w200m").unwrap());
+        assert!(!apply_size_spec(&mut c, "w200mm_w300mm").unwrap());
+        assert!(!apply_size_spec(&mut c, "w20cm_w300mm").unwrap());
+        assert!(!apply_size_spec(&mut c, "h100mm_h200mm").unwrap());
+        assert!(!apply_size_spec(&mut c, "w0.5mm").unwrap());
+        assert!(!apply_size_spec(&mut c, "w10001mm").unwrap());
+        assert!(apply_size_spec(&mut c, "w200mm_800").is_err());
+        assert!(apply_size_spec(&mut c, "w800_h100mm").is_err());
+    }
+
+    #[test]
+    fn max_with_print_mm_size_is_rejected_with_err_max_with_print() {
+        let mut c = config_default();
+        c.max_bytes = Some(max_size::parse_max_size("10MB").unwrap());
+        assert!(apply_size_spec(&mut c, "w200mm").unwrap());
+        resolve_print(&mut c).unwrap();
+        let err = validate_max_config(&c).expect_err("--max 10MB --size w200mm must fail");
+        assert_eq!(err.to_string(), msg().err_max_with_print);
+    }
 }
 
 #[cfg(test)]
@@ -11820,6 +11882,14 @@ mod trim_tests {
         assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
         assert_eq!(files, vec!["photo.png"]);
 
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "1cm", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Cm(1.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "0cm", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Px(0)));
+        assert_eq!(files, vec!["photo.png"]);
+
         // Equals and glued forms.
         let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim=20", "photo.png"]).unwrap();
         assert_eq!(c.trim, Some(TrimMargin::Px(20)));
@@ -11837,6 +11907,14 @@ mod trim_tests {
         assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
         assert_eq!(files, vec!["photo.png"]);
 
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim=0.5cm", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Cm(0.5)));
+        assert_eq!(files, vec!["photo.png"]);
+
+        let (c, files) = parse_cli(config_default(), &["SeaMaestro.exe", "--trim1cm", "photo.png"]).unwrap();
+        assert_eq!(c.trim, Some(TrimMargin::Cm(1.0)));
+        assert_eq!(files, vec!["photo.png"]);
+
         // CLI overrides EXE stem.
         let exe_cfg = Config::from_stem("SeaMaestro_trim20").unwrap();
         let (overridden, _) = parse_cli(exe_cfg.clone(), &["SeaMaestro_trim20.exe", "--trim", "photo.png"]).unwrap();
@@ -11847,6 +11925,7 @@ mod trim_tests {
         // Invalid values error cleanly.
         assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "-5", "photo.png"]).is_err());
         assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "99999", "photo.png"]).is_err());
+        assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim", "51cm", "photo.png"]).is_err());
         assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trim=abc", "photo.png"]).is_err());
         assert!(parse_cli(config_default(), &["SeaMaestro.exe", "--trimabc", "photo.png"]).is_err());
     }
@@ -11869,6 +11948,12 @@ mod trim_tests {
 
         c.trim = Some(TrimMargin::Mm(5.0));
         assert_eq!(build_suffix_with(&c, None, 85), "_trim5mm");
+
+        c.trim = Some(TrimMargin::Cm(1.0));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim1cm");
+
+        c.trim = Some(TrimMargin::Cm(0.5));
+        assert_eq!(build_suffix_with(&c, None, 85), "_trim0.5cm");
 
         c.cut = true;
         c.trim = Some(TrimMargin::Percent(2.0));
@@ -12171,9 +12256,18 @@ mod trim_tests {
             Ok((cli, cfg))
         };
 
+        let (cli_cm, cfg_cm) = parse_with(&["seamaestro", "--trim", "5cm", "photo.png"], None)
+            .expect("--trim 5cm photo.png must parse cleanly as 5 cm margin");
+        assert_eq!(cfg_cm.trim, Some(TrimMargin::Cm(5.0)));
+        assert_eq!(cli_cm.files, vec!["photo.png".to_string()]);
+
         assert!(
-            parse_with(&["seamaestro", "--trim", "5cm", "photo.png"], None).is_err(),
-            "--trim 5cm photo.png must fail explicitly"
+            parse_with(&["seamaestro", "--trim", "5in", "photo.png"], None).is_err(),
+            "--trim 5in photo.png must fail explicitly"
+        );
+        assert!(
+            parse_with(&["seamaestro", "--trim", "10pt", "photo.png"], None).is_err(),
+            "--trim 10pt photo.png must fail explicitly"
         );
         assert!(
             parse_with(&["seamaestro", "--trim", "2,5%", "photo.png"], None).is_err(),
@@ -12348,6 +12442,40 @@ mod trim_tests {
         assert!(upscale.is_some(), "subject was upscaled from 200x100 to 2244x1122");
 
         // Exact 59 px transparent margins on all 4 sides.
+        assert_eq!(out.get_pixel(58, out.height() / 2).0[3], 0);
+        assert_eq!(out.get_pixel(59, out.height() / 2).0[3], 255);
+        assert_eq!(out.get_pixel(out.width() - 59, out.height() / 2).0[3], 0);
+        assert_eq!(out.get_pixel(out.width() - 60, out.height() / 2).0[3], 255);
+        assert_eq!(out.get_pixel(out.width() / 2, 58).0[3], 0);
+        assert_eq!(out.get_pixel(out.width() / 2, 59).0[3], 255);
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() - 59).0[3], 0);
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() - 60).0[3], 255);
+        decoded.release_permit();
+    }
+
+    #[test]
+    fn trim_0_5cm_with_print_w200mm_dpi300_exact_width_and_margins() {
+        let mut rgba = RgbaImage::from_pixel(500, 400, Rgba([0, 0, 0, 0]));
+        for y in 120..220 {
+            for x in 100..300 {
+                rgba.put_pixel(x, y, Rgba([30, 120, 210, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let (mut cfg, _) = parse_cli(
+            config_default(),
+            &["SeaMaestro.exe", "--trim", "0.5cm", "--dpi", "300", "--format", "png", "in.png"],
+        )
+        .unwrap();
+        assert_eq!(cfg.trim, Some(TrimMargin::Cm(0.5)));
+        assert!(apply_size_spec(&mut cfg, "w200mm").unwrap());
+        resolve_print(&mut cfg).unwrap();
+
+        let (mut decoded, _) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        let out = decoded.img.as_rgba8().expect("stays Rgba8");
+        assert_eq!(out.width(), 2362);
+        assert_eq!(out.height(), 1122 + 2 * 59);
         assert_eq!(out.get_pixel(58, out.height() / 2).0[3], 0);
         assert_eq!(out.get_pixel(59, out.height() / 2).0[3], 255);
         assert_eq!(out.get_pixel(out.width() - 59, out.height() / 2).0[3], 0);

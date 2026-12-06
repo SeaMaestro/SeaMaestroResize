@@ -62,6 +62,13 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
             }
             return false;
         }
+        if let Some(num) = rest.strip_suffix("mm") {
+            if let Some(cm) = parse_mm_to_cm(num) {
+                config.print_w_cm = Some(cm);
+                return true;
+            }
+            return false;
+        }
         if let Ok(w) = rest.parse::<u32>() {
             if w > 0 {
                 config.target_size = Some(match config.target_size.take() {
@@ -76,6 +83,13 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
     if let Some(rest) = t.strip_prefix('h') {
         if let Some(num) = rest.strip_suffix("cm") {
             if let Some(cm) = parse_cm(num) {
+                config.print_h_cm = Some(cm);
+                return true;
+            }
+            return false;
+        }
+        if let Some(num) = rest.strip_suffix("mm") {
+            if let Some(cm) = parse_mm_to_cm(num) {
                 config.print_h_cm = Some(cm);
                 return true;
             }
@@ -398,8 +412,10 @@ fn names_format(tokens: &[String]) -> bool {
 
 pub(crate) const MIN_PRINT_CM: f64 = 0.1;
 pub(crate) const MAX_PRINT_CM: f64 = 1000.0;
+pub(crate) const MIN_PRINT_MM: f64 = MIN_PRINT_CM * 10.0;
+pub(crate) const MAX_PRINT_MM: f64 = MAX_PRINT_CM * 10.0;
 
-pub(crate) fn parse_cm(num: &str) -> Option<f64> {
+fn parse_print_decimal(num: &str) -> Option<f64> {
     let mut parts = num.split('.');
     let int = parts.next()?;
     let frac = parts.next();
@@ -414,12 +430,17 @@ pub(crate) fn parse_cm(num: &str) -> Option<f64> {
             return None;
         }
     }
-    let v: f64 = num.parse().ok()?;
-    if (MIN_PRINT_CM..=MAX_PRINT_CM).contains(&v) {
-        Some(v)
-    } else {
-        None
-    }
+    num.parse().ok()
+}
+
+pub(crate) fn parse_cm(num: &str) -> Option<f64> {
+    let v = parse_print_decimal(num)?;
+    (MIN_PRINT_CM..=MAX_PRINT_CM).contains(&v).then_some(v)
+}
+
+pub(crate) fn parse_mm_to_cm(num: &str) -> Option<f64> {
+    let mm = parse_print_decimal(num)?;
+    (MIN_PRINT_MM..=MAX_PRINT_MM).contains(&mm).then_some(mm / 10.0)
 }
 
 pub(crate) fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
@@ -522,7 +543,7 @@ static DIMS_RE: OnceLock<Regex> = OnceLock::new();
 static BARE_RE: OnceLock<Regex> = OnceLock::new();
 
 fn get_cm_re() -> &'static Regex {
-    CM_RE.get_or_init(|| Regex::new(r"(?i)^[wh]\d{1,5}(?:\.\d{1,3})?cm").unwrap())
+    CM_RE.get_or_init(|| Regex::new(r"(?i)^[wh]\d{1,5}(?:\.\d{1,3})?(?:cm|mm)").unwrap())
 }
 fn get_q_re() -> &'static Regex {
     Q_RE.get_or_init(|| Regex::new(r"(?i)^q(\d{1,3})").unwrap())
@@ -539,7 +560,7 @@ fn trim_match_candidates(s: &str) -> Option<Vec<(&str, &str)>> {
     let num_end = m.end();
     let after = &s[num_end..];
     let after_lower = after.to_ascii_lowercase();
-    let mut out = Vec::with_capacity(2);
+    let mut out = Vec::with_capacity(3);
 
     let mut push_valid = |end: usize| {
         let matched = &s[..end];
@@ -551,7 +572,10 @@ fn trim_match_candidates(s: &str) -> Option<Vec<(&str, &str)>> {
     if after_lower.starts_with("pct") {
         push_valid(num_end + 3);
         push_valid(num_end);
-    } else if after_lower.starts_with("px") || after_lower.starts_with("mm") {
+    } else if after_lower.starts_with("px")
+        || after_lower.starts_with("mm")
+        || after_lower.starts_with("cm")
+    {
         push_valid(num_end + 2);
         push_valid(num_end);
     } else if after.starts_with('%') {
@@ -573,6 +597,13 @@ fn trim_match_candidates(s: &str) -> Option<Vec<(&str, &str)>> {
         }
     } else {
         push_valid(num_end);
+    }
+
+    // Fallback to bare `trim` (default 2%) when the digits after `trim` start a WxH
+    // dimension token (e.g. `cuttrim1000x1000bgwhite` -> `cut` + `trim` + `1000x1000` + `bgwhite`),
+    // while still rejecting out-of-range trim margins like `trim9999` or `trim200p`.
+    if get_dims_re().is_match(&s[4..]) {
+        out.push((&s[..4], &s[4..]));
     }
 
     Some(out)
@@ -682,7 +713,9 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
     }
 
     if let Some(candidates) = trim_match_candidates(s) {
-        return candidates.into_iter().next();
+        return candidates
+            .into_iter()
+            .find(|(_, rest)| rest.is_empty() || !rest.starts_with(['x', 'X']));
     }
 
     if let Some(cap) = get_l_re().captures(s) {
@@ -1270,5 +1303,137 @@ mod tests {
                 "Cut build must keep default PNG when glued format token in {stem} was rejected"
             );
         }
+    }
+
+    #[test]
+    fn glued_cut_trim_and_cm_mm_exe_names_parse_cleanly() {
+        use crate::trim::TrimMargin;
+
+        // SeaMaestroCuttrim1000x1000bgwhite -> cut + trim 2% + 1000x1000 + bgwhite + Cut PNG default
+        let stem = "SeaMaestroCuttrim1000x1000bgwhite";
+        let mut c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty(), "{stem} must not have unknown tokens");
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert!(matches!(c.target_size, Some(Size::Dimensions(1000, 1000))));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+        assert!(!names_format(&stem_tokens(stem)));
+        cut_format_default(&mut c, false);
+        assert!(matches!(c.format, ImageFormat::Png));
+
+        // SeaMaestroCuttrim1000x1000bgwhitejpg -> explicit JPEG survives
+        let stem = "SeaMaestroCuttrim1000x1000bgwhitejpg";
+        let mut c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert!(matches!(c.target_size, Some(Size::Dimensions(1000, 1000))));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+        assert!(names_format(&stem_tokens(stem)));
+        cut_format_default(&mut c, true);
+        assert!(matches!(c.format, ImageFormat::Jpeg));
+
+        // Explicit unit margins before 1000x1000 or print sizes
+        let stem = "SeaMaestroCuttrim20px1000x1000bgwhite";
+        let mut c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert!(matches!(c.target_size, Some(Size::Dimensions(1000, 1000))));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+        assert!(!names_format(&stem_tokens(stem)));
+        cut_format_default(&mut c, false);
+        assert!(matches!(c.format, ImageFormat::Png));
+
+        let stem = "SeaMaestroCuttrim5p1000x1000bgwhite";
+        let c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Percent(5.0)));
+        assert!(matches!(c.target_size, Some(Size::Dimensions(1000, 1000))));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+
+        let stem = "SeaMaestroCuttrim5mmw20cmbgwhite";
+        let c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+
+        let stem = "SeaMaestroCuttrim1cmw200mmh100mmbgwhite";
+        let c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Cm(1.0)));
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+        assert!(matches!(c.target_size, Some(Size::Dimensions(2362, 1181))));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+
+        let stem = "SeaMaestroCuttrimw200mmh100mmbgwhite";
+        let c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Percent(2.0)));
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert_eq!(c.print_h_cm, Some(10.0));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+
+        let stem = "SeaMaestroCuttrim0w800bgwhite";
+        let c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Px(0)));
+        assert!(matches!(c.target_size, Some(Size::Width(800))));
+        assert_eq!(c.bg_color.as_deref(), Some("white"));
+
+        // No collisions with merge/mono/max
+        let c = Config::from_stem("SeaMaestro_w200mmmerge").unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert!(c.merge);
+
+        let c = Config::from_stem("SeaMaestro_trim5mmmerge").unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert_eq!(c.trim, Some(TrimMargin::Mm(5.0)));
+        assert!(c.merge);
+
+        let c = Config::from_stem("SeaMaestro_trim5merge").unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert_eq!(c.trim, Some(TrimMargin::Px(5)));
+        assert!(c.merge);
+
+        let c = Config::from_stem("SeaMaestro_w200mmmono").unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert_eq!(c.print_w_cm, Some(20.0));
+        assert!(c.grayscale);
+
+        // Regression: SeaMaestroCut_trim20png -> Px(20) + Png (not 2% + size 20)
+        let stem = "SeaMaestroCut_trim20png";
+        let c = Config::from_stem(stem).unwrap();
+        assert!(ignored_tokens().is_empty());
+        assert!(c.cut);
+        assert_eq!(c.trim, Some(TrimMargin::Px(20)));
+        assert!(c.target_size.is_none());
+        assert!(matches!(c.format, ImageFormat::Png));
+        assert!(names_format(&stem_tokens(stem)));
+
+        // cm in trim EXE tokens and mm in print EXE tokens
+        assert_eq!(Config::from_stem("SeaMaestro_trim1cm").unwrap().trim, Some(TrimMargin::Cm(1.0)));
+        assert_eq!(Config::from_stem("SeaMaestro_trim0.5cm").unwrap().trim, Some(TrimMargin::Cm(0.5)));
+        assert_eq!(Config::from_stem("SeaMaestro_trim0cm").unwrap().trim, Some(TrimMargin::Px(0)));
+        assert_eq!(Config::from_stem("SeaMaestro_trim51cm").unwrap().trim, None);
+
+        let c = Config::from_stem("SeaMaestro_w35.5mm").unwrap();
+        assert_eq!(c.print_w_cm, Some(3.55));
+        assert!(Config::from_stem("SeaMaestro_w200m").unwrap().print_w_cm.is_none());
+
+        // Memoization stays linear on repeated glued trim tokens with trailing junk
+        let evil = format!("{}z", "trim1000x1000".repeat(25));
+        let start = std::time::Instant::now();
+        let mut c = config();
+        assert!(!decompose_and_apply(&mut c, &evil));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
     }
 }

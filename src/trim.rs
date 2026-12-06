@@ -13,6 +13,7 @@ pub(crate) const DEFAULT_PERCENT: f64 = 2.0;
 pub(crate) const MAX_TRIM_PX: u32 = 5000;
 pub(crate) const MAX_TRIM_PCT: f64 = 100.0;
 pub(crate) const MAX_TRIM_MM: f64 = 500.0;
+pub(crate) const MAX_TRIM_CM: f64 = 50.0;
 pub(crate) const MAX_CANVAS_DIM: u32 = 32768;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +21,7 @@ pub(crate) enum TrimMargin {
     Px(u32),
     Percent(f64),
     Mm(f64),
+    Cm(f64),
 }
 
 impl Default for TrimMargin {
@@ -39,6 +41,7 @@ impl TrimMargin {
             Self::Percent(_) if self.is_default() => "trim".to_string(),
             Self::Percent(p) => format!("trim{}p", crate::util::fmt_num3(p)),
             Self::Mm(mm) => format!("trim{}mm", crate::util::fmt_num3(mm)),
+            Self::Cm(cm) => format!("trim{}cm", crate::util::fmt_num3(cm)),
         }
     }
 
@@ -47,6 +50,7 @@ impl TrimMargin {
             Self::Px(px) => format!("{px} px"),
             Self::Percent(p) => format!("{}%", crate::util::fmt_num3(p)),
             Self::Mm(mm) => format!("{} mm", crate::util::fmt_num3(mm)),
+            Self::Cm(cm) => format!("{} cm", crate::util::fmt_num3(cm)),
         }
     }
 
@@ -60,6 +64,10 @@ impl TrimMargin {
             Self::Mm(mm) => {
                 let d = dpi.max(1) as f64;
                 (((mm / 25.4) * d).round().max(0.0)) as u32
+            }
+            Self::Cm(cm) => {
+                let d = dpi.max(1) as f64;
+                (((cm / 2.54) * d).round().max(0.0)) as u32
             }
         }
     }
@@ -129,6 +137,17 @@ pub(crate) fn parse_trim_margin(raw: &str) -> Result<TrimMargin> {
             }
             Ok(TrimMargin::Mm(mm))
         }
+        "cm" => {
+            let cm: f64 = num_str.parse().map_err(|_| trim_invalid_err(raw))?;
+            if !cm.is_finite() || !(0.0..=MAX_TRIM_CM).contains(&cm) {
+                return Err(trim_invalid_err(raw));
+            }
+            if cm == 0.0 {
+                Ok(TrimMargin::Px(0))
+            } else {
+                Ok(TrimMargin::Cm(cm))
+            }
+        }
         _ => bail!("{}", crate::msg().err_trim_invalid.replacen("{}", raw, 1)),
     }
 }
@@ -159,7 +178,7 @@ fn valid_decimal_or_comma_digits(num: &str) -> bool {
 
 /// Returns `true` when the CLI argument immediately following a bare `--trim`
 /// looks like a numeric margin attempt (valid, out-of-range, mistyped unit like
-/// `5cm`, or decimal comma like `2,5%`) rather than an input file/folder path
+/// `5in`, or decimal comma like `2,5%`) rather than an input file/folder path
 /// or another flag.
 ///
 /// Rejects flags (`--format`, `-o`), paths with separators (`dir/20.png`,
@@ -657,6 +676,7 @@ fn resolve_fixed_pad_px(margin: TrimMargin, dpi: u32, pad_scale: Option<f64>) ->
     let base = match margin {
         TrimMargin::Px(px) => px as f64,
         TrimMargin::Mm(mm) => (mm / 25.4) * (dpi.max(1) as f64),
+        TrimMargin::Cm(cm) => (cm / 2.54) * (dpi.max(1) as f64),
         TrimMargin::Percent(_) => return None,
     };
     let scaled = match pad_scale {
@@ -1690,16 +1710,26 @@ mod tests {
         assert_eq!(parse_trim_margin("500mm").unwrap(), TrimMargin::Mm(500.0));
         assert_eq!(parse_trim_margin("0mm").unwrap(), TrimMargin::Mm(0.0));
 
+        assert_eq!(parse_trim_margin("1cm").unwrap(), TrimMargin::Cm(1.0));
+        assert_eq!(parse_trim_margin("0.5cm").unwrap(), TrimMargin::Cm(0.5));
+        assert_eq!(parse_trim_margin("5CM").unwrap(), TrimMargin::Cm(5.0));
+        assert_eq!(parse_trim_margin("50cm").unwrap(), TrimMargin::Cm(50.0));
+        assert_eq!(parse_trim_margin("0cm").unwrap(), TrimMargin::Px(0));
+
         assert_eq!(TrimMargin::Px(0).suffix_token(), "trim0");
         assert_eq!(TrimMargin::Px(20).suffix_token(), "trim20");
         assert_eq!(TrimMargin::Percent(5.0).suffix_token(), "trim5p");
         assert_eq!(TrimMargin::Percent(2.5).suffix_token(), "trim2.5p");
         assert_eq!(TrimMargin::Mm(5.0).suffix_token(), "trim5mm");
+        assert_eq!(TrimMargin::Cm(1.0).suffix_token(), "trim1cm");
+        assert_eq!(TrimMargin::Cm(0.5).suffix_token(), "trim0.5cm");
 
         assert_eq!(TrimMargin::Px(0).format_banner(), "0 px");
         assert_eq!(TrimMargin::Px(20).format_banner(), "20 px");
         assert_eq!(TrimMargin::Percent(2.5).format_banner(), "2.5%");
         assert_eq!(TrimMargin::Mm(5.0).format_banner(), "5 mm");
+        assert_eq!(TrimMargin::Cm(1.0).format_banner(), "1 cm");
+        assert_eq!(TrimMargin::Cm(0.5).format_banner(), "0.5 cm");
     }
 
     #[test]
@@ -1710,6 +1740,7 @@ mod tests {
             "-1",
             "-5%",
             "-5mm",
+            "-1cm",
             "+5",
             "5001",
             "5001px",
@@ -1720,6 +1751,8 @@ mod tests {
             "150p",
             "500.1mm",
             "999mm",
+            "50.1cm",
+            "51cm",
             "NaN",
             "nan%",
             "inf%",
@@ -1727,7 +1760,7 @@ mod tests {
             ".5%",
             "5.%",
             "1.2.3%",
-            "5cm",
+            "5in",
             "5pt",
             "photo.png",
             "abc",
@@ -1744,6 +1777,12 @@ mod tests {
         assert_eq!(TrimMargin::Mm(5.0).resolve_pad_px(100, 200, 150), 30);
         // 2.5mm @ 300 DPI = 29.527 -> 30 px
         assert_eq!(TrimMargin::Mm(2.5).resolve_pad_px(100, 200, 300), 30);
+        // 0.5cm @ 300 DPI = (0.5 / 2.54) * 300 = 59.055 -> 59 px
+        assert_eq!(TrimMargin::Cm(0.5).resolve_pad_px(100, 200, 300), 59);
+        // 1cm @ 300 DPI = (1.0 / 2.54) * 300 = 118.11 -> 118 px
+        assert_eq!(TrimMargin::Cm(1.0).resolve_pad_px(100, 200, 300), 118);
+        // 0.5cm @ 150 DPI = 29.527 -> 30 px
+        assert_eq!(TrimMargin::Cm(0.5).resolve_pad_px(100, 200, 150), 30);
         // 2% of long side 500 = 10 px
         assert_eq!(TrimMargin::Percent(2.0).resolve_pad_px(200, 500, 300), 10);
         // 2.5% of long side 400 = 10 px
@@ -1753,8 +1792,8 @@ mod tests {
     #[test]
     fn cli_trim_value_distinguishes_margins_from_paths() {
         for val in [
-            "0", "20", "20px", "5%", "5pct", "5p", "2.5%", "5mm",
-            "-5", "99999", "200%", "2.5px", "5cm", "2,5%", "10pt",
+            "0", "20", "20px", "5%", "5pct", "5p", "2.5%", "5mm", "1cm", "0.5cm", "5cm",
+            "-5", "99999", "200%", "2.5px", "5in", "2,5%", "10pt",
         ] {
             assert!(is_cli_trim_value(val), "must recognize {val:?} as CLI trim value");
         }
@@ -1948,6 +1987,18 @@ mod tests {
         assert_eq!(p_w.inner_h, 1122);
         assert_eq!(p_w.out_h, 1122 + 2 * 59);
         assert_eq!((p_w.dst_x, p_w.dst_y), (59, 59));
+
+        // 1b) Equivalent w200mm (2362 px) + 0.5cm @ 300 DPI (59 px) gives identical plan.
+        let p_w_cm = plan_trim_fit(
+            200,
+            100,
+            &crate::Size::Width(2362),
+            TrimMargin::Cm(0.5),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_w_cm, p_w);
 
         // 2) 500x500 + 20px on 300x100 subject -> contain 460x153 centered.
         let p_dim = plan_trim_fit(

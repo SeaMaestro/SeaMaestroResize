@@ -12,21 +12,25 @@ steps down lossy quality to a format-specific floor (unless `--quality` was
 locked), then uniformly caps the long edge down to 500 px if needed, reusing
 unchanged PDFs and page streams without redundant re-encoding. Cannot be
 combined with `--cut` (use `--nocut` / `nocut` in `SeaMaestroCut.exe`), print
-sizes in `cm`, PDF `--lossless` / `--quality 100`, or `stdin` pipe input.
+sizes in `cm`/`mm`, PDF `--lossless` / `--quality 100`, or `stdin` pipe input.
 
-**Auto-trim transparent margins (`--trim`).** Crops empty transparent borders
-using the alpha channel (~15% opacity threshold to reject faint cutout halo
-noise while preserving soft edges) and adds equal symmetric padding on all four
-sides. Defaults to `2%` (`--trim` or `trim` in the exe name), with explicit
-`0`, pixel (`20px`), percent (`5%` / `5p`), or millimetre (`5mm`) margins in
-both CLI and exe-rename forms. When combined with `--size` or print sizes in
-`cm`, the trimmed subject is fitted directly into the exact target dimensions
-with exact final margins (e.g. `--trim 5mm --size w20cm` gives an exact 20 cm
-width and 5 mm borders on all four sides; two-sided sizes like `1000x1000` or
-`w20cm_h10cm` centre-fit the whole subject without clipping). When combined with
-`--crop`/`--scan`, padding is added before page deskew/crop, and when `--max`
-downscales a frame to meet the size limit, fixed margins scale proportionally
-with the reduction. Works in both Light and Cut builds.
+**Auto-trim transparent margins (`--trim`) and symmetric `cm`/`mm` units.**
+Crops empty transparent borders using the alpha channel (~15% opacity threshold
+to reject faint cutout halo noise while preserving soft edges) and adds equal
+symmetric padding on all four sides. Defaults to `2%` (`--trim` or `trim` in the
+exe name), with explicit `0`, pixel (`20px`), percent (`5%` / `5p`), millimetre
+(`5mm`), or centimetre (`1cm`) margins in both CLI and exe-rename forms (including
+glued names like `SeaMaestroCuttrim1000x1000bgwhite.exe`). Print sizes in `--size`
+and exe names now support both `cm` and `mm` symmetrically (e.g.
+`--size w210mm_h297mm`, `w200mm`, `w20cm_h100mm`). When `--trim` is combined
+with `--size` or print sizes in `cm`/`mm`, the trimmed subject is fitted directly
+into the exact target dimensions with exact final margins (e.g.
+`--trim 5mm --size w20cm` or `--trim 0.5cm --size w200mm` gives an exact 20 cm
+width and 5 mm borders on all four sides; two-sided sizes like `1000x1000`,
+`w20cm_h10cm`, or `w210mm_h297mm` centre-fit the whole subject without clipping).
+When combined with `--crop`/`--scan`, padding is added before page deskew/crop,
+and when `--max` downscales a frame to meet the size limit, fixed margins scale
+proportionally with the reduction. Works in both Light and Cut builds.
 
 ## 🐛 Bug Fixes & Performance
 
