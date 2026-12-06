@@ -314,6 +314,11 @@ pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
         }
     }
     if raw.len() >= 8 && (raw.starts_with(b"II*\0") || raw.starts_with(b"MM\0*")) {
+        if tiff_has_raw_tags(raw) || (raw.len() >= 10 && &raw[8..10] == b"CR") {
+            if let Some(d) = probe_raw_dims(raw).or_else(|| tiff_max_ifd_dims(raw)) {
+                return Some(d);
+            }
+        }
         return tiff_dims(raw);
     }
     if is_raw_bytes(raw) {
@@ -393,6 +398,9 @@ fn tiff_dims(raw: &[u8]) -> Option<(u32, u32)> {
 fn probe_raw_dims(raw: &[u8]) -> Option<(u32, u32)> {
     let source = rawler::rawsource::RawSource::new_from_slice(raw);
     let rawimage = rawler::decode_dummy(&source).ok()?;
+    if rawimage.width == 0 || rawimage.height == 0 {
+        return None;
+    }
     Some((rawimage.width as u32, rawimage.height as u32))
 }
 
@@ -1755,40 +1763,178 @@ pub(crate) fn decode_avif(
 
 // ── RAW helpers ───────────────────────────────────────────────
 
-/// Inspects IFD0 of a TIFF container for explicit RAW camera tags
-/// (`DNGVersion` 0xC612, `CFARepeatPatternDim` 0x828D, `CFAPattern` 0x828E).
-pub(crate) fn tiff_has_raw_tags(raw: &[u8]) -> bool {
+const TIFF_MAX_IFDS: usize = 32;
+const TIFF_MAX_ENTRIES_PER_IFD: usize = 512;
+const TIFF_MAX_SUBIFDS_PER_TAG: usize = 16;
+
+fn tiff_endian(raw: &[u8]) -> Option<bool> {
     if raw.len() < 8 {
-        return false;
+        return None;
     }
-    let little = if raw.starts_with(b"II*\0") {
-        true
+    if raw.starts_with(b"II*\0") {
+        Some(true)
     } else if raw.starts_with(b"MM\0*") {
-        false
+        Some(false)
     } else {
-        return false;
+        None
+    }
+}
+
+/// Traverses IFD0, any `SubIFDs` (tag `0x014A`), and chained next-IFD offsets
+/// with strict visit/entry bounds and cycle protection.
+fn tiff_walk_ifds(raw: &[u8], mut visit_ifd: impl FnMut(usize, usize, bool) -> bool) {
+    let Some(little) = tiff_endian(raw) else {
+        return;
     };
     let Some(ifd0) = read32(raw, 4, little).map(|v| v as usize) else {
-        return false;
+        return;
     };
-    let Some(n) = read16(raw, ifd0, little).map(|v| v as usize) else {
-        return false;
-    };
-    for i in 0..n {
-        let Some(e) = ifd0.checked_add(2).and_then(|o| o.checked_add(i.saturating_mul(12))) else {
-            break;
-        };
-        if e.saturating_add(12) > raw.len() {
+    let mut queue = vec![ifd0];
+    let mut visited: Vec<usize> = Vec::with_capacity(8);
+
+    while let Some(ifd_off) = queue.pop() {
+        if visited.len() >= TIFF_MAX_IFDS {
             break;
         }
-        let Some(tag) = read16(raw, e, little) else {
-            break;
+        if ifd_off == 0 || ifd_off >= raw.len() || visited.contains(&ifd_off) {
+            continue;
+        }
+        let Some(raw_n) = read16(raw, ifd_off, little).map(|v| v as usize) else {
+            continue;
         };
-        if matches!(tag, 0xC612 | 0x828D | 0x828E) {
-            return true;
+        visited.push(ifd_off);
+        let n = raw_n.min(TIFF_MAX_ENTRIES_PER_IFD);
+
+        if visit_ifd(ifd_off, n, little) {
+            return;
+        }
+
+        for i in 0..n {
+            let Some(e) = ifd_off.checked_add(2).and_then(|o| o.checked_add(i * 12)) else {
+                break;
+            };
+            if e.saturating_add(12) > raw.len() {
+                break;
+            }
+            let Some(tag) = read16(raw, e, little) else {
+                break;
+            };
+            if tag == 0x014A {
+                let Some(typ) = read16(raw, e + 2, little) else {
+                    continue;
+                };
+                let Some(cnt) = read32(raw, e + 4, little) else {
+                    continue;
+                };
+                if !matches!(typ, 4 | 13) || cnt == 0 {
+                    continue;
+                }
+                if cnt == 1 {
+                    if let Some(sub) = read32(raw, e + 8, little) {
+                        queue.push(sub as usize);
+                    }
+                } else if let Some(arr_off) = read32(raw, e + 8, little).map(|v| v as usize) {
+                    let count = (cnt as usize).min(TIFF_MAX_SUBIFDS_PER_TAG);
+                    for j in 0..count {
+                        if let Some(sub) = arr_off
+                            .checked_add(j * 4)
+                            .and_then(|o| read32(raw, o, little))
+                        {
+                            queue.push(sub as usize);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(next_off) = ifd_off
+            .checked_add(2)
+            .and_then(|o| o.checked_add(raw_n.saturating_mul(12)))
+            .and_then(|o| read32(raw, o, little))
+        {
+            if next_off != 0 {
+                queue.push(next_off as usize);
+            }
         }
     }
-    false
+}
+
+fn tiff_max_ifd_dims(raw: &[u8]) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    tiff_walk_ifds(raw, |ifd_off, n, little| {
+        let mut w = None;
+        let mut h = None;
+        for i in 0..n {
+            let Some(e) = ifd_off.checked_add(2).and_then(|o| o.checked_add(i * 12)) else {
+                break;
+            };
+            if e.saturating_add(12) > raw.len() {
+                break;
+            }
+            let Some(tag) = read16(raw, e, little) else {
+                break;
+            };
+            if tag != 0x0100 && tag != 0x0101 {
+                continue;
+            }
+            let Some(typ) = read16(raw, e + 2, little) else {
+                continue;
+            };
+            let val = match typ {
+                3 => read16(raw, e + 8, little).map(u32::from),
+                4 => read32(raw, e + 8, little),
+                _ => None,
+            };
+            if let Some(v) = val {
+                if tag == 0x0100 {
+                    w = Some(v);
+                } else {
+                    h = Some(v);
+                }
+            }
+        }
+        if let (Some(w), Some(h)) = (w, h) {
+            if w > 0 && h > 0 {
+                let area = (w as u64).saturating_mul(h as u64);
+                let better = match best {
+                    Some((bw, bh)) => area > (bw as u64).saturating_mul(bh as u64),
+                    None => true,
+                };
+                if better {
+                    best = Some((w, h));
+                }
+            }
+        }
+        false
+    });
+    best
+}
+
+/// Inspects IFD0 and its `SubIFDs` (`0x014A`) / chained IFDs of a TIFF container for
+/// explicit RAW camera tags (`DNGVersion` 0xC612, `CFARepeatPatternDim` 0x828D, `CFAPattern` 0x828E).
+pub(crate) fn tiff_has_raw_tags(raw: &[u8]) -> bool {
+    let mut found = false;
+    tiff_walk_ifds(raw, |ifd_off, n, little| {
+        for i in 0..n {
+            let Some(e) = ifd_off.checked_add(2).and_then(|o| o.checked_add(i * 12)) else {
+                break;
+            };
+            if e.saturating_add(12) > raw.len() {
+                break;
+            }
+            let Some(tag) = read16(raw, e, little) else {
+                break;
+            };
+            if matches!(tag, 0xC612 | 0x828D | 0x828E) {
+                found = true;
+                return true;
+            }
+        }
+        false
+    });
+    found
 }
 
 pub(crate) fn is_raw_bytes(raw: &[u8]) -> bool {
@@ -2268,6 +2414,91 @@ mod tests {
             raw.extend_from_slice(&0u32.to_le_bytes()); // next IFD
             assert!(tiff_has_raw_tags(&raw), "TIFF with IFD0 tag 0x{tag:04X} must be flagged as RAW");
         }
+    }
+
+    #[test]
+    fn tiff_subifd_raw_tags_and_probe_dims_find_full_frame_and_handle_cycles() {
+        // Helper to push a 12-byte little-endian IFD entry.
+        fn push_entry(buf: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: u32) {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        // Case 1: IFD0 has thumbnail 160x120 + single inline SubIFD (0x014A) pointing to SubIFD with 6000x4000 + CFA tag (0x828D).
+        for raw_tag in [0xC612u16, 0x828Du16, 0x828Eu16] {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"II*\0");
+            raw.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
+            // IFD0: 3 entries => 2 + 3*12 + 4 = 42 bytes => ends at offset 50.
+            let subifd_off = 50u32;
+            raw.extend_from_slice(&3u16.to_le_bytes());
+            push_entry(&mut raw, 256, 4, 1, 160);       // ImageWidth = 160 (thumbnail)
+            push_entry(&mut raw, 257, 4, 1, 120);       // ImageLength = 120 (thumbnail)
+            push_entry(&mut raw, 0x014A, 4, 1, subifd_off); // SubIFDs (inline offset)
+            raw.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+            assert_eq!(raw.len(), subifd_off as usize);
+
+            // SubIFD: 3 entries (6000x4000 + RAW tag)
+            raw.extend_from_slice(&3u16.to_le_bytes());
+            push_entry(&mut raw, 256, 4, 1, 6000);
+            push_entry(&mut raw, 257, 4, 1, 4000);
+            push_entry(&mut raw, raw_tag, 1, 4, 0x0002_0002);
+            raw.extend_from_slice(&0u32.to_le_bytes());
+
+            assert!(
+                tiff_has_raw_tags(&raw),
+                "SubIFD carrying RAW tag 0x{raw_tag:04X} must be detected"
+            );
+            assert_eq!(
+                probe_dims(&raw),
+                Some((6000, 4000)),
+                "probe_dims must return full SubIFD dimensions rather than 160x120 thumbnail"
+            );
+        }
+
+        // Case 2: Multi-SubIFD array (count = 2) with offset table; second SubIFD carries CFAPattern and 4000x3000.
+        let mut multi = Vec::new();
+        multi.extend_from_slice(b"II*\0");
+        multi.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0: 3 entries => ends at 50; offset array (8 bytes) at 50..58; SubIFD1 at 58; SubIFD2 at 58 + 30 = 88.
+        let arr_off = 50u32;
+        let sub1_off = 58u32;
+        let sub2_off = 88u32;
+        multi.extend_from_slice(&3u16.to_le_bytes());
+        push_entry(&mut multi, 256, 4, 1, 160);
+        push_entry(&mut multi, 257, 4, 1, 120);
+        push_entry(&mut multi, 0x014A, 4, 2, arr_off);
+        multi.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(multi.len(), arr_off as usize);
+        multi.extend_from_slice(&sub1_off.to_le_bytes());
+        multi.extend_from_slice(&sub2_off.to_le_bytes());
+        assert_eq!(multi.len(), sub1_off as usize);
+        // SubIFD 1: 2 entries (800x600 preview) => 2 + 24 + 4 = 30 bytes
+        multi.extend_from_slice(&2u16.to_le_bytes());
+        push_entry(&mut multi, 256, 4, 1, 800);
+        push_entry(&mut multi, 257, 4, 1, 600);
+        multi.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(multi.len(), sub2_off as usize);
+        // SubIFD 2: 3 entries (4000x3000 + CFAPattern 0x828E)
+        multi.extend_from_slice(&3u16.to_le_bytes());
+        push_entry(&mut multi, 256, 4, 1, 4000);
+        push_entry(&mut multi, 257, 4, 1, 3000);
+        push_entry(&mut multi, 0x828E, 1, 4, 0x0201_0100);
+        multi.extend_from_slice(&0u32.to_le_bytes());
+
+        assert!(tiff_has_raw_tags(&multi));
+        assert_eq!(probe_dims(&multi), Some((4000, 3000)));
+
+        // Case 3: Cyclic SubIFD pointer (IFD0 -> IFD0) must terminate cleanly without hanging.
+        let mut cyclic = Vec::new();
+        cyclic.extend_from_slice(b"II*\0");
+        cyclic.extend_from_slice(&8u32.to_le_bytes());
+        cyclic.extend_from_slice(&1u16.to_le_bytes());
+        push_entry(&mut cyclic, 0x014A, 4, 1, 8); // self-loop!
+        cyclic.extend_from_slice(&8u32.to_le_bytes()); // next IFD self-loop!
+        assert!(!tiff_has_raw_tags(&cyclic));
     }
 }
 

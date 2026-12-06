@@ -100,6 +100,7 @@ fn model_name() -> &'static str {
 
 fn create_session(use_dml: bool, threads: usize) -> Result<Session> {
     let mut builder = Session::builder().map_err(ort_err)?;
+    let threads = crate::effective_threads(threads);
     if threads > 0 {
         builder = builder.with_intra_threads(threads).map_err(ort_err)?;
     }
@@ -1007,7 +1008,8 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 eprintln!("  {}", crate::msg().cold_start_gpu);
             }
             let started = Instant::now();
-            let (session, backend) = build_session(ep, config.threads)?;
+            let eff_cfg_threads = crate::effective_threads(config.threads);
+            let (session, backend) = build_session(ep, eff_cfg_threads)?;
             eprintln!(
                 "{}",
                 crate::msg()
@@ -1017,7 +1019,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                     .replacen("{}", &format!("{:.1}", started.elapsed().as_secs_f64()), 1)
             );
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-            let effective_threads = if config.threads == 0 { cores } else { config.threads };
+            let effective_threads = if eff_cfg_threads == 0 { cores } else { eff_cfg_threads };
             if backend.starts_with("CPU") && effective_threads <= 2 {
                 eprintln!("  {}", crate::msg().note_cut_cpu_slow);
             }
@@ -1052,7 +1054,8 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 }
                 *guard = None;
                 let started = Instant::now();
-                let (session, _) = build_session(EP_CPU, config.threads)?;
+                let eff_cfg_threads = crate::effective_threads(config.threads);
+                let (session, _) = build_session(EP_CPU, eff_cfg_threads)?;
                 let backend = if oom {
                     "CPU (DirectML out of memory)"
                 } else {
@@ -1068,7 +1071,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 );
                 *guard = Some((session, false));
                 let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-                let effective_threads = if config.threads == 0 { cores } else { config.threads };
+                let effective_threads = if eff_cfg_threads == 0 { cores } else { eff_cfg_threads };
                 if effective_threads <= 2 {
                     eprintln!("  {}", crate::msg().note_cut_cpu_slow);
                 }

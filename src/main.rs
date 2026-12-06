@@ -21,6 +21,16 @@ extern "C" {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        dwFlags: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
 fn is_on_removable_drive(path: &Path) -> bool {
     let path_str = path.to_string_lossy();
     if path_str.len() < 3
@@ -2205,6 +2215,7 @@ struct StagedEntry {
     is_vector_pdf: bool,
     upscale_note: Option<UpscaleNote>,
     applied_cap: Option<u32>,
+    trim_pad_scale: Option<f64>,
 }
 
 impl StagedEntry {
@@ -2549,12 +2560,21 @@ impl<K: Eq + std::hash::Hash + Clone + Send + Sync> MemEvictor for Stage4Cache<'
     }
 }
 
+fn size_allows_upscale(base: Option<&Size>) -> bool {
+    match base {
+        Some(Size::Width(_) | Size::Height(_) | Size::LongEdge(_) | Size::Dimensions(_, _)) => true,
+        Some(Size::Percent(p)) => *p > 1.0,
+        Some(Size::MaxLongEdge(_)) | None => false,
+    }
+}
+
 fn capped_target_size(base: Option<&Size>, cap_long_side: u32) -> Option<Size> {
     match base {
         Some(Size::Dimensions(tw, th)) => {
             let (w, h) = max_size::cap_dimensions(*tw, *th, cap_long_side);
             Some(Size::Dimensions(w, h))
         }
+        _ if size_allows_upscale(base) => Some(Size::LongEdge(cap_long_side)),
         _ => Some(Size::MaxLongEdge(cap_long_side)),
     }
 }
@@ -2567,18 +2587,123 @@ fn stage5_trim_pad_scale(base_long: u32, cap: u32) -> Option<f64> {
     }
 }
 
-fn finalize_staged_file(staged: &Path, final_path: &Path) -> Result<()> {
+fn is_cross_device_err(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(windows))]
+    {
+        err.raw_os_error() == Some(libc::EXDEV)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let src_fs = fs_path(src);
+    let dst_fs = fs_path(dst);
+    let src_wide: Vec<u16> = src_fs.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_wide: Vec<u16> = dst_fs.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(80 | 183)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err));
+    }
+    Err(err)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_fs = fs_path(src);
+    let dst_fs = fs_path(dst);
+    match fs::hard_link(&src_fs, &dst_fs) {
+        Ok(()) => {
+            let _ = fs::remove_file(&src_fs);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::EPERM | libc::EACCES)
+            ) =>
+        {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&dst_fs) {
+                Ok(mut dst_file) => {
+                    let copy_res = fs::File::open(&src_fs)
+                        .and_then(|mut src_file| std::io::copy(&mut src_file, &mut dst_file));
+                    drop(dst_file);
+                    match copy_res {
+                        Ok(_) => {
+                            let _ = fs::remove_file(&src_fs);
+                            Ok(())
+                        }
+                        Err(io_err) => {
+                            let _ = fs::remove_file(&dst_fs);
+                            Err(io_err)
+                        }
+                    }
+                }
+                Err(create_err) => Err(create_err),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn next_collision_path(base: &Path, attempt: u32) -> PathBuf {
+    let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = base.extension().and_then(|e| e.to_str());
+    let suffix = if attempt <= 1000 {
+        format!("_{attempt}")
+    } else {
+        format!("_{:08x}{:08x}", fastrand::u32(..), attempt)
+    };
+    let ext_len = ext.map_or(0, |e| if e.is_empty() { 0 } else { e.len() + 1 });
+    let max_stem_chars = 250usize.saturating_sub(suffix.len() + ext_len).max(1);
+    let stem_fit: String = if stem.chars().count() > max_stem_chars {
+        stem.chars().take(max_stem_chars).collect()
+    } else {
+        stem.into_owned()
+    };
+    let file_name = match ext {
+        Some(e) if !e.is_empty() => format!("{stem_fit}{suffix}.{e}"),
+        _ => format!("{stem_fit}{suffix}"),
+    };
+    base.with_file_name(file_name)
+}
+
+fn publish_temp_no_replace(tmp: &Path, preferred: &Path, start_attempt: u32) -> Result<PathBuf> {
+    let mut attempt = start_attempt;
+    loop {
+        let candidate = if attempt == 0 {
+            preferred.to_path_buf()
+        } else {
+            next_collision_path(preferred, attempt)
+        };
+        match rename_no_replace(tmp, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn finalize_staged_file(staged: &Path, final_path: &Path, allow_replace: bool) -> Result<PathBuf> {
     ensure_dir(final_path)?;
     let src = fs_path(staged);
-    let dst = fs_path(final_path);
-    match fs::rename(&src, &dst) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            #[cfg(windows)]
-            let cross_device = err.raw_os_error() == Some(17); // ERROR_NOT_SAME_DEVICE
-            #[cfg(not(windows))]
-            let cross_device = err.raw_os_error() == Some(libc::EXDEV);
-            if cross_device {
+    if allow_replace {
+        let dst = fs_path(final_path);
+        return match fs::rename(&src, &dst) {
+            Ok(()) => Ok(final_path.to_path_buf()),
+            Err(err) if is_cross_device_err(&err) => {
                 let tmp = temp_path(&dst);
                 if let Err(e) = fs::copy(&src, &tmp) {
                     let _ = fs::remove_file(&tmp);
@@ -2589,10 +2714,44 @@ fn finalize_staged_file(staged: &Path, final_path: &Path) -> Result<()> {
                     return Err(e.into());
                 }
                 let _ = fs::remove_file(&src);
-                Ok(())
-            } else {
-                Err(err.into())
+                Ok(final_path.to_path_buf())
             }
+            Err(err) => Err(err.into()),
+        };
+    }
+
+    let mut attempt = 0u32;
+    loop {
+        let candidate = if attempt == 0 {
+            final_path.to_path_buf()
+        } else {
+            next_collision_path(final_path, attempt)
+        };
+        match rename_no_replace(&src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
+            Err(err) if is_cross_device_err(&err) => {
+                let dst_fs = fs_path(&candidate);
+                let tmp = temp_path(&dst_fs);
+                if let Err(e) = fs::copy(&src, &tmp) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                match publish_temp_no_replace(&tmp, final_path, attempt) {
+                    Ok(published) => {
+                        let _ = fs::remove_file(&src);
+                        return Ok(published);
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(err) => return Err(err.into()),
         }
     }
 }
@@ -2666,6 +2825,7 @@ fn process_image_staged_with_cache(
                     is_vector_pdf: true,
                     upscale_note: None,
                     applied_cap: None,
+                    trim_pad_scale: None,
                 });
             }
         }
@@ -2708,6 +2868,7 @@ fn process_image_staged_with_cache(
         is_vector_pdf: false,
         upscale_note: upscale,
         applied_cap,
+        trim_pad_scale: config.trim_pad_scale,
     })
 }
 
@@ -2768,6 +2929,7 @@ fn encode_staged_from_cache(
         is_vector_pdf: false,
         upscale_note: prev.upscale_note,
         applied_cap: None,
+        trim_pad_scale: file_cfg.trim_pad_scale,
     }))
 }
 
@@ -3501,20 +3663,24 @@ fn run_max_engine(
     let mut in_total = 0u64;
     let mut out_total = 0u64;
 
+    let allow_replace = config.output.is_some() && !config.output_is_dir;
     for outcome in best.entries {
         match outcome {
-            TaskOutcome::Ok(entry) => match finalize_staged_file(&entry.staged_path, &entry.final_path) {
-                Ok(()) => {
-                    ok_count += 1;
-                    in_total = in_total.saturating_add(entry.in_bytes);
-                    out_total = out_total.saturating_add(entry.out_bytes);
-                    final_entries.push(TaskOutcome::Ok(entry));
+            TaskOutcome::Ok(mut entry) => {
+                match finalize_staged_file(&entry.staged_path, &entry.final_path, allow_replace) {
+                    Ok(published) => {
+                        entry.final_path = published;
+                        ok_count += 1;
+                        in_total = in_total.saturating_add(entry.in_bytes);
+                        out_total = out_total.saturating_add(entry.out_bytes);
+                        final_entries.push(TaskOutcome::Ok(entry));
+                    }
+                    Err(err) => {
+                        error_count += 1;
+                        final_entries.push(TaskOutcome::Err(format!("{}", err)));
+                    }
                 }
-                Err(err) => {
-                    error_count += 1;
-                    final_entries.push(TaskOutcome::Err(format!("{}", err)));
-                }
-            },
+            }
             TaskOutcome::Err(err) => {
                 error_count += 1;
                 final_entries.push(TaskOutcome::Err(err));
@@ -3557,6 +3723,7 @@ fn write_final_preview(
         if let Some(cap) = entry.applied_cap {
             fc.target_size = capped_target_size(config.target_size.as_ref(), cap);
         }
+        fc.trim_pad_scale = entry.trim_pad_scale;
         let (raw, file_permit) = read_input(&entry.input_path)?;
         let svg = if looks_like_svg(&raw) {
             Some(parse_svg(&raw, Some(&entry.input_path))?)
@@ -3597,7 +3764,7 @@ fn write_final_preview(
             ) {
                 PermitUpgrade::Kept(p) => p,
                 PermitUpgrade::Reacquired(mut p) => {
-                    let reread = read_file_bounded(&entry.final_path, MAX_INPUT_SIZE)?;
+                    let reread = read_file_into_permit(&entry.final_path, &mut p, None)?;
                     if let Some((rjw, rjh)) = JxlPrepared::prepare(&reread).map(|j| j.dims()) {
                         let r_decode_need = raster_need(rjw, rjh)
                             .saturating_mul(8)
@@ -4070,7 +4237,8 @@ fn preflight_with_orient(
     let exact = exact && config.trim.is_none();
     let skip_dct = (matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan))
         || (config.cut && config.trim.is_some())
-        || matches!(config.target_size, Some(Size::Percent(_)));
+        || (matches!(config.target_size, Some(Size::Percent(_)))
+            && (config.trim.is_some() || config.crop || config.scan));
     let dct_n = if !is_svg && !skip_dct && is_jpeg && (tw < logical.0 || th < logical.1) {
         let s = (tw as f64 / logical.0 as f64).max(th as f64 / logical.1 as f64);
         let n = (s * 8.0).ceil() as u32;
@@ -4152,6 +4320,52 @@ fn encode_need_for(w: u32, h: u32, format: ImageFormat) -> u64 {
     target_raster.saturating_mul(out_mult).saturating_add(out_oh * 1024 * 1024)
 }
 
+fn probe_resize_pixel_info(raw: &[u8], is_svg: bool, config: &Config) -> (u64, u64, bool) {
+    if is_svg {
+        return (4, 4, true);
+    }
+    if is_jpeg_bytes(raw) {
+        return if config.cut { (3, 4, true) } else { (3, 3, false) };
+    }
+    if raw.len() >= 26 && raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let bit_depth = raw[24];
+        let color_type = raw[25];
+        let has_alpha = config.cut || matches!(color_type, 3 | 4 | 6);
+        let raw_bpp: u64 = match (bit_depth, color_type) {
+            (16, 0) => 2,
+            (16, 2) => 6,
+            (16, 4) => 4,
+            (16, 6) => 8,
+            (_, 0) => 1,
+            (_, 2) => 3,
+            (_, 4) => 2,
+            (_, 6) => 4,
+            _ => 4,
+        };
+        let eff_bpp = if config.cut {
+            4
+        } else if config.format == ImageFormat::Png {
+            raw_bpp
+        } else {
+            raw_bpp.min(4)
+        };
+        return (raw_bpp, eff_bpp, has_alpha);
+    }
+    (4, 4, true)
+}
+
+fn contain_fit_dims(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let bw = box_w.max(1);
+    let bh = box_h.max(1);
+    let scale = (bw as f64 / sw).min(bh as f64 / sh);
+    (
+        ((sw * scale).round() as u32).clamp(1, bw),
+        ((sh * scale).round() as u32).clamp(1, bh),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decode_h: u32, cut_dims: (u32, u32), is_svg: bool, config: &Config) -> u64 {
     let ((tw, th), _) = svg_target_dims((orig_w, orig_h), config.target_size.as_ref());
@@ -4160,7 +4374,8 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
     } else {
         (decode_w, decode_h)
     };
-    let decode_raster = if is_svg { raster_need(svg_w, svg_h) } else { raster_need(decode_w, decode_h) };
+    let base_dims = if is_svg { (svg_w, svg_h) } else { (decode_w, decode_h) };
+    let decode_raster = raster_need(base_dims.0, base_dims.1);
 
     let (in_mult, in_oh): (u64, u64) = if is_svg {
         (1, 16)
@@ -4179,10 +4394,19 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
     };
 
     let decode_need = decode_raster.saturating_mul(in_mult).saturating_add(in_oh * 1024 * 1024);
-    let (trim_need, enc_w, enc_h) = if let Some(margin) = config.trim {
-        let base = if is_svg { (svg_w, svg_h) } else { (decode_w, decode_h) };
-        let (trim_w, trim_h) = trim::worst_case_dims(base.0, base.1, margin, config.dpi);
+    let (raw_bpp, eff_bpp, may_have_alpha) = probe_resize_pixel_info(raw, is_svg, config);
+    let downscale_need = if raw_bpp > eff_bpp {
+        (base_dims.0 as u64)
+            .saturating_mul(base_dims.1 as u64)
+            .saturating_mul(raw_bpp.saturating_add(eff_bpp))
+    } else {
+        0
+    };
+
+    let (stage_need, enc_w, enc_h) = if let Some(margin) = config.trim {
+        let (trim_w, trim_h) = trim::worst_case_dims(base_dims.0, base_dims.1, margin, config.dpi);
         let (ew, eh) = match config.target_size.as_ref() {
+            Some(Size::Dimensions(dw, dh)) => (*dw, *dh),
             Some(size @ Size::Percent(_)) => {
                 let (pw, ph) = planned_dims(size, trim_w, trim_h);
                 let (sw, sh) = trim::worst_case_dims(tw, th, margin, config.dpi);
@@ -4194,16 +4418,52 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
             }
             None => (trim_w, trim_h),
         };
-        let t_need = decode_raster
-            .saturating_add(raster_need(trim_w, trim_h))
-            .max(raster_need(ew, eh).saturating_mul(2));
+        let base_bytes = (base_dims.0 as u64)
+            .saturating_mul(base_dims.1 as u64)
+            .saturating_mul(eff_bpp);
+        let trim_bytes = (trim_w as u64)
+            .saturating_mul(trim_h as u64)
+            .saturating_mul(eff_bpp);
+        let dst_bytes = (ew as u64)
+            .saturating_mul(eh as u64)
+            .saturating_mul(eff_bpp);
+        let resize_est = if config.target_size.is_some() && !config.crop && !config.scan {
+            let (rw, rh) = match config.target_size.as_ref() {
+                Some(Size::Dimensions(dw, dh)) => contain_fit_dims(base_dims.0, base_dims.1, *dw, *dh),
+                _ => (ew, eh),
+            };
+            if base_dims != (rw, rh) {
+                trim::resize_peak_bytes(base_dims.0, base_dims.1, rw, rh, eff_bpp, may_have_alpha)
+            } else {
+                0
+            }
+        } else if config.target_size.is_some() && (trim_w, trim_h) != (ew, eh) {
+            trim::resize_peak_bytes(trim_w, trim_h, ew, eh, eff_bpp, may_have_alpha)
+        } else {
+            0
+        };
+        let t_need = base_bytes
+            .saturating_add(trim_bytes)
+            .max(dst_bytes.saturating_mul(2))
+            .max(resize_est);
         (t_need, ew, eh)
     } else {
-        (0, tw, th)
+        let (rw, rh) = match config.target_size.as_ref() {
+            Some(Size::Dimensions(dw, dh)) => (*dw, *dh),
+            _ => (tw, th),
+        };
+        let r_need = if config.target_size.is_some() && base_dims != (rw, rh) {
+            trim::resize_peak_bytes(base_dims.0, base_dims.1, rw, rh, eff_bpp, may_have_alpha)
+        } else {
+            0
+        };
+        let (ew, eh) = if is_svg { (tw, th) } else { (rw, rh) };
+        (r_need, ew, eh)
     };
     let encode_need = encode_need_for(enc_w, enc_h, config.format);
     decode_need
-        .max(trim_need)
+        .max(downscale_need)
+        .max(stage_need)
         .max(encode_need)
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
@@ -4309,9 +4569,10 @@ fn apply_stages(
                 if preflight.exact && img.width() == preflight.target.0 && img.height() == preflight.target.1 {
                     img
                 } else {
-                    let (next, note) = apply_resize(
+                    let (next, note) = apply_stage_resize(
                         img,
                         config.target_size.as_ref().unwrap(),
+                        preflight,
                         Some(stage_budget),
                     )?;
                     if upscale.is_none() {
@@ -4519,13 +4780,36 @@ fn additional_need(full: u64, held: Option<u64>) -> u64 {
     }
 }
 
-fn post_decode_stage_need(decoded_dims: (u32, u32), target_dims: (u32, u32), config: &Config) -> u64 {
-    let src_raster = (decoded_dims.0 as u64)
+fn post_decode_stage_need(
+    decoded_dims: (u32, u32),
+    target_dims: (u32, u32),
+    bpp: u64,
+    has_alpha: bool,
+    config: &Config,
+) -> u64 {
+    let bpp = bpp.max(1);
+    let eff_alpha = has_alpha || config.cut;
+    let eff_bpp = if config.cut {
+        4
+    } else if config.format == ImageFormat::Png {
+        bpp
+    } else {
+        bpp.min(4)
+    };
+    let downscale_need = if bpp > eff_bpp {
+        (decoded_dims.0 as u64)
+            .saturating_mul(decoded_dims.1 as u64)
+            .saturating_mul(bpp.saturating_add(eff_bpp))
+    } else {
+        0
+    };
+    let src_bytes = (decoded_dims.0 as u64)
         .saturating_mul(decoded_dims.1 as u64)
-        .saturating_mul(4);
-    let (trim_need, enc_w, enc_h) = if let Some(margin) = config.trim {
+        .saturating_mul(eff_bpp);
+    let (stage_need, enc_w, enc_h) = if let Some(margin) = config.trim {
         let (trim_w, trim_h) = trim::worst_case_dims(decoded_dims.0, decoded_dims.1, margin, config.dpi);
         let (ew, eh) = match config.target_size.as_ref() {
+            Some(Size::Dimensions(dw, dh)) => (*dw, *dh),
             Some(size @ Size::Percent(_)) => {
                 let (pw, ph) = planned_dims(size, trim_w, trim_h);
                 let (sw, sh) = trim::worst_case_dims(target_dims.0, target_dims.1, margin, config.dpi);
@@ -4537,23 +4821,73 @@ fn post_decode_stage_need(decoded_dims: (u32, u32), target_dims: (u32, u32), con
             }
             None => (trim_w, trim_h),
         };
-        let t_need = src_raster
-            .saturating_add(raster_need(trim_w, trim_h))
-            .max(raster_need(ew, eh).saturating_mul(2));
+        let trim_bytes = (trim_w as u64)
+            .saturating_mul(trim_h as u64)
+            .saturating_mul(eff_bpp);
+        let dst_bytes = (ew as u64)
+            .saturating_mul(eh as u64)
+            .saturating_mul(eff_bpp);
+        let resize_est = if config.target_size.is_some() && !config.crop && !config.scan {
+            let (rw, rh) = match config.target_size.as_ref() {
+                Some(Size::Dimensions(dw, dh)) => contain_fit_dims(decoded_dims.0, decoded_dims.1, *dw, *dh),
+                _ => (ew, eh),
+            };
+            if decoded_dims != (rw, rh) {
+                trim::resize_peak_bytes(decoded_dims.0, decoded_dims.1, rw, rh, eff_bpp, eff_alpha)
+            } else {
+                0
+            }
+        } else if config.target_size.is_some() && (trim_w, trim_h) != (ew, eh) {
+            trim::resize_peak_bytes(trim_w, trim_h, ew, eh, eff_bpp, eff_alpha)
+        } else {
+            0
+        };
+        let t_need = src_bytes
+            .saturating_add(trim_bytes)
+            .max(dst_bytes.saturating_mul(2))
+            .max(resize_est);
         (t_need, ew, eh)
     } else {
-        (0, target_dims.0, target_dims.1)
+        let (rw, rh) = match config.target_size.as_ref() {
+            Some(Size::Dimensions(dw, dh)) => (*dw, *dh),
+            _ => target_dims,
+        };
+        let r_need = if config.target_size.is_some() && decoded_dims != (rw, rh) {
+            trim::resize_peak_bytes(decoded_dims.0, decoded_dims.1, rw, rh, eff_bpp, eff_alpha)
+        } else {
+            0
+        };
+        (r_need, rw, rh)
     };
-    let dst_raster = (enc_w as u64)
+    let dst_bytes = (enc_w as u64)
         .saturating_mul(enc_h as u64)
-        .saturating_mul(4);
-    let encode_need = encode_need_for(enc_w, enc_h, config.format).max(dst_raster);
-    let resize_need = src_raster.saturating_add(dst_raster);
+        .saturating_mul(eff_bpp.max(4));
+    let encode_need = encode_need_for(enc_w, enc_h, config.format).max(dst_bytes);
     let cut_dims = cut_stage_dims(decoded_dims, target_dims, config);
     encode_need
-        .max(resize_need)
-        .max(trim_need)
+        .max(downscale_need)
+        .max(stage_need)
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
+}
+
+fn adjust_permit_for_encode(
+    permit: &mut MemPermit<'_>,
+    full_encode: u64,
+    held_already: u64,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<()> {
+    let budget_total = permit.budget.total();
+    let encode_only_need = additional_need(full_encode, Some(held_already));
+    if encode_only_need > permit.need {
+        if full_encode > budget_total
+            || !try_grow_permit_with_evict(permit, encode_only_need, evictor)
+        {
+            return Err(mem_too_large_err(full_encode, budget_total));
+        }
+    } else {
+        permit.shrink_to(encode_only_need);
+    }
+    Ok(())
 }
 
 fn mem_too_large_err(need: u64, total: u64) -> anyhow::Error {
@@ -4596,9 +4930,10 @@ fn finish_pipeline_stages(
     #[cfg(feature = "bg")]
     if resize_before_cut {
         decoded.img = downscale_depth(decoded.img, config);
-        let (img, note) = apply_resize(
+        let (img, note) = apply_stage_resize(
             decoded.img,
             config.target_size.as_ref().unwrap(),
+            preflight,
             Some(stage_budget),
         )?;
         decoded.img = img;
@@ -4757,10 +5092,18 @@ fn run_pipeline(
     let orient = !is_svg && !is_heif(raw);
     let raw_orient = if orient { exif_orientation(raw) } else { None };
 
+    let actual = (decoded.img.width(), decoded.img.height());
+    let actual_bpp = u64::from(decoded.img.color().bytes_per_pixel()).max(1);
+    let actual_alpha = decoded.img.color().has_alpha();
+    let logical_actual = if orient && matches!(raw_orient, Some(5..=8)) {
+        (actual.1, actual.0)
+    } else {
+        actual
+    };
     if !dims_known {
-        let actual = (decoded.img.width(), decoded.img.height());
         pf = preflight_with_orient(is_jpeg_bytes(raw), config, is_svg, actual, raw_orient);
-        let stage_need = post_decode_stage_need(actual, pf.target, config);
+        let stage_need =
+            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
         let post_full = stage_need.saturating_add(raw.len() as u64);
         if post_full > budget.total() {
             return Err(mem_too_large_err(post_full, budget.total()));
@@ -4770,6 +5113,19 @@ fn run_pipeline(
             return Err(mem_too_large_err(post_full, budget.total()));
         }
         permit.need = need;
+    } else {
+        if !is_svg && pf.dct_n.is_none() && actual != native {
+            pf = preflight_with_orient(is_jpeg_bytes(raw), config, false, actual, raw_orient);
+        }
+        let stage_need =
+            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
+        let post_full = stage_need.saturating_add(raw.len() as u64);
+        let need = additional_need(post_full, held.map(|p| p.need));
+        if need > permit.need
+            && (post_full > budget.total() || !try_grow_permit_with_evict(&mut permit, need, None))
+        {
+            return Err(mem_too_large_err(post_full, budget.total()));
+        }
     }
 
     let mut stage_budget = StageBudget {
@@ -4787,11 +5143,8 @@ fn run_pipeline(
         &mut stage_budget,
     )?;
     let encode_need = encode_need_for(decoded.img.width(), decoded.img.height(), config.format);
-    let encode_only_need = additional_need(
-        encode_need.saturating_add(raw.len() as u64),
-        held.map(|p| p.need),
-    );
-    permit.shrink_to(encode_only_need);
+    let full_encode = encode_need.saturating_add(raw.len() as u64);
+    adjust_permit_for_encode(&mut permit, full_encode, held.map_or(0, |p| p.need), None)?;
     decoded.permit = Some(permit);
     Ok((decoded, upscale))
 }
@@ -4806,7 +5159,7 @@ fn run_pipeline_owned_with_evict(
     evictor: Option<&dyn MemEvictor>,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
     let jxl_dims = JxlPrepared::prepare(&raw).map(|j| j.dims());
-    let (native, mut dims_known) = if let Some(s) = &svg {
+    let (mut native, mut dims_known) = if let Some(s) = &svg {
         ((s.width, s.height), true)
     } else if let Some(dims) = jxl_dims {
         (dims, true)
@@ -4850,7 +5203,7 @@ fn run_pipeline_owned_with_evict(
         ) {
             PermitUpgrade::Kept(p) => p,
             PermitUpgrade::Reacquired(mut p) => {
-                let reread = read_file_bounded(path, MAX_INPUT_SIZE)?;
+                let reread = read_file_into_permit(path, &mut p, evictor)?;
                 svg = if looks_like_svg(&reread) {
                     Some(parse_svg(&reread, Some(path))?)
                 } else {
@@ -4871,6 +5224,7 @@ fn run_pipeline_owned_with_evict(
                     }
                 };
                 pf = preflight(&reread, config, svg.is_some(), r_native);
+                native = r_native;
                 if !r_dims_known {
                     dims_known = false;
                 } else {
@@ -4928,13 +5282,21 @@ fn run_pipeline_owned_with_evict(
     drop(svg);
     drop(raw_opt);
 
+    let actual = (decoded.img.width(), decoded.img.height());
+    let actual_bpp = u64::from(decoded.img.color().bytes_per_pixel()).max(1);
+    let actual_alpha = decoded.img.color().has_alpha();
+    let logical_actual = if orient && matches!(raw_orient, Some(5..=8)) {
+        (actual.1, actual.0)
+    } else {
+        actual
+    };
     if !dims_known {
         // Release the file-size permit before acquiring post-decode stage memory so
         // waiting cannot form a hold-and-wait deadlock with other workers.
         drop(permit);
-        let actual = (decoded.img.width(), decoded.img.height());
         pf = preflight_with_orient(was_jpeg, config, is_svg_now, actual, raw_orient);
-        let stage_need = post_decode_stage_need(actual, pf.target, config);
+        let stage_need =
+            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
         if !acquire_budget_with_evict(budget, stage_need, evictor) {
             return Err(mem_too_large_err(stage_need, budget.total()));
         }
@@ -4942,6 +5304,18 @@ fn run_pipeline_owned_with_evict(
             budget,
             need: stage_need,
         };
+    } else {
+        if !is_svg_now && pf.dct_n.is_none() && actual != native {
+            pf = preflight_with_orient(was_jpeg, config, false, actual, raw_orient);
+        }
+        let stage_need =
+            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
+        if stage_need > permit.need
+            && (stage_need > budget.total()
+                || !try_grow_permit_with_evict(&mut permit, stage_need, evictor))
+        {
+            return Err(mem_too_large_err(stage_need, budget.total()));
+        }
     }
 
     let mut stage_budget = StageBudget {
@@ -4959,25 +5333,95 @@ fn run_pipeline_owned_with_evict(
         &mut stage_budget,
     )?;
     let encode_need = encode_need_for(decoded.img.width(), decoded.img.height(), config.format);
-    permit.shrink_to(encode_need);
+    adjust_permit_for_encode(&mut permit, encode_need, 0, evictor)?;
     decoded.permit = Some(permit);
     Ok((decoded, upscale))
 }
 
 const MAX_INPUT_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
-fn read_file_bounded(path: &Path, max_size: u64) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let file = fs::File::open(fs_path(path))
-        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+fn read_open_file_into_permit(
+    mut file: fs::File,
+    path: &Path,
+    hint_len: u64,
+    permit: &mut MemPermit<'_>,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<Vec<u8>> {
+    const GROW_CHUNK: u64 = 64 * 1024;
+    let budget_total = permit.budget.total();
+    let max_allowed = MAX_INPUT_SIZE.min(budget_total);
     let mut buf = Vec::new();
-    file.take(max_size.saturating_add(1))
-        .read_to_end(&mut buf)
-        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
-    if buf.len() as u64 > max_size {
-        anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
+    let reserve_hint =
+        usize::try_from(hint_len.min(permit.need).min(64 * 1024 * 1024)).unwrap_or(0);
+    let _ = buf.try_reserve(reserve_hint);
+
+    loop {
+        let read_limit = permit.need.min(MAX_INPUT_SIZE);
+        let remaining = read_limit.saturating_sub(buf.len() as u64);
+        if remaining > 0 {
+            (&mut file)
+                .take(remaining)
+                .read_to_end(&mut buf)
+                .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+            if (buf.len() as u64) < read_limit {
+                break;
+            }
+        }
+        let mut probe = [0u8; 1];
+        let extra = file
+            .read(&mut probe)
+            .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+        if extra == 0 {
+            break;
+        }
+        let needed = (buf.len() as u64).saturating_add(1);
+        if needed > MAX_INPUT_SIZE {
+            anyhow::bail!(
+                "{}",
+                msg().err_too_large.replacen("{}", &path.display().to_string(), 1)
+            );
+        }
+        if needed > max_allowed {
+            return Err(mem_too_large_err(needed, budget_total));
+        }
+        let chunk_target = needed
+            .saturating_add(GROW_CHUNK - 1)
+            .min(max_allowed)
+            .max(needed);
+        if chunk_target > permit.need {
+            let grew = try_grow_permit_with_evict(permit, chunk_target, evictor)
+                || (chunk_target > needed
+                    && try_grow_permit_with_evict(permit, needed, evictor));
+            if !grew {
+                return Err(mem_too_large_err(needed, budget_total));
+            }
+        }
+        buf.push(probe[0]);
     }
     Ok(buf)
+}
+
+fn read_file_into_permit(
+    path: &Path,
+    permit: &mut MemPermit<'_>,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<Vec<u8>> {
+    let file = fs::File::open(fs_path(path))
+        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+    let len = file
+        .metadata()
+        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?
+        .len();
+    if len > MAX_INPUT_SIZE {
+        anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
+    }
+    let budget_total = permit.budget.total();
+    if len > permit.need
+        && (len > budget_total || !try_grow_permit_with_evict(permit, len, evictor))
+    {
+        return Err(mem_too_large_err(len, budget_total));
+    }
+    read_open_file_into_permit(file, path, len, permit, evictor)
 }
 
 fn read_input(path: &Path) -> Result<(Vec<u8>, MemPermit<'static>)> {
@@ -4988,7 +5432,12 @@ fn read_input_with_evict(
     path: &Path,
     evictor: Option<&dyn MemEvictor>,
 ) -> Result<(Vec<u8>, MemPermit<'static>)> {
-    let len = fs::metadata(fs_path(path)).map(|m| m.len()).unwrap_or(0);
+    let file = fs::File::open(fs_path(path))
+        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?;
+    let len = file
+        .metadata()
+        .with_context(|| msg().err_read.replacen("{}", &path.display().to_string(), 1))?
+        .len();
     if len > MAX_INPUT_SIZE {
         anyhow::bail!("{}", msg().err_too_large.replacen("{}", &path.display().to_string(), 1));
     }
@@ -5002,15 +5451,8 @@ fn read_input_with_evict(
         );
     }
     let mut permit = MemPermit { budget, need: len };
-    let raw = read_file_bounded(path, MAX_INPUT_SIZE)?;
-    let actual_len = raw.len() as u64;
-    if actual_len > permit.need {
-        if actual_len > budget.total() || !try_grow_permit_with_evict(&mut permit, actual_len, evictor) {
-            return Err(mem_too_large_err(actual_len, budget.total()));
-        }
-    } else {
-        permit.shrink_to(actual_len);
-    }
+    let raw = read_open_file_into_permit(file, path, len, &mut permit, evictor)?;
+    permit.shrink_to(raw.len() as u64);
     Ok((raw, permit))
 }
 
@@ -5043,6 +5485,7 @@ fn process_image(
         .as_ref()
         .map(|s| svg_render_dims((s.width, s.height), config));
 
+    let auto_named = config.output.is_none() || config.output_is_dir;
     if !config.sharpen && !config.scan && !config.crop && !config.cut && config.trim.is_none() && matches!(config.format, ImageFormat::Pdf) {
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
             if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
@@ -5051,11 +5494,16 @@ fn process_image(
                 let mut page = crate::pdf::PdfPage::Vector(vp);
                 page.apply_print_page(config);
                 let bytes = crate::pdf::page_pdf(page)?;
-                atomic_write(&out_path, &bytes)?;
+                let published = if auto_named {
+                    atomic_write_no_replace(&out_path, &bytes)?
+                } else {
+                    atomic_write(&out_path, &bytes)?;
+                    out_path
+                };
                 if config.profile {
                     eprintln!("  ⏱ vector-pdf {:.2} s", t_total.elapsed().as_secs_f64());
                 }
-                return Ok((out_path, None));
+                return Ok((published, None));
             }
         }
     }
@@ -5066,7 +5514,14 @@ fn process_image(
     let pipeline_secs = t_pipeline.elapsed();
     ensure_dir(&out_path)?;
     let t_encode = std::time::Instant::now();
-    save_image(&decoded.img, &out_path, config, decoded.icc.as_deref(), decoded.exif.as_deref())?;
+    let published = save_image(
+        &decoded.img,
+        &out_path,
+        config,
+        decoded.icc.as_deref(),
+        decoded.exif.as_deref(),
+        !auto_named,
+    )?;
     let encode_secs = t_encode.elapsed();
     decoded.release_permit();
     let t_preview = std::time::Instant::now();
@@ -5086,7 +5541,7 @@ fn process_image(
             t_total.elapsed().as_secs_f64()
         );
     }
-    Ok((out_path, upscale))
+    Ok((published, upscale))
 }
 
 fn planned_dims(size: &Size, w: u32, h: u32) -> (u32, u32) {
@@ -5131,6 +5586,7 @@ fn check_resize_target(
     tw: u32,
     th: u32,
     bpp: u64,
+    has_alpha: bool,
     stage_budget: &mut Option<&mut StageBudget<'_>>,
 ) -> Result<()> {
     if tw > trim::MAX_CANVAS_DIM || th > trim::MAX_CANVAS_DIM {
@@ -5142,6 +5598,37 @@ fn check_resize_target(
         );
     }
     let max_alloc = crate::decode::max_alloc();
+    let dst_bytes = (tw as u64)
+        .checked_mul(th as u64)
+        .and_then(|px| px.checked_mul(bpp.max(1)))
+        .ok_or_else(|| mem_too_large_err(u64::MAX, max_alloc))?;
+    let peak = trim::resize_peak_bytes(src_w, src_h, tw, th, bpp, has_alpha);
+    if let Some(sb) = stage_budget.as_deref_mut() {
+        sb.ensure_peak(peak)?;
+    } else if dst_bytes > max_alloc || peak > max_alloc {
+        return Err(mem_too_large_err(peak, max_alloc));
+    }
+    Ok(())
+}
+
+fn check_fallback_resize_peak(
+    src_w: u32,
+    src_h: u32,
+    tw: u32,
+    th: u32,
+    bpp: u64,
+    stage_budget: &mut Option<&mut StageBudget<'_>>,
+) -> Result<()> {
+    if tw > trim::MAX_CANVAS_DIM || th > trim::MAX_CANVAS_DIM {
+        anyhow::bail!(
+            "Target image dimensions {}×{} exceed the {} px limit",
+            tw,
+            th,
+            trim::MAX_CANVAS_DIM
+        );
+    }
+    let max_alloc = crate::decode::max_alloc();
+    let bpp = bpp.max(1);
     let src_bytes = (src_w as u64).saturating_mul(src_h as u64).saturating_mul(bpp);
     let dst_bytes = (tw as u64)
         .checked_mul(th as u64)
@@ -5154,6 +5641,34 @@ fn check_resize_target(
         return Err(mem_too_large_err(peak, max_alloc));
     }
     Ok(())
+}
+
+fn apply_stage_resize(
+    img: image::DynamicImage,
+    size: &Size,
+    preflight: &Preflight,
+    mut stage_budget: Option<&mut StageBudget<'_>>,
+) -> Result<(image::DynamicImage, Option<UpscaleNote>)> {
+    if preflight.dct_n.is_some() && matches!(size, Size::Percent(_)) {
+        let (tw, th) = preflight.target;
+        if img.width() == tw && img.height() == th {
+            return Ok((img, None));
+        }
+        let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
+        let has_alpha = img.color().has_alpha();
+        check_resize_target(
+            img.width(),
+            img.height(),
+            tw,
+            th,
+            bpp,
+            has_alpha,
+            &mut stage_budget,
+        )?;
+        let out = resize_dynamic(img, tw, th, ResizeOptions::new(), &mut stage_budget)?;
+        return Ok((out, None));
+    }
+    apply_resize(img, size, stage_budget)
 }
 
 fn apply_resize(
@@ -5177,15 +5692,16 @@ fn apply_resize(
         return Ok((img, None));
     }
     let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
-    check_resize_target(w0, h0, tw, th, bpp, &mut stage_budget)?;
+    let has_alpha = img.color().has_alpha();
+    check_resize_target(w0, h0, tw, th, bpp, has_alpha, &mut stage_budget)?;
     let out = match size {
         Size::Width(tw) => {
             let h = ((img.height() as f64 * *tw as f64 / img.width() as f64) as u32).max(1);
-            resize_dynamic(img, *tw, h, ResizeOptions::new())
+            resize_dynamic(img, *tw, h, ResizeOptions::new(), &mut stage_budget)?
         }
         Size::Height(th) => {
             let w = ((img.width() as f64 * *th as f64 / img.height() as f64) as u32).max(1);
-            resize_dynamic(img, w, *th, ResizeOptions::new())
+            resize_dynamic(img, w, *th, ResizeOptions::new(), &mut stage_budget)?
         }
         Size::Dimensions(tw, th) => {
             if img.pixel_type().is_some() {
@@ -5204,12 +5720,16 @@ fn apply_resize(
                 if resizer.resize(&img, &mut dst, &opts).is_ok() {
                     return Ok((dst, note));
                 }
+                drop(resizer);
+                drop(dst);
             }
             let ratio = (*tw as f64 / img.width() as f64).max(*th as f64 / img.height() as f64);
             let iw = (img.width() as f64 * ratio).ceil() as u32;
             let ih = (img.height() as f64 * ratio).ceil() as u32;
-            check_resize_target(w0, h0, iw, ih, bpp, &mut stage_budget)?;
+            check_fallback_resize_peak(w0, h0, iw, ih, bpp, &mut stage_budget)?;
             let tmp = img.resize_exact(iw, ih, FilterType::Lanczos3);
+            drop(img);
+            check_fallback_resize_peak(iw, ih, *tw, *th, bpp, &mut stage_budget)?;
             let x = (iw.saturating_sub(*tw)) / 2;
             let y = (ih.saturating_sub(*th)) / 2;
             tmp.crop_imm(x, y, *tw, *th)
@@ -5217,25 +5737,25 @@ fn apply_resize(
         Size::LongEdge(n) => {
             if img.width() >= img.height() {
                 let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
-                resize_dynamic(img, *n, h, ResizeOptions::new())
+                resize_dynamic(img, *n, h, ResizeOptions::new(), &mut stage_budget)?
             } else {
                 let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
-                resize_dynamic(img, w, *n, ResizeOptions::new())
+                resize_dynamic(img, w, *n, ResizeOptions::new(), &mut stage_budget)?
             }
         }
         Size::MaxLongEdge(n) => {
             if img.width() >= img.height() {
                 let h = ((img.height() as f64 * *n as f64 / img.width() as f64) as u32).max(1);
-                resize_dynamic(img, *n, h, ResizeOptions::new())
+                resize_dynamic(img, *n, h, ResizeOptions::new(), &mut stage_budget)?
             } else {
                 let w = ((img.width() as f64 * *n as f64 / img.height() as f64) as u32).max(1);
-                resize_dynamic(img, w, *n, ResizeOptions::new())
+                resize_dynamic(img, w, *n, ResizeOptions::new(), &mut stage_budget)?
             }
         }
         Size::Percent(p) => {
             let w = ((img.width() as f64 * p) as u32).max(1);
             let h = ((img.height() as f64 * p) as u32).max(1);
-            resize_dynamic(img, w, h, ResizeOptions::new())
+            resize_dynamic(img, w, h, ResizeOptions::new(), &mut stage_budget)?
         }
     };
     Ok((out, note))
@@ -5289,6 +5809,28 @@ fn svg_target_dims(native: (u32, u32), size: Option<&Size>) -> ((u32, u32), bool
     }
 }
 
+fn clamp_dims_proportional(w: f64, h: f64, max_dim: u32) -> (u32, u32) {
+    let max_f = max_dim as f64;
+    let long = w.max(h);
+    let (cw, ch) = if long.is_finite() && long > max_f {
+        let k = max_f / long;
+        (w * k, h * k)
+    } else {
+        (w, h)
+    };
+    let rw = if cw.is_finite() {
+        (cw.round() as u32).clamp(1, max_dim)
+    } else {
+        max_dim
+    };
+    let rh = if ch.is_finite() {
+        (ch.round() as u32).clamp(1, max_dim)
+    } else {
+        max_dim
+    };
+    (rw, rh)
+}
+
 fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
     let ((tw, th), exact) = svg_target_dims(native, config.target_size.as_ref());
     if config.trim.is_none() {
@@ -5296,13 +5838,19 @@ fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
     }
     let (nw, nh) = (native.0.max(1), native.1.max(1));
     if matches!(config.target_size, Some(Size::Percent(_))) {
-        return ((nw.min(trim::MAX_CANVAS_DIM), nh.min(trim::MAX_CANVAS_DIM)), false);
+        return (
+            clamp_dims_proportional(nw as f64, nh as f64, trim::MAX_CANVAS_DIM),
+            false,
+        );
     }
     let scale = 1.0f64
         .max(tw as f64 / nw as f64)
         .max(th as f64 / nh as f64);
-    let rw = ((nw as f64 * scale).round() as u32).clamp(1, trim::MAX_CANVAS_DIM);
-    let rh = ((nh as f64 * scale).round() as u32).clamp(1, trim::MAX_CANVAS_DIM);
+    let (rw, rh) = clamp_dims_proportional(
+        nw as f64 * scale,
+        nh as f64 * scale,
+        trim::MAX_CANVAS_DIM,
+    );
     ((rw, rh), false)
 }
 
@@ -5311,16 +5859,22 @@ fn resize_dynamic(
     w: u32,
     h: u32,
     opts: ResizeOptions,
-) -> image::DynamicImage {
+    stage_budget: &mut Option<&mut StageBudget<'_>>,
+) -> Result<image::DynamicImage> {
+    let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
     if img.pixel_type().is_none() {
-        return img.resize_exact(w, h, FilterType::Lanczos3);
+        check_fallback_resize_peak(img.width(), img.height(), w, h, bpp, stage_budget)?;
+        return Ok(img.resize_exact(w, h, FilterType::Lanczos3));
     }
     let mut dst = image::DynamicImage::new(w, h, img.color());
     let mut resizer = Resizer::new();
     if resizer.resize(&img, &mut dst, &opts).is_ok() {
-        dst
+        Ok(dst)
     } else {
-        img.resize_exact(w, h, FilterType::Lanczos3)
+        drop(resizer);
+        drop(dst);
+        check_fallback_resize_peak(img.width(), img.height(), w, h, bpp, stage_budget)?;
+        Ok(img.resize_exact(w, h, FilterType::Lanczos3))
     }
 }
 
@@ -5388,10 +5942,22 @@ fn unsharp_plane(buf: &mut [u8], w: usize, h: usize, ch: usize, threshold: i32) 
 
 // ── save_image ────────────────────────────────────────────────
 
-fn save_image(img: &image::DynamicImage, out: &Path, config: &Config, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<()> {
+fn save_image(
+    img: &image::DynamicImage,
+    out: &Path,
+    config: &Config,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+    allow_replace: bool,
+) -> Result<PathBuf> {
     let exif = if config.keep_exif { exif } else { None };
     let bytes = encode_to_vec(img, config, icc, exif)?;
-    atomic_write(out, &bytes)
+    if allow_replace {
+        atomic_write(out, &bytes)?;
+        Ok(out.to_path_buf())
+    } else {
+        atomic_write_no_replace(out, &bytes)
+    }
 }
 
 fn temp_path(out: &Path) -> PathBuf {
@@ -5403,6 +5969,22 @@ fn temp_path(out: &Path) -> PathBuf {
 
 fn atomic_write(out: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_with(out, |tmp| Ok(fs::write(tmp, bytes)?))
+}
+
+fn atomic_write_no_replace(preferred: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let preferred_fs = fs_path(preferred);
+    let tmp = temp_path(&preferred_fs);
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    match publish_temp_no_replace(&tmp, preferred, 0) {
+        Ok(published) => Ok(published),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 fn atomic_write_with<F>(out: &Path, write: F) -> Result<()>
@@ -5830,12 +6412,14 @@ impl MergeWindow {
             if st.next_claim >= self.estimates.len() {
                 return None;
             }
-            let is_head = st.next_claim == st.next_write;
-            let ahead = st.next_claim.saturating_sub(st.next_write);
+            let idx = st.next_claim;
+            let est = self.estimates[idx];
+            let is_head = idx == st.next_write;
+            let ahead = idx.saturating_sub(st.next_write);
             let committed = st.reserved_bytes.saturating_add(st.buffered_bytes);
-            if is_head || (ahead < self.max_ahead && committed < self.max_bytes) {
-                let idx = st.next_claim;
-                let est = self.estimates[idx];
+            if is_head
+                || (ahead < self.max_ahead && committed.saturating_add(est) <= self.max_bytes)
+            {
                 st.next_claim += 1;
                 st.reserved_bytes = st.reserved_bytes.saturating_add(est);
                 return Some((idx, est));
@@ -5986,6 +6570,17 @@ fn merge_path_plans(
     plans
 }
 
+pub(crate) fn effective_threads(threads: usize) -> usize {
+    if threads == 0 {
+        return 0;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let cap = cpus.saturating_mul(2).clamp(1, 64);
+    threads.min(cap)
+}
+
 fn merge_chunk_workers(slice_len: usize, config: &Config) -> usize {
     if config.cut {
         1
@@ -5993,11 +6588,9 @@ fn merge_chunk_workers(slice_len: usize, config: &Config) -> usize {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let cap = cpus.saturating_mul(2).clamp(1, 64);
-        let max_w = if config.threads > 0 {
-            config.threads.min(cap)
-        } else {
-            cpus.min(cap)
+        let max_w = match effective_threads(config.threads) {
+            0 => cpus.min(64),
+            t => t,
         };
         max_w.min(slice_len).max(1)
     }
@@ -6158,8 +6751,8 @@ fn merge_groups_to_pdfs(
     let mut consume_item = |flat_idx: usize, res: PdfTaskResult| {
         let item = &flat_ref[flat_idx];
         if item.is_first_in_group {
-            let out_file = fs_path(&planned_groups[item.group_idx].out_file);
-            let tmp = temp_path(&out_file);
+            let out_file = planned_groups[item.group_idx].out_file.clone();
+            let tmp = temp_path(&fs_path(&out_file));
             let opened = match crate::pdf::PdfSink::create(&tmp) {
                 Ok(mut sink) => match sink.write_catalog() {
                     Ok(()) => Ok(sink),
@@ -6237,8 +6830,8 @@ fn merge_groups_to_pdfs(
                             match sink.finish(act.written) {
                                 Ok(size) => {
                                     drop(sink);
-                                    match fs::rename(&act.tmp, &act.out_file) {
-                                        Ok(()) => {
+                                    match publish_temp_no_replace(&act.tmp, &act.out_file, 0) {
+                                        Ok(_) => {
                                             stat_out.fetch_add(size, Ordering::Relaxed);
                                         }
                                         Err(e) => {
@@ -8297,8 +8890,15 @@ fn run_max_merge_engine(
         }
 
         if let Some(ref staged_pdf) = g.staged_pdf_path {
-            match finalize_staged_file(staged_pdf, &g.final_path) {
-                Ok(()) => {
+            match finalize_staged_file(staged_pdf, &g.final_path, false) {
+                Ok(published) => {
+                    g.final_path = published;
+                    g.display_name = g
+                        .final_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
                     let actual_len = fs::metadata(fs_path(&g.final_path))
                         .map(|m| m.len())
                         .unwrap_or(g.pdf_bytes);
@@ -11511,14 +12111,15 @@ mod trim_tests {
         assert!(w <= 64, "merge_chunk_workers must cap excessive --threads to <= 64 (got {w})");
         assert!(w >= 1);
 
-        // Verify MergeWindow reserves estimates at claim() and wakes waiters on settle().
-        let win = MergeWindow::with_max_bytes(vec![80, 80, 80], 4, 100);
+        // Verify strict MergeWindow reserve limit (`committed + est <= max_bytes` for non-head)
+        // while still allowing oversized head-of-line items (`is_head`) without deadlock.
+        let win = MergeWindow::with_max_bytes(vec![60, 40, 80], 4, 100);
         let (idx0, est0) = win.claim().unwrap();
-        assert_eq!((idx0, est0), (0, 80));
-        // Second item can still be claimed while committed (80) < max_bytes (100).
+        assert_eq!((idx0, est0), (0, 60));
+        // Second item fits strictly: committed (60) + est (40) == 100 <= max_bytes (100).
         let (idx1, est1) = win.claim().unwrap();
-        assert_eq!((idx1, est1), (1, 80));
-        // Now committed = 160 >= 100, so claiming item 2 must block until settle reduces committed < 100.
+        assert_eq!((idx1, est1), (1, 40));
+        // Item 2 (est=80) must wait until committed + 80 <= 100 (i.e. committed <= 20).
         let win_ref = &win;
         let claimed2 = std::sync::atomic::AtomicBool::new(false);
         let claimed2_ref = &claimed2;
@@ -11531,13 +12132,23 @@ mod trim_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             assert!(
                 !claimed2.load(Ordering::SeqCst),
-                "item 2 must wait while in-flight reserved bytes >= max_bytes"
+                "item 2 must wait while committed + est > max_bytes"
             );
-            // Settle item 0 and item 1 to much smaller actual sizes (10 + 10 = 20 < 100).
+            // Settle item 0 to 10 -> committed = 10 + 40 = 50; 50 + 80 = 130 > 100 -> must STILL wait!
             win.settle(est0, 10);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                !claimed2.load(Ordering::SeqCst),
+                "item 2 must still wait when committed (50) + est (80) > max_bytes (100)"
+            );
+            // Settle item 1 to 10 -> committed = 20; 20 + 80 = 100 <= 100 -> must proceed!
             win.settle(est1, 10);
         });
-        assert!(claimed2.load(Ordering::SeqCst), "item 2 must proceed once settle frees reserved bytes");
+        assert!(claimed2.load(Ordering::SeqCst), "item 2 must proceed once committed + est <= max_bytes");
+
+        // Head-of-line item larger than max_bytes must still be admitted immediately (no deadlock).
+        let win_big = MergeWindow::with_max_bytes(vec![200, 80], 4, 100);
+        assert_eq!(win_big.claim(), Some((0, 200)));
     }
 
     #[test]
@@ -11917,6 +12528,392 @@ mod trim_tests {
         assert!(out_svg.get_pixel(out_svg.width() - 60, out_svg.height() / 2).0[3] >= trim::ALPHA_THRESHOLD_U8);
         assert_eq!(out_svg.get_pixel(out_svg.width() - 71, out_svg.height() / 2).0[3], 255);
         decoded_svg.release_permit();
+    }
+
+    #[test]
+    fn encode_permit_grows_or_rejects_after_trim_expands_jxl_encode_need() {
+        // 1) Unit check on a tight 720 MB budget: 1000x10000 JXL encode_need (~1152 MB) must be rejected.
+        let encode_1000x10000 = encode_need_for(1000, 10000, ImageFormat::Jxl);
+        assert!(encode_1000x10000 > 1_000_000_000);
+        let tight = crate::decode::MemBudget::new_for_test(720 * 1024 * 1024);
+        assert!(tight.acquire(100 * 1024 * 1024));
+        let mut permit_tight = MemPermit {
+            budget: &tight,
+            need: 100 * 1024 * 1024,
+        };
+        assert!(
+            adjust_permit_for_encode(&mut permit_tight, encode_1000x10000, 0, None).is_err(),
+            "encode_need exceeding budget total must be rejected"
+        );
+        drop(permit_tight);
+        assert_eq!(tight.used(), 0);
+
+        // 2) Unit check on a 1300 MB budget where a cached entry blocks immediate growth:
+        // adjust_permit_for_encode must evict the cache entry and grow the permit cleanly.
+        let room = crate::decode::MemBudget::new_for_test(1300 * 1024 * 1024);
+        assert!(room.acquire(100 * 1024 * 1024));
+        let mut permit_room = MemPermit {
+            budget: &room,
+            need: 100 * 1024 * 1024,
+        };
+        assert!(room.acquire(400 * 1024 * 1024));
+        struct SingleEvictor<'a>(std::sync::Mutex<Option<MemPermit<'a>>>);
+        impl MemEvictor for SingleEvictor<'_> {
+            fn cache_gen(&self) -> u64 {
+                0
+            }
+            fn evict_one(&self) -> bool {
+                self.0.lock().unwrap().take().is_some()
+            }
+        }
+        let evictor = SingleEvictor(std::sync::Mutex::new(Some(MemPermit {
+            budget: &room,
+            need: 400 * 1024 * 1024,
+        })));
+        adjust_permit_for_encode(&mut permit_room, encode_1000x10000, 0, Some(&evictor))
+            .expect("evicting cached permit should let encode permit grow");
+        assert_eq!(permit_room.need, encode_1000x10000);
+        assert!(evictor.0.lock().unwrap().is_none());
+        drop(evictor);
+        drop(permit_room);
+        assert_eq!(room.used(), 0);
+
+        // 3) Pipeline check: 1000x1000 PNG with a 100x1000 vertical strip + --trim=0 --size w1000 --format jxl
+        // expands to 1000x10000; if host budget can hold it, Decoded.permit.need must grow to encode_need_for(1000, 10000, Jxl).
+        let mut rgba = RgbaImage::from_pixel(1000, 1000, Rgba([0, 0, 0, 0]));
+        for y in 0..1000 {
+            for x in 450..550 {
+                rgba.put_pixel(x, y, Rgba([40, 120, 200, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+        let mut cfg = config_default();
+        cfg.trim = Some(TrimMargin::Px(0));
+        cfg.target_size = Some(Size::Width(1000));
+        cfg.format = ImageFormat::Jxl;
+        let full_encode = encode_1000x10000.saturating_add(png.len() as u64);
+        match run_pipeline(&png, &cfg, None, None, None, None) {
+            Ok((mut decoded, _)) => {
+                assert_eq!((decoded.img.width(), decoded.img.height()), (1000, 10000));
+                assert_eq!(
+                    decoded.permit.as_ref().map(|p| p.need),
+                    Some(full_encode),
+                    "Decoded.permit must grow to cover full 1000x10000 JXL encode_need"
+                );
+                decoded.release_permit();
+            }
+            Err(_) => {
+                assert!(
+                    full_encode > mem_budget().total(),
+                    "pipeline may only refuse when host budget < full JXL encode need"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_dct_downscale_restored_for_plain_percent_without_double_scaling() {
+        // Helper: 400x300 RGB JPEG
+        let rgb = image::RgbImage::from_pixel(400, 300, image::Rgb([80, 140, 200]));
+        let mut enc_cfg = config_default();
+        enc_cfg.format = ImageFormat::Jpeg;
+        enc_cfg.quality = 90;
+        let jpeg =
+            crate::encode::encode_to_vec(&image::DynamicImage::ImageRgb8(rgb), &enc_cfg, None, None)
+                .unwrap();
+
+        // 1) Plain --size 25% without --trim: dct_n = Some(2), output = 100x75 (NOT 25x18).
+        let mut c25 = config_default();
+        c25.format = ImageFormat::Png;
+        c25.target_size = Some(Size::Percent(0.25));
+        let pf25 = preflight_with_orient(true, &c25, false, (400, 300), None);
+        assert_eq!(pf25.dct_n, Some(2));
+        assert_eq!(pf25.target, (100, 75));
+        let (mut d25, up25) = run_pipeline(&jpeg, &c25, None, None, None, None).unwrap();
+        assert_eq!((d25.img.width(), d25.img.height()), (100, 75));
+        assert!(up25.is_none());
+        d25.release_permit();
+
+        // 2) Plain --size 40% without --trim: dct_n = Some(4), output = exact 160x120 (NOT 80x60!).
+        let mut c40 = config_default();
+        c40.format = ImageFormat::Png;
+        c40.target_size = Some(Size::Percent(0.40));
+        let pf40 = preflight_with_orient(true, &c40, false, (400, 300), None);
+        assert_eq!(pf40.dct_n, Some(4));
+        assert_eq!(pf40.target, (160, 120));
+        let (mut d40, up40) = run_pipeline(&jpeg, &c40, None, None, None, None).unwrap();
+        assert_eq!((d40.img.width(), d40.img.height()), (160, 120));
+        assert!(up40.is_none());
+        d40.release_permit();
+
+        // 3) --trim=0 --size 50%: dct_n = None, output = exact 200x150 (no double %).
+        let mut c_trim = config_default();
+        c_trim.format = ImageFormat::Png;
+        c_trim.trim = Some(TrimMargin::Px(0));
+        c_trim.target_size = Some(Size::Percent(0.50));
+        let pf_trim = preflight_with_orient(true, &c_trim, false, (400, 300), None);
+        assert_eq!(pf_trim.dct_n, None);
+        let (mut d_trim, _) = run_pipeline(&jpeg, &c_trim, None, None, None, None).unwrap();
+        assert_eq!((d_trim.img.width(), d_trim.img.height()), (200, 150));
+        d_trim.release_permit();
+
+        // 4) Large 12000x8000 JPEG --size 25% without --trim uses DCT 2/8 -> 3000x2000 and fits 256 MB (SEAMAESTRO_RAM_MB=400).
+        let pf_big = preflight_with_orient(true, &c25, false, (12000, 8000), None);
+        assert_eq!(pf_big.dct_n, Some(2));
+        assert_eq!(pf_big.target, (3000, 2000));
+        let mut c25_jpg = config_default();
+        c25_jpg.format = ImageFormat::Jpeg;
+        c25_jpg.target_size = Some(Size::Percent(0.25));
+        let need_big = compute_need_inner(
+            &jpeg,
+            12000,
+            8000,
+            3000,
+            2000,
+            (3000, 2000),
+            false,
+            &c25_jpg,
+        );
+        assert!(
+            need_big < 256 * 1024 * 1024,
+            "12000x8000 JPEG --size 25% via DCT 2/8 must fit in 256 MB budget, got {need_big}"
+        );
+    }
+
+    #[test]
+    fn rename_no_replace_and_auto_named_publish_never_overwrite_existing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "seamaestro_noreplace_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) rename_no_replace refuses to clobber an existing target and leaves both files intact.
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        fs::write(&src, b"NEW_DATA").unwrap();
+        fs::write(&dst, b"EXISTING").unwrap();
+        let err = rename_no_replace(&src, &dst)
+            .expect_err("rename_no_replace must refuse existing dst");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"EXISTING");
+        assert_eq!(fs::read(&src).unwrap(), b"NEW_DATA");
+
+        // 2) atomic_write_no_replace chooses the next free name (_1) and preserves both files.
+        let published = atomic_write_no_replace(&dst, b"SECOND").unwrap();
+        assert_ne!(published, dst);
+        assert_eq!(published.file_name().unwrap(), "dst_1.bin");
+        assert_eq!(fs::read(&dst).unwrap(), b"EXISTING");
+        assert_eq!(fs::read(&published).unwrap(), b"SECOND");
+
+        // 3) finalize_staged_file(allow_replace = false) picks _2 when dst and dst_1 exist.
+        let published2 = finalize_staged_file(&src, &dst, false).unwrap();
+        assert_eq!(published2.file_name().unwrap(), "dst_2.bin");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"EXISTING");
+        assert_eq!(fs::read(&published).unwrap(), b"SECOND");
+        assert_eq!(fs::read(&published2).unwrap(), b"NEW_DATA");
+
+        // 4) Explicit single --output (allow_replace = true) still overwrites existing dst.
+        let src2 = dir.join("src2.bin");
+        fs::write(&src2, b"EXPLICIT_OVERWRITE").unwrap();
+        let replaced = finalize_staged_file(&src2, &dst, true).unwrap();
+        assert_eq!(replaced, dst);
+        assert_eq!(fs::read(&dst).unwrap(), b"EXPLICIT_OVERWRITE");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage5_max_preserves_upscale_cap_and_pdf_preview_restores_trim_pad_scale() {
+        // 1) capped_target_size uses LongEdge when base size allowed upscaling, MaxLongEdge otherwise.
+        assert!(matches!(
+            capped_target_size(Some(&Size::LongEdge(2000)), 500),
+            Some(Size::LongEdge(500))
+        ));
+        assert!(matches!(
+            capped_target_size(None, 500),
+            Some(Size::MaxLongEdge(500))
+        ));
+        assert!(matches!(
+            capped_target_size(Some(&Size::MaxLongEdge(2000)), 500),
+            Some(Size::MaxLongEdge(500))
+        ));
+
+        // 2) 100x100 object + --trim=100 --size 2000 --format bmp --max 200kb -> Stage 5 cap=500 yields 500x500 (NOT 150x150).
+        let dir = std::env::temp_dir().join(format!(
+            "seamaestro_stage5_up_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("obj100.png");
+        let output = dir.join("obj100_2000_trim100.bmp");
+        let mut rgba = RgbaImage::from_pixel(140, 140, Rgba([0, 0, 0, 0]));
+        for y in 20..120 {
+            for x in 20..120 {
+                rgba.put_pixel(x, y, Rgba([((x * 7) % 255) as u8, ((y * 11) % 255) as u8, 120, 255]));
+            }
+        }
+        fs::write(&input, encode_rgba_png(&rgba)).unwrap();
+
+        let mut bmp_cfg = config_default();
+        bmp_cfg.format = ImageFormat::Bmp;
+        bmp_cfg.trim = Some(TrimMargin::Px(100));
+        bmp_cfg.target_size = Some(Size::LongEdge(2000));
+        bmp_cfg.max_bytes = Some(200_000);
+
+        let staging = max_size::StagingDir::create_near(&dir).unwrap();
+        let res = run_max_engine(
+            &[(input.clone(), output.clone())],
+            staging.path(),
+            &bmp_cfg,
+            200_000,
+            1,
+            &None,
+        );
+        staging.cleanup();
+        let entry = match &res.entries[0] {
+            TaskOutcome::Ok(e) => e,
+            TaskOutcome::Err(err) => panic!("Stage 5 BMP failed: {err}"),
+        };
+        assert_eq!(
+            (entry.out_w, entry.out_h),
+            (500, 500),
+            "previously upscaled 2000x2000 frame must cap cleanly to 500x500, not collapse to 150x150"
+        );
+
+        // 3) PDF + --trim=300 --max 20kb --preview: StagedEntry preserves trim_pad_scale so write_final_preview succeeds.
+        let pdf_in = dir.join("big_card.png");
+        let pdf_out = dir.join("big_card_trim300.pdf");
+        let preview_dir = dir.join("previews");
+        let mut big = RgbaImage::from_pixel(1200, 1200, Rgba([0, 0, 0, 0]));
+        let mut state: u32 = 0xDEAD_BEEF;
+        for y in 100..1100 {
+            for x in 100..1100 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let r = (state >> 24) as u8;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let g = (state >> 24) as u8;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let b = (state >> 24) as u8;
+                big.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        fs::write(&pdf_in, encode_rgba_png(&big)).unwrap();
+
+        let mut pdf_cfg = config_default();
+        pdf_cfg.format = ImageFormat::Pdf;
+        pdf_cfg.trim = Some(TrimMargin::Px(300));
+        pdf_cfg.max_bytes = Some(20_000);
+        pdf_cfg.preview_dir = Some(preview_dir.to_string_lossy().into_owned());
+
+        let staging2 = max_size::StagingDir::create_near(&dir).unwrap();
+        let res2 = run_max_engine(
+            &[(pdf_in.clone(), pdf_out.clone())],
+            staging2.path(),
+            &pdf_cfg,
+            20_000,
+            1,
+            &None,
+        );
+        staging2.cleanup();
+        let pdf_entry = match &res2.entries[0] {
+            TaskOutcome::Ok(e) => e,
+            TaskOutcome::Err(err) => panic!("Stage 5 PDF failed: {err}"),
+        };
+        assert_eq!(pdf_entry.out_w.max(pdf_entry.out_h), max_size::MIN_LONG_SIDE);
+        assert!(
+            pdf_entry.trim_pad_scale.is_some(),
+            "Stage 5 must preserve trim_pad_scale on StagedEntry"
+        );
+        write_final_preview(pdf_entry, &pdf_cfg, None)
+            .expect("write_final_preview must restore trim_pad_scale without impossible-margin error");
+        let preview_files: Vec<_> = fs::read_dir(&preview_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(preview_files.len(), 1, "expected 1 preview PNG");
+        let p_bytes = fs::read(&preview_files[0]).unwrap();
+        let (p_img, _, _) = decode_image(&p_bytes, Some(&preview_files[0]), None, None, false).unwrap();
+        assert_eq!((p_img.width(), p_img.height()), (500, 500));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_dimensions_memory_estimate_and_svg_proportional_clamp_and_threads_cap() {
+        // 1) RGBA 1x10000 + --trim=0 --size 1000x1000 must NOT inflate pre-decode estimate via cover-crop (1000x10_000_000).
+        let strip = RgbaImage::from_pixel(1, 10000, Rgba([10, 200, 90, 255]));
+        let png = encode_rgba_png(&strip);
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(0));
+        cfg.target_size = Some(Size::Dimensions(1000, 1000));
+
+        let pre_need = compute_need_inner(&png, 1, 10000, 1, 10000, (1, 10000), false, &cfg);
+        let post_need = post_decode_stage_need((1, 10000), (1000, 1000), 4, true, &cfg);
+        assert!(
+            pre_need < 256 * 1024 * 1024 && post_need < 256 * 1024 * 1024,
+            "1x10000 --trim=0 --size 1000x1000 estimate inflated: pre={pre_need}, post={post_need}"
+        );
+        let (mut decoded, _) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        assert_eq!((decoded.img.width(), decoded.img.height()), (1000, 1000));
+        decoded.release_permit();
+
+        // 2) SVG 65536x256 with --trim clamps both axes proportionally to 32768x128.
+        let mut svg_cfg = config_default();
+        svg_cfg.trim = Some(TrimMargin::Px(0));
+        let ((rw, rh), exact) = svg_render_dims((65536, 256), &svg_cfg);
+        assert_eq!((rw, rh), (32768, 128));
+        assert!(!exact);
+
+        // 3) effective_threads caps excessive values to <= 64 while preserving 0 (auto) and 1.
+        assert_eq!(effective_threads(0), 0);
+        assert_eq!(effective_threads(1), 1);
+        let capped = effective_threads(9999);
+        assert!((1..=64).contains(&capped), "effective_threads(9999)={capped} out of 1..=64");
+    }
+
+    #[test]
+    fn read_file_into_permit_respects_budget_bounds_and_grows_within_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "seamaestro_read_bound_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        let payload = vec![0xABu8; 200_000];
+        fs::write(&file_path, &payload).unwrap();
+
+        // Tight budget (100_000 B) must refuse 200_000 B file without exceeding permit.
+        let tight = crate::decode::MemBudget::new_for_test(100_000);
+        assert!(tight.acquire(50_000));
+        let mut p_tight = MemPermit {
+            budget: &tight,
+            need: 50_000,
+        };
+        assert!(read_file_into_permit(&file_path, &mut p_tight, None).is_err());
+        drop(p_tight);
+        assert_eq!(tight.used(), 0);
+
+        // Sufficient budget (300_000 B) starting from small permit (1024 B) grows cleanly.
+        let ok_budget = crate::decode::MemBudget::new_for_test(300_000);
+        assert!(ok_budget.acquire(1024));
+        let mut p_ok = MemPermit {
+            budget: &ok_budget,
+            need: 1024,
+        };
+        let got = read_file_into_permit(&file_path, &mut p_ok, None).unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert!(p_ok.need >= payload.len() as u64);
+        drop(p_ok);
+        assert_eq!(ok_budget.used(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

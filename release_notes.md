@@ -23,8 +23,10 @@ both CLI and exe-rename forms. When combined with `--size` or print sizes in
 `cm`, the trimmed subject is fitted directly into the exact target dimensions
 with exact final margins (e.g. `--trim 5mm --size w20cm` gives an exact 20 cm
 width and 5 mm borders on all four sides; two-sided sizes like `1000x1000` or
-`w20cm_h10cm` centre-fit the whole subject without clipping). Works in both
-Light and Cut builds.
+`w20cm_h10cm` centre-fit the whole subject without clipping). When combined with
+`--crop`/`--scan`, padding is added before page deskew/crop, and when `--max`
+downscales a frame to meet the size limit, fixed margins scale proportionally
+with the reduction. Works in both Light and Cut builds.
 
 ## 🐛 Bug Fixes & Performance
 

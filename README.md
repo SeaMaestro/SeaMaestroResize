@@ -339,6 +339,9 @@ on all four sides.
   percentage margins scale proportionally with the trimmed subject. Two-sided
   sizes (`1000x1000`, `w20cm_h10cm`) fit the entire trimmed subject centred
   inside the margin box (**contain / aspect-fit**) without clipping edges.
+  When `--trim` is combined with `--crop`/`--scan`, padding is applied before
+  page deskew/crop, and when `--max` downscales a frame to meet the size limit,
+  fixed margins scale proportionally with the reduction.
 
 ## Examples
 

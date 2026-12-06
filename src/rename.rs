@@ -374,13 +374,23 @@ fn cut_format_default(config: &mut Config, format_named: bool) {
 }
 
 fn names_format(tokens: &[String]) -> bool {
+    let mut scratch = crate::config_default();
     for token in tokens {
-        let mut parts = Vec::new();
-        let mut failed = HashSet::new();
-        if split_parts_rec(token, &mut parts, &mut failed)
-            && parts.iter().any(|p| ImageFormat::from_str(p).is_some())
-        {
-            return true;
+        let mut single = scratch.clone();
+        if try_apply_single(&mut single, token) {
+            if ImageFormat::from_str(&token.to_lowercase()).is_some() {
+                return true;
+            }
+            scratch = single;
+            continue;
+        }
+        let mut branch = scratch.clone();
+        let mut saw_format = false;
+        if apply_parts_with_format(&mut branch, token, &mut saw_format) {
+            if saw_format {
+                return true;
+            }
+            scratch = branch;
         }
     }
     false
@@ -421,10 +431,24 @@ pub(crate) fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
     true
 }
 
-fn split_parts_rec<'a>(
-    remaining: &'a str,
-    out: &mut Vec<&'a str>,
+fn apply_parts(config: &mut Config, token: &str) -> bool {
+    let mut saw_format = false;
+    apply_parts_with_format(config, token, &mut saw_format)
+}
+
+fn apply_parts_with_format(config: &mut Config, token: &str, saw_format: &mut bool) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut failed = HashSet::new();
+    apply_parts_rec(config, token, &mut failed, saw_format)
+}
+
+fn apply_parts_rec(
+    config: &mut Config,
+    remaining: &str,
     failed: &mut HashSet<usize>,
+    saw_format: &mut bool,
 ) -> bool {
     if remaining.is_empty() {
         return true;
@@ -437,58 +461,17 @@ fn split_parts_rec<'a>(
             if rest.len() == remaining.len() {
                 continue;
             }
-            let len = out.len();
-            out.push(matched);
-            if split_parts_rec(rest, out, failed) {
-                return true;
-            }
-            out.truncate(len);
-        }
-        failed.insert(remaining.len());
-        return false;
-    }
-    let Some((matched, rest)) = try_match_at_start(remaining) else {
-        failed.insert(remaining.len());
-        return false;
-    };
-    if rest.len() == remaining.len() {
-        failed.insert(remaining.len());
-        return false;
-    }
-    out.push(matched);
-    if split_parts_rec(rest, out, failed) {
-        true
-    } else {
-        out.pop();
-        failed.insert(remaining.len());
-        false
-    }
-}
-
-fn apply_parts(config: &mut Config, token: &str) -> bool {
-    if token.is_empty() {
-        return false;
-    }
-    let mut failed = HashSet::new();
-    apply_parts_rec(config, token, &mut failed)
-}
-
-fn apply_parts_rec(config: &mut Config, remaining: &str, failed: &mut HashSet<usize>) -> bool {
-    if remaining.is_empty() {
-        return true;
-    }
-    if failed.contains(&remaining.len()) {
-        return false;
-    }
-    if let Some(candidates) = max_match_candidates(remaining).or_else(|| trim_match_candidates(remaining)) {
-        for (matched, rest) in candidates {
-            if rest.len() == remaining.len() {
-                continue;
-            }
             let mut branch = config.clone();
-            if try_apply_single(&mut branch, matched) && apply_parts_rec(&mut branch, rest, failed) {
-                *config = branch;
-                return true;
+            let mut branch_fmt = *saw_format;
+            if try_apply_single(&mut branch, matched) {
+                if ImageFormat::from_str(&matched.to_lowercase()).is_some() {
+                    branch_fmt = true;
+                }
+                if apply_parts_rec(&mut branch, rest, failed, &mut branch_fmt) {
+                    *config = branch;
+                    *saw_format = branch_fmt;
+                    return true;
+                }
             }
         }
         failed.insert(remaining.len());
@@ -504,7 +487,7 @@ fn apply_parts_rec(config: &mut Config, remaining: &str, failed: &mut HashSet<us
     }
     if let Some(l) = Lang::from_code(matched) {
         config.lang = l;
-        if apply_parts_rec(config, rest, failed) {
+        if apply_parts_rec(config, rest, failed, saw_format) {
             return true;
         }
         failed.insert(remaining.len());
@@ -514,7 +497,10 @@ fn apply_parts_rec(config: &mut Config, remaining: &str, failed: &mut HashSet<us
         failed.insert(remaining.len());
         return false;
     }
-    if apply_parts_rec(config, rest, failed) {
+    if ImageFormat::from_str(&matched.to_lowercase()).is_some() {
+        *saw_format = true;
+    }
+    if apply_parts_rec(config, rest, failed, saw_format) {
         true
     } else {
         failed.insert(remaining.len());
@@ -1271,14 +1257,18 @@ mod tests {
 
     #[test]
     fn rejected_glued_token_does_not_override_cut_png_default() {
-        let stem = "SeaMaestroCut_trim20pngZ";
-        let mut c = Config::from_stem(stem).expect("stem parses with ignored token");
-        assert!(c.cut);
-        assert!(!names_format(&stem_tokens(stem)), "rejected token must not count as naming a format");
-        cut_format_default(&mut c, names_format(&stem_tokens(stem)));
-        assert!(
-            matches!(c.format, ImageFormat::Png),
-            "Cut build must keep default PNG when glued format token was rejected"
-        );
+        for stem in ["SeaMaestroCut_trim20pngZ", "SeaMaestroCut_q0png"] {
+            let mut c = Config::from_stem(stem).expect("stem parses with ignored token");
+            assert!(c.cut, "stem {stem} must keep cut=true");
+            assert!(
+                !names_format(&stem_tokens(stem)),
+                "rejected token in {stem} must not count as naming a format"
+            );
+            cut_format_default(&mut c, names_format(&stem_tokens(stem)));
+            assert!(
+                matches!(c.format, ImageFormat::Png),
+                "Cut build must keep default PNG when glued format token in {stem} was rejected"
+            );
+        }
     }
 }

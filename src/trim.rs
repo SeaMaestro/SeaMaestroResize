@@ -620,8 +620,8 @@ fn check_canvas_dims(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-fn scaled_dim_checked(base: u32, scale: f64, known_other: u32, other_is_w: bool) -> Result<u32> {
-    let v = (base as f64 * scale).round();
+fn scaled_f64_checked(value: f64, scale: f64, known_other: u32, other_is_w: bool) -> Result<u32> {
+    let v = (value * scale).round();
     if !v.is_finite() || v > MAX_CANVAS_DIM as f64 {
         let display_v = if v.is_finite() && v >= 0.0 && v <= u32::MAX as f64 {
             v as u32
@@ -641,6 +641,10 @@ fn scaled_dim_checked(base: u32, scale: f64, known_other: u32, other_is_w: bool)
         );
     }
     Ok((v as u32).max(1))
+}
+
+fn scaled_dim_checked(base: u32, scale: f64, known_other: u32, other_is_w: bool) -> Result<u32> {
+    scaled_f64_checked(base as f64, scale, known_other, other_is_w)
 }
 
 fn checked_padded_dim(inner: u32, pad: u32) -> u32 {
@@ -728,216 +732,277 @@ pub(crate) fn plan_trim_fit(
         }
         crate::Size::Width(w_target) => {
             let tw = (*w_target).max(1);
-            let pad = match fixed_pad {
-                Some(p) => {
-                    if (p as u64).saturating_mul(2) >= tw as u64 {
-                        if auto_scaled {
-                            tw.saturating_sub(1) / 2
-                        } else {
-                            return Err(trim_margin_too_large_err(p, &tw.to_string()));
-                        }
+            if let Some(p) = fixed_pad {
+                let pad = if (p as u64).saturating_mul(2) >= tw as u64 {
+                    if auto_scaled {
+                        tw.saturating_sub(1) / 2
                     } else {
-                        p
+                        return Err(trim_margin_too_large_err(p, &tw.to_string()));
                     }
-                }
-                None => {
-                    let pct = match margin {
-                        TrimMargin::Percent(pct) => pct,
-                        _ => unreachable!(),
-                    };
-                    let src_pad = b_long as f64 * pct / 100.0;
-                    let comp_w = bw as f64 + 2.0 * src_pad;
-                    let scale = tw as f64 / comp_w;
-                    ((src_pad * scale).round().max(0.0) as u32).min(tw.saturating_sub(1) / 2)
-                }
-            };
-            let inner_w = tw - 2 * pad;
-            let inner_h = scaled_dim_checked(bh, inner_w as f64 / bw as f64, tw, true)?;
-            let out_w = tw;
-            let out_h = checked_padded_dim(inner_h, pad);
-            check_canvas_dims(out_w, out_h)?;
-            Ok(FitPlan {
-                out_w,
-                out_h,
-                inner_w,
-                inner_h,
-                dst_x: pad,
-                dst_y: pad,
-                pad,
-            })
+                } else {
+                    p
+                };
+                let inner_w = tw - 2 * pad;
+                let inner_h = scaled_dim_checked(bh, inner_w as f64 / bw as f64, tw, true)?;
+                let out_w = tw;
+                let out_h = checked_padded_dim(inner_h, pad);
+                check_canvas_dims(out_w, out_h)?;
+                Ok(FitPlan {
+                    out_w,
+                    out_h,
+                    inner_w,
+                    inner_h,
+                    dst_x: pad,
+                    dst_y: pad,
+                    pad,
+                })
+            } else {
+                let pct = match margin {
+                    TrimMargin::Percent(pct) => pct,
+                    _ => unreachable!(),
+                };
+                let src_pad = b_long as f64 * pct / 100.0;
+                let comp_w = bw as f64 + 2.0 * src_pad;
+                let comp_h = bh as f64 + 2.0 * src_pad;
+                let scale = tw as f64 / comp_w;
+                let out_w = tw;
+                let inner_w = ((bw as f64 * scale).round() as u32).clamp(1, out_w);
+                let inner_h = scaled_dim_checked(bh, scale, out_w, true)?;
+                let out_h = scaled_f64_checked(comp_h, scale, out_w, true)?.max(inner_h);
+                check_canvas_dims(out_w, out_h)?;
+                let dst_x = (out_w - inner_w) / 2;
+                let dst_y = (out_h - inner_h) / 2;
+                let pad = ((src_pad * scale).round().max(0.0) as u32)
+                    .min(dst_x)
+                    .min(dst_y);
+                Ok(FitPlan {
+                    out_w,
+                    out_h,
+                    inner_w,
+                    inner_h,
+                    dst_x,
+                    dst_y,
+                    pad,
+                })
+            }
         }
         crate::Size::Height(h_target) => {
             let th = (*h_target).max(1);
-            let pad = match fixed_pad {
-                Some(p) => {
-                    if (p as u64).saturating_mul(2) >= th as u64 {
-                        if auto_scaled {
-                            th.saturating_sub(1) / 2
-                        } else {
-                            return Err(trim_margin_too_large_err(p, &th.to_string()));
-                        }
+            if let Some(p) = fixed_pad {
+                let pad = if (p as u64).saturating_mul(2) >= th as u64 {
+                    if auto_scaled {
+                        th.saturating_sub(1) / 2
                     } else {
-                        p
+                        return Err(trim_margin_too_large_err(p, &th.to_string()));
                     }
-                }
-                None => {
-                    let pct = match margin {
-                        TrimMargin::Percent(pct) => pct,
-                        _ => unreachable!(),
-                    };
-                    let src_pad = b_long as f64 * pct / 100.0;
-                    let comp_h = bh as f64 + 2.0 * src_pad;
-                    let scale = th as f64 / comp_h;
-                    ((src_pad * scale).round().max(0.0) as u32).min(th.saturating_sub(1) / 2)
-                }
-            };
-            let inner_h = th - 2 * pad;
-            let inner_w = scaled_dim_checked(bw, inner_h as f64 / bh as f64, th, false)?;
-            let out_w = checked_padded_dim(inner_w, pad);
-            let out_h = th;
-            check_canvas_dims(out_w, out_h)?;
-            Ok(FitPlan {
-                out_w,
-                out_h,
-                inner_w,
-                inner_h,
-                dst_x: pad,
-                dst_y: pad,
-                pad,
-            })
+                } else {
+                    p
+                };
+                let inner_h = th - 2 * pad;
+                let inner_w = scaled_dim_checked(bw, inner_h as f64 / bh as f64, th, false)?;
+                let out_w = checked_padded_dim(inner_w, pad);
+                let out_h = th;
+                check_canvas_dims(out_w, out_h)?;
+                Ok(FitPlan {
+                    out_w,
+                    out_h,
+                    inner_w,
+                    inner_h,
+                    dst_x: pad,
+                    dst_y: pad,
+                    pad,
+                })
+            } else {
+                let pct = match margin {
+                    TrimMargin::Percent(pct) => pct,
+                    _ => unreachable!(),
+                };
+                let src_pad = b_long as f64 * pct / 100.0;
+                let comp_w = bw as f64 + 2.0 * src_pad;
+                let comp_h = bh as f64 + 2.0 * src_pad;
+                let scale = th as f64 / comp_h;
+                let out_h = th;
+                let inner_h = ((bh as f64 * scale).round() as u32).clamp(1, out_h);
+                let inner_w = scaled_dim_checked(bw, scale, out_h, false)?;
+                let out_w = scaled_f64_checked(comp_w, scale, out_h, false)?.max(inner_w);
+                check_canvas_dims(out_w, out_h)?;
+                let dst_x = (out_w - inner_w) / 2;
+                let dst_y = (out_h - inner_h) / 2;
+                let pad = ((src_pad * scale).round().max(0.0) as u32)
+                    .min(dst_x)
+                    .min(dst_y);
+                Ok(FitPlan {
+                    out_w,
+                    out_h,
+                    inner_w,
+                    inner_h,
+                    dst_x,
+                    dst_y,
+                    pad,
+                })
+            }
         }
         crate::Size::LongEdge(l_target) | crate::Size::MaxLongEdge(l_target) => {
             let tl = (*l_target).max(1);
             let is_max = matches!(size, crate::Size::MaxLongEdge(_));
-            let pad = match fixed_pad {
-                Some(p) => {
-                    let eff_p = if (p as u64).saturating_mul(2) >= tl as u64 {
-                        if auto_scaled {
-                            tl.saturating_sub(1) / 2
-                        } else {
-                            return Err(trim_margin_too_large_err(p, &tl.to_string()));
-                        }
+            if let Some(p) = fixed_pad {
+                let pad = if (p as u64).saturating_mul(2) >= tl as u64 {
+                    if auto_scaled {
+                        tl.saturating_sub(1) / 2
                     } else {
-                        p
-                    };
-                    if is_max
-                        && (b_long as u64).saturating_add((eff_p as u64).saturating_mul(2))
-                            <= tl as u64
-                    {
-                        let out_w = checked_padded_dim(bw, eff_p);
-                        let out_h = checked_padded_dim(bh, eff_p);
-                        check_canvas_dims(out_w, out_h)?;
-                        return Ok(FitPlan {
-                            out_w,
-                            out_h,
-                            inner_w: bw,
-                            inner_h: bh,
-                            dst_x: eff_p,
-                            dst_y: eff_p,
-                            pad: eff_p,
-                        });
+                        return Err(trim_margin_too_large_err(p, &tl.to_string()));
                     }
-                    eff_p
+                } else {
+                    p
+                };
+                if is_max
+                    && (b_long as u64).saturating_add((pad as u64).saturating_mul(2))
+                        <= tl as u64
+                {
+                    let out_w = checked_padded_dim(bw, pad);
+                    let out_h = checked_padded_dim(bh, pad);
+                    check_canvas_dims(out_w, out_h)?;
+                    return Ok(FitPlan {
+                        out_w,
+                        out_h,
+                        inner_w: bw,
+                        inner_h: bh,
+                        dst_x: pad,
+                        dst_y: pad,
+                        pad,
+                    });
                 }
-                None => {
-                    let pct = match margin {
-                        TrimMargin::Percent(pct) => pct,
-                        _ => unreachable!(),
-                    };
-                    let natural_pad = ((b_long as f64 * pct / 100.0).round().max(0.0)) as u32;
-                    if is_max
-                        && (b_long as u64).saturating_add((natural_pad as u64).saturating_mul(2))
-                            <= tl as u64
-                    {
-                        let out_w = checked_padded_dim(bw, natural_pad);
-                        let out_h = checked_padded_dim(bh, natural_pad);
-                        check_canvas_dims(out_w, out_h)?;
-                        return Ok(FitPlan {
-                            out_w,
-                            out_h,
-                            inner_w: bw,
-                            inner_h: bh,
-                            dst_x: natural_pad,
-                            dst_y: natural_pad,
-                            pad: natural_pad,
-                        });
-                    }
-                    let src_pad = b_long as f64 * pct / 100.0;
-                    let comp_long = b_long as f64 + 2.0 * src_pad;
-                    let scale = tl as f64 / comp_long;
-                    ((src_pad * scale).round().max(0.0) as u32).min(tl.saturating_sub(1) / 2)
-                }
-            };
-            let inner_long = tl - 2 * pad;
-            let (inner_w, inner_h) = if bw >= bh {
-                let ih = ((bh as f64 * (inner_long as f64 / bw as f64)).round() as u32)
-                    .clamp(1, inner_long);
-                (inner_long, ih)
+                let inner_long = tl - 2 * pad;
+                let (inner_w, inner_h) = if bw >= bh {
+                    let ih = ((bh as f64 * (inner_long as f64 / bw as f64)).round() as u32)
+                        .clamp(1, inner_long);
+                    (inner_long, ih)
+                } else {
+                    let iw = ((bw as f64 * (inner_long as f64 / bh as f64)).round() as u32)
+                        .clamp(1, inner_long);
+                    (iw, inner_long)
+                };
+                let out_w = checked_padded_dim(inner_w, pad);
+                let out_h = checked_padded_dim(inner_h, pad);
+                check_canvas_dims(out_w, out_h)?;
+                Ok(FitPlan {
+                    out_w,
+                    out_h,
+                    inner_w,
+                    inner_h,
+                    dst_x: pad,
+                    dst_y: pad,
+                    pad,
+                })
             } else {
-                let iw = ((bw as f64 * (inner_long as f64 / bh as f64)).round() as u32)
-                    .clamp(1, inner_long);
-                (iw, inner_long)
-            };
-            let out_w = checked_padded_dim(inner_w, pad);
-            let out_h = checked_padded_dim(inner_h, pad);
-            check_canvas_dims(out_w, out_h)?;
-            Ok(FitPlan {
-                out_w,
-                out_h,
-                inner_w,
-                inner_h,
-                dst_x: pad,
-                dst_y: pad,
-                pad,
-            })
+                let pct = match margin {
+                    TrimMargin::Percent(pct) => pct,
+                    _ => unreachable!(),
+                };
+                let natural_pad = ((b_long as f64 * pct / 100.0).round().max(0.0)) as u32;
+                if is_max
+                    && (b_long as u64).saturating_add((natural_pad as u64).saturating_mul(2))
+                        <= tl as u64
+                {
+                    let out_w = checked_padded_dim(bw, natural_pad);
+                    let out_h = checked_padded_dim(bh, natural_pad);
+                    check_canvas_dims(out_w, out_h)?;
+                    return Ok(FitPlan {
+                        out_w,
+                        out_h,
+                        inner_w: bw,
+                        inner_h: bh,
+                        dst_x: natural_pad,
+                        dst_y: natural_pad,
+                        pad: natural_pad,
+                    });
+                }
+                let src_pad = b_long as f64 * pct / 100.0;
+                let comp_w = bw as f64 + 2.0 * src_pad;
+                let comp_h = bh as f64 + 2.0 * src_pad;
+                let scale = tl as f64 / comp_w.max(comp_h);
+                let (out_w, out_h) = if bw >= bh {
+                    (tl, ((comp_h * scale).round() as u32).clamp(1, tl))
+                } else {
+                    (((comp_w * scale).round() as u32).clamp(1, tl), tl)
+                };
+                let inner_w = ((bw as f64 * scale).round() as u32).clamp(1, out_w);
+                let inner_h = ((bh as f64 * scale).round() as u32).clamp(1, out_h);
+                check_canvas_dims(out_w, out_h)?;
+                let dst_x = (out_w - inner_w) / 2;
+                let dst_y = (out_h - inner_h) / 2;
+                let pad = ((src_pad * scale).round().max(0.0) as u32)
+                    .min(dst_x)
+                    .min(dst_y);
+                Ok(FitPlan {
+                    out_w,
+                    out_h,
+                    inner_w,
+                    inner_h,
+                    dst_x,
+                    dst_y,
+                    pad,
+                })
+            }
         }
         crate::Size::Dimensions(w_target, h_target) => {
             let tw = (*w_target).max(1);
             let th = (*h_target).max(1);
             check_canvas_dims(tw, th)?;
-            let pad = match fixed_pad {
-                Some(p) => {
-                    if (p as u64).saturating_mul(2) >= tw as u64
-                        || (p as u64).saturating_mul(2) >= th as u64
-                    {
-                        if auto_scaled {
-                            tw.min(th).saturating_sub(1) / 2
-                        } else {
-                            return Err(trim_margin_too_large_err(p, &format!("{tw}×{th}")));
-                        }
+            if let Some(p) = fixed_pad {
+                let pad = if (p as u64).saturating_mul(2) >= tw as u64
+                    || (p as u64).saturating_mul(2) >= th as u64
+                {
+                    if auto_scaled {
+                        tw.min(th).saturating_sub(1) / 2
                     } else {
-                        p
+                        return Err(trim_margin_too_large_err(p, &format!("{tw}×{th}")));
                     }
-                }
-                None => {
-                    let pct = match margin {
-                        TrimMargin::Percent(pct) => pct,
-                        _ => unreachable!(),
-                    };
-                    let src_pad = b_long as f64 * pct / 100.0;
-                    let comp_w = bw as f64 + 2.0 * src_pad;
-                    let comp_h = bh as f64 + 2.0 * src_pad;
-                    let scale = (tw as f64 / comp_w).min(th as f64 / comp_h);
-                    ((src_pad * scale).round().max(0.0) as u32)
-                        .min(tw.min(th).saturating_sub(1) / 2)
-                }
-            };
-            let avail_w = tw - 2 * pad;
-            let avail_h = th - 2 * pad;
-            let scale = (avail_w as f64 / bw as f64).min(avail_h as f64 / bh as f64);
-            let inner_w = ((bw as f64 * scale).round() as u32).clamp(1, avail_w);
-            let inner_h = ((bh as f64 * scale).round() as u32).clamp(1, avail_h);
-            let dst_x = (tw - inner_w) / 2;
-            let dst_y = (th - inner_h) / 2;
-            Ok(FitPlan {
-                out_w: tw,
-                out_h: th,
-                inner_w,
-                inner_h,
-                dst_x,
-                dst_y,
-                pad,
-            })
+                } else {
+                    p
+                };
+                let avail_w = tw - 2 * pad;
+                let avail_h = th - 2 * pad;
+                let scale = (avail_w as f64 / bw as f64).min(avail_h as f64 / bh as f64);
+                let inner_w = ((bw as f64 * scale).round() as u32).clamp(1, avail_w);
+                let inner_h = ((bh as f64 * scale).round() as u32).clamp(1, avail_h);
+                let dst_x = (tw - inner_w) / 2;
+                let dst_y = (th - inner_h) / 2;
+                Ok(FitPlan {
+                    out_w: tw,
+                    out_h: th,
+                    inner_w,
+                    inner_h,
+                    dst_x,
+                    dst_y,
+                    pad,
+                })
+            } else {
+                let pct = match margin {
+                    TrimMargin::Percent(pct) => pct,
+                    _ => unreachable!(),
+                };
+                let src_pad = b_long as f64 * pct / 100.0;
+                let comp_w = bw as f64 + 2.0 * src_pad;
+                let comp_h = bh as f64 + 2.0 * src_pad;
+                let scale = (tw as f64 / comp_w).min(th as f64 / comp_h);
+                let inner_w = ((bw as f64 * scale).round() as u32).clamp(1, tw);
+                let inner_h = ((bh as f64 * scale).round() as u32).clamp(1, th);
+                let dst_x = (tw - inner_w) / 2;
+                let dst_y = (th - inner_h) / 2;
+                let pad = ((src_pad * scale).round().max(0.0) as u32)
+                    .min(dst_x)
+                    .min(dst_y);
+                Ok(FitPlan {
+                    out_w: tw,
+                    out_h: th,
+                    inner_w,
+                    inner_h,
+                    dst_x,
+                    dst_y,
+                    pad,
+                })
+            }
         }
     }
 }
@@ -1004,6 +1069,43 @@ fn scan_bbox_and_soft(img: &DynamicImage) -> Option<BboxScan> {
         return Some(BboxScan { bbox, soft_sides });
     }
     None
+}
+
+/// Estimates peak RAM in bytes held during a `fast_image_resize 6.1.0` convolution resize:
+/// - live `src` buffer (`src_w × src_h × bpp`),
+/// - premultiplication copy (`alpha_buffer`, same size as `src`, ONLY when `has_alpha`),
+/// - intermediate 2-pass separable convolution buffer (`convolution_buffer`, ONLY when both axes change:
+///   `u8` runs vertical pass first → `<= src_w × dst_h`, while `u16`/`f32` runs horizontal pass first
+///   → `<= dst_w × src_h`; taking `max(src_w × dst_h, dst_w × src_h)` is exact for proportional resizes
+///   and upper-bounds both paths),
+/// - live `dst` buffer (`dst_w × dst_h × bpp`).
+pub(crate) fn resize_peak_bytes(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    bpp: u64,
+    has_alpha: bool,
+) -> u64 {
+    let bpp = bpp.max(1);
+    let src_bytes = (src_w as u64)
+        .saturating_mul(src_h as u64)
+        .saturating_mul(bpp);
+    let dst_bytes = (dst_w as u64)
+        .saturating_mul(dst_h as u64)
+        .saturating_mul(bpp);
+    let premul_bytes = if has_alpha { src_bytes } else { 0 };
+    let conv_bytes = if src_w != dst_w && src_h != dst_h {
+        let v_first = (src_w as u64).saturating_mul(dst_h as u64);
+        let h_first = (dst_w as u64).saturating_mul(src_h as u64);
+        v_first.max(h_first).saturating_mul(bpp)
+    } else {
+        0
+    };
+    src_bytes
+        .saturating_add(premul_bytes)
+        .saturating_add(conv_bytes)
+        .saturating_add(dst_bytes)
 }
 
 fn downscale_alpha_to_8bit(img: DynamicImage) -> DynamicImage {
@@ -1254,6 +1356,22 @@ pub(crate) fn trim_and_fit_with_guard(
     // Downscale 16-bit / 32F to 8-bit before allocating crop/resize/canvas
     // buffers when output format does not preserve high bit depth.
     if opts.downscale_to_8bit {
+        let downscaled_bpp: Option<u64> = match img.color() {
+            image::ColorType::La16 => Some(2),
+            image::ColorType::Rgba16 | image::ColorType::Rgba32F => Some(4),
+            _ => None,
+        };
+        if let Some(dst_bpp) = downscaled_bpp {
+            let src_bpp = u64::from(img.color().bytes_per_pixel()).max(1);
+            let px = (img.width() as u64).saturating_mul(img.height() as u64);
+            let cur_src_bytes = px.saturating_mul(src_bpp);
+            let downscaled_8bit_bytes = px.saturating_mul(dst_bpp);
+            let downscale_peak = cur_src_bytes.saturating_add(downscaled_8bit_bytes);
+            if downscale_peak > max_bytes {
+                return Err(crate::mem_too_large_err(downscale_peak, max_bytes));
+            }
+            reserve(downscale_peak)?;
+        }
         img = downscale_alpha_to_8bit(img);
     }
 
@@ -1271,14 +1389,14 @@ pub(crate) fn trim_and_fit_with_guard(
     } else {
         plan.pad
             .min(MAX_BLEED_DST_PX)
-            .min((MAX_BLEED_SRC_PX / sx).ceil().max(1.0) as u32)
+            .min((MAX_BLEED_SRC_PX / sx).floor() as u32)
     };
     let max_bleed_y = if plan.pad == 0 {
         0
     } else {
         plan.pad
             .min(MAX_BLEED_DST_PX)
-            .min((MAX_BLEED_SRC_PX / sy).ceil().max(1.0) as u32)
+            .min((MAX_BLEED_SRC_PX / sy).floor() as u32)
     };
 
     let mut bleed_l = if soft_sides[0] {
@@ -1420,10 +1538,10 @@ pub(crate) fn trim_and_fit_with_guard(
     let needs_canvas = res_w != plan.out_w || res_h != plan.out_h;
     // Live memory peaks across the 3 phases:
     //   1) extract_window: src + win_buf
-    //   2) resize (src dropped): win_buf + premul(win_buf) + resized
+    //   2) resize (src dropped): win_buf + premul(win_buf) + conv_buf + resized
     //   3) blit to canvas (win_buf dropped): resized + dst
     let peak_extract = src_bytes.saturating_add(win_bytes);
-    let peak_resize = win_bytes.saturating_mul(2).saturating_add(res_bytes);
+    let peak_resize = resize_peak_bytes(win_w, win_h, res_w, res_h, bpp, img.color().has_alpha());
     let peak_canvas = if needs_canvas {
         res_bytes.saturating_add(dst_bytes)
     } else {
@@ -1451,9 +1569,21 @@ pub(crate) fn trim_and_fit_with_guard(
         if resizer.resize(&win_buf, &mut dst, &resize_opts).is_ok() {
             dst
         } else {
+            drop(resizer);
+            drop(dst);
+            let fallback_peak = win_bytes.saturating_add(res_bytes);
+            if fallback_peak > max_bytes {
+                return Err(crate::mem_too_large_err(fallback_peak, max_bytes));
+            }
+            reserve(fallback_peak)?;
             win_buf.resize_exact(res_w, res_h, image::imageops::FilterType::Lanczos3)
         }
     } else {
+        let fallback_peak = win_bytes.saturating_add(res_bytes);
+        if fallback_peak > max_bytes {
+            return Err(crate::mem_too_large_err(fallback_peak, max_bytes));
+        }
+        reserve(fallback_peak)?;
         win_buf.resize_exact(res_w, res_h, image::imageops::FilterType::Lanczos3)
     };
     drop(win_buf);
@@ -1788,7 +1918,7 @@ mod tests {
         assert_eq!((p_pct.inner_w, p_pct.inner_h), (500, 500));
         assert_eq!(p_pct.pad, 250);
 
-        // 4) 100% + w1000 on square subject -> valid, pad=333, inner=334.
+        // 4) 100% + w1000 on square subject -> valid, continuous scale gives pad=333, inner=333, centered.
         let p_pct100 = plan_trim_fit(
             100,
             100,
@@ -1800,7 +1930,8 @@ mod tests {
         .unwrap();
         assert_eq!((p_pct100.out_w, p_pct100.out_h), (1000, 1000));
         assert_eq!(p_pct100.pad, 333);
-        assert_eq!(p_pct100.inner_w, 334);
+        assert_eq!((p_pct100.inner_w, p_pct100.inner_h), (333, 333));
+        assert_eq!((p_pct100.dst_x, p_pct100.dst_y), (333, 333));
 
         // 5) MaxLongEdge no-upscale when bbox_long + 2*pad <= L.
         let p_max = plan_trim_fit(
@@ -1919,5 +2050,159 @@ mod tests {
         .unwrap();
         assert!(drop16.img.as_rgba8().is_some(), "non-PNG must downscale 16->8 bit before resize");
         assert_eq!((drop16.img.width(), drop16.img.height()), (100, 100));
+    }
+
+    #[test]
+    fn resize_peak_bytes_accounts_for_premul_and_two_pass_convolution() {
+        // RGBA16 (8 bpp, has_alpha=true), 2-axis resize 1000x500 -> 2000x1000:
+        // src = 4_000_000, premul = 4_000_000, conv = max(1000*1000, 2000*500)*8 = 8_000_000, dst = 16_000_000.
+        assert_eq!(
+            resize_peak_bytes(1000, 500, 2000, 1000, 8, true),
+            32_000_000
+        );
+        // RGBA8 (4 bpp, has_alpha=true), 2-axis resize 100x200 -> 300x400:
+        // src = 80_000, premul = 80_000, conv = max(100*400, 300*200)*4 = 240_000, dst = 480_000.
+        assert_eq!(
+            resize_peak_bytes(100, 200, 300, 400, 4, true),
+            880_000
+        );
+        // Opaque RGB8 (3 bpp, has_alpha=false): NO premultiplication copy!
+        // src = 100*200*3 = 60_000, premul = 0, conv = 300*200*3 = 180_000, dst = 300*400*3 = 360_000.
+        assert_eq!(
+            resize_peak_bytes(100, 200, 300, 400, 3, false),
+            600_000
+        );
+        // 1-axis resize (same height): NO 2-pass intermediate convolution buffer.
+        assert_eq!(
+            resize_peak_bytes(100, 200, 300, 200, 4, true),
+            100 * 200 * 4 * 2 + 300 * 200 * 4
+        );
+        assert_eq!(
+            resize_peak_bytes(100, 200, 300, 200, 3, false),
+            100 * 200 * 3 + 300 * 200 * 3
+        );
+    }
+
+    #[test]
+    fn trim_and_fit_guards_downscale_alpha_to_8bit_and_resize_peak_memory() {
+        // 100x100 Rgba16 (8 bpp = 80_000 B) -> downscale_alpha_to_8bit needs src (80_000) + 8-bit (40_000) = 120_000 B.
+        // With 100x100 subject resized to 20x20 Rgba8 (with pad=0), resize_peak_bytes(100,100,20,20,4,true) = 89_600 B < 120_000 B.
+        // So the downscale peak (120_000 B) is the binding limit!
+        let rgba16 = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_pixel(
+            100,
+            100,
+            Rgba([40000, 30000, 20000, 65535]),
+        );
+        let opts = TrimFitOptions {
+            margin: TrimMargin::Px(0),
+            dpi: 300,
+            pad_scale: None,
+            downscale_to_8bit: true,
+        };
+        let mut peaks = Vec::new();
+        let err = trim_and_fit_with_guard(
+            DynamicImage::ImageRgba16(rgba16.clone()),
+            &crate::Size::Width(20),
+            opts,
+            119_999,
+            |p| {
+                peaks.push(p);
+                Ok(())
+            },
+        );
+        assert!(
+            err.is_err(),
+            "must reject before downscale_alpha_to_8bit when limit (119_999) < src16 + dst8 (120_000)"
+        );
+
+        let mut ok_peaks = Vec::new();
+        let ok = trim_and_fit_with_guard(
+            DynamicImage::ImageRgba16(rgba16),
+            &crate::Size::Width(20),
+            opts,
+            120_000,
+            |p| {
+                ok_peaks.push(p);
+                Ok(())
+            },
+        )
+        .expect("must succeed at exact src16 + dst8 peak (120_000)");
+        assert!(ok.img.as_rgba8().is_some());
+        assert_eq!((ok.img.width(), ok.img.height()), (20, 20));
+        assert!(
+            ok_peaks.contains(&120_000),
+            "reserve callback must observe exact downscale_alpha_to_8bit peak: {ok_peaks:?}"
+        );
+    }
+
+    #[test]
+    fn plan_trim_fit_percent_margin_keeps_single_continuous_scale_on_extreme_aspect() {
+        // 1x1000 strip + --trim=100%: src_pad = 1000, comp = 2001 x 3000.
+        // Dimensions(20, 1000): scale = min(20/2001, 1000/3000) = 20/2001 ~= 0.009995.
+        // inner_w = 1, inner_h = round(1000 * 20 / 2001) = 10 (NOT 982!).
+        let p_dim = plan_trim_fit(
+            1,
+            1000,
+            &crate::Size::Dimensions(20, 1000),
+            TrimMargin::Percent(100.0),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!((p_dim.out_w, p_dim.out_h), (20, 1000));
+        assert_eq!((p_dim.inner_w, p_dim.inner_h), (1, 10));
+        assert_eq!((p_dim.dst_x, p_dim.dst_y), (9, 495));
+
+        // Width(20): scale = 20 / 2001 -> inner_w = 1, inner_h = 10, out_h = round(3000 * 20 / 2001) = 30 (NOT 2018!).
+        let p_w = plan_trim_fit(
+            1,
+            1000,
+            &crate::Size::Width(20),
+            TrimMargin::Percent(100.0),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!((p_w.out_w, p_w.out_h), (20, 30));
+        assert_eq!((p_w.inner_w, p_w.inner_h), (1, 10));
+        assert_eq!((p_w.dst_x, p_w.dst_y), (9, 10));
+    }
+
+    #[test]
+    fn trim_and_fit_zero_bleed_when_downscale_exceeds_max_bleed_src_px() {
+        // 3000x3000 canvas with a 2998x2998 subject + 1px soft halo around it.
+        // --trim=1 --size 3 => inner = 1x1, sx = 2998 / 1 = 2998 >> 64 => max_bleed = floor(64 / 2998) = 0.
+        // Must NOT expand the source window to 9000x9000!
+        let mut rgba = RgbaImage::from_pixel(3000, 3000, Rgba([0, 0, 0, 0]));
+        for y in 1..2999 {
+            for x in 1..2999 {
+                rgba.put_pixel(x, y, Rgba([200, 100, 50, 255]));
+            }
+            rgba.put_pixel(0, y, Rgba([200, 100, 50, 8]));
+            rgba.put_pixel(2999, y, Rgba([200, 100, 50, 8]));
+        }
+        let mut max_seen_peak = 0u64;
+        let out = trim_and_fit_with_guard(
+            DynamicImage::ImageRgba8(rgba),
+            &crate::Size::LongEdge(3),
+            TrimFitOptions {
+                margin: TrimMargin::Px(1),
+                dpi: 300,
+                pad_scale: None,
+                downscale_to_8bit: false,
+            },
+            200 * 1024 * 1024,
+            |p| {
+                max_seen_peak = max_seen_peak.max(p);
+                Ok(())
+            },
+        )
+        .expect("3000x3000 --trim=1 --size 3 must succeed with zero bleed");
+        assert_eq!((out.img.width(), out.img.height()), (3, 3));
+        // A 9000x9000 RGBA8 window would demand > 600 MB; zero bleed keeps peak near 2 * 3000^2 * 4 (~72 MB) + src (~36 MB).
+        assert!(
+            max_seen_peak < 150 * 1024 * 1024,
+            "zero-bleed resize peak ({max_seen_peak}) unexpectedly inflated"
+        );
     }
 }
