@@ -774,6 +774,7 @@ mod tests {
             scan: false,
             crop: false,
             trim: None,
+            trim_pad_scale: None,
             no_pause: false,
             output: None,
             shanty: false,

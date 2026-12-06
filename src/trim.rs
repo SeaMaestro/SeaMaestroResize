@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use fast_image_resize::{IntoImageView, ResizeOptions, Resizer};
 use image::{DynamicImage, GrayAlphaImage, ImageBuffer, LumaA, Rgba, Rgba32FImage, RgbaImage};
 
 /// Alpha visibility thresholds (~6.3% opacity) chosen to reject residual neural
@@ -569,6 +570,909 @@ pub(crate) fn trim_image_with_guard(
     Ok(img)
 }
 
+const MAX_BLEED_DST_PX: u32 = 4;
+const MAX_BLEED_SRC_PX: f64 = 64.0;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrimFitOptions {
+    pub margin: TrimMargin,
+    pub dpi: u32,
+    pub pad_scale: Option<f64>,
+    pub downscale_to_8bit: bool,
+}
+
+pub(crate) struct TrimFitOutcome {
+    pub img: DynamicImage,
+    pub handled_resize: bool,
+    pub upscale: Option<(u32, u32, u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FitPlan {
+    pub out_w: u32,
+    pub out_h: u32,
+    pub inner_w: u32,
+    pub inner_h: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub pad: u32,
+}
+
+fn trim_margin_too_large_err(pad: u32, target: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        crate::msg()
+            .err_trim_margin_too_large
+            .replacen("{}", &pad.to_string(), 1)
+            .replacen("{}", target, 1)
+    )
+}
+
+fn check_canvas_dims(w: u32, h: u32) -> Result<()> {
+    if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM {
+        bail!(
+            "Target image dimensions {}×{} exceed the {} px limit",
+            w,
+            h,
+            MAX_CANVAS_DIM
+        );
+    }
+    Ok(())
+}
+
+fn scaled_dim_checked(base: u32, scale: f64, known_other: u32, other_is_w: bool) -> Result<u32> {
+    let v = (base as f64 * scale).round();
+    if !v.is_finite() || v > MAX_CANVAS_DIM as f64 {
+        let display_v = if v.is_finite() && v >= 0.0 && v <= u32::MAX as f64 {
+            v as u32
+        } else {
+            u32::MAX
+        };
+        let (w, h) = if other_is_w {
+            (known_other, display_v)
+        } else {
+            (display_v, known_other)
+        };
+        bail!(
+            "Target image dimensions {}×{} exceed the {} px limit",
+            w,
+            h,
+            MAX_CANVAS_DIM
+        );
+    }
+    Ok((v as u32).max(1))
+}
+
+fn checked_padded_dim(inner: u32, pad: u32) -> u32 {
+    let pad2 = pad.saturating_mul(2);
+    inner.saturating_add(pad2)
+}
+
+fn resolve_fixed_pad_px(margin: TrimMargin, dpi: u32, pad_scale: Option<f64>) -> Option<u32> {
+    let base = match margin {
+        TrimMargin::Px(px) => px as f64,
+        TrimMargin::Mm(mm) => (mm / 25.4) * (dpi.max(1) as f64),
+        TrimMargin::Percent(_) => return None,
+    };
+    let scaled = match pad_scale {
+        Some(s) => base * s.clamp(0.0, 1.0),
+        None => base,
+    };
+    Some(scaled.round().max(0.0) as u32)
+}
+
+pub(crate) fn plan_trim_fit(
+    bbox_w: u32,
+    bbox_h: u32,
+    size: &crate::Size,
+    margin: TrimMargin,
+    dpi: u32,
+    pad_scale: Option<f64>,
+) -> Result<FitPlan> {
+    let bw = bbox_w.max(1);
+    let bh = bbox_h.max(1);
+    let b_long = bw.max(bh);
+    let fixed_pad = resolve_fixed_pad_px(margin, dpi, pad_scale);
+    let auto_scaled = pad_scale.is_some();
+
+    match size {
+        crate::Size::Percent(p) => {
+            let p = (*p).max(0.0);
+            let iw_f = (bw as f64 * p).round();
+            let ih_f = (bh as f64 * p).round();
+            if !iw_f.is_finite()
+                || !ih_f.is_finite()
+                || iw_f > MAX_CANVAS_DIM as f64
+                || ih_f > MAX_CANVAS_DIM as f64
+            {
+                let dw = if iw_f.is_finite() && iw_f >= 0.0 && iw_f <= u32::MAX as f64 {
+                    iw_f as u32
+                } else {
+                    u32::MAX
+                };
+                let dh = if ih_f.is_finite() && ih_f >= 0.0 && ih_f <= u32::MAX as f64 {
+                    ih_f as u32
+                } else {
+                    u32::MAX
+                };
+                bail!(
+                    "Target image dimensions {}×{} exceed the {} px limit",
+                    dw,
+                    dh,
+                    MAX_CANVAS_DIM
+                );
+            }
+            let inner_w = (iw_f as u32).max(1);
+            let inner_h = (ih_f as u32).max(1);
+            let pad = match fixed_pad {
+                Some(px) => px,
+                None => match margin {
+                    TrimMargin::Percent(pct) => {
+                        ((inner_w.max(inner_h) as f64 * pct / 100.0).round().max(0.0)) as u32
+                    }
+                    _ => unreachable!(),
+                },
+            };
+            let out_w = checked_padded_dim(inner_w, pad);
+            let out_h = checked_padded_dim(inner_h, pad);
+            check_canvas_dims(out_w, out_h)?;
+            Ok(FitPlan {
+                out_w,
+                out_h,
+                inner_w,
+                inner_h,
+                dst_x: pad,
+                dst_y: pad,
+                pad,
+            })
+        }
+        crate::Size::Width(w_target) => {
+            let tw = (*w_target).max(1);
+            let pad = match fixed_pad {
+                Some(p) => {
+                    if (p as u64).saturating_mul(2) >= tw as u64 {
+                        if auto_scaled {
+                            tw.saturating_sub(1) / 2
+                        } else {
+                            return Err(trim_margin_too_large_err(p, &tw.to_string()));
+                        }
+                    } else {
+                        p
+                    }
+                }
+                None => {
+                    let pct = match margin {
+                        TrimMargin::Percent(pct) => pct,
+                        _ => unreachable!(),
+                    };
+                    let src_pad = b_long as f64 * pct / 100.0;
+                    let comp_w = bw as f64 + 2.0 * src_pad;
+                    let scale = tw as f64 / comp_w;
+                    ((src_pad * scale).round().max(0.0) as u32).min(tw.saturating_sub(1) / 2)
+                }
+            };
+            let inner_w = tw - 2 * pad;
+            let inner_h = scaled_dim_checked(bh, inner_w as f64 / bw as f64, tw, true)?;
+            let out_w = tw;
+            let out_h = checked_padded_dim(inner_h, pad);
+            check_canvas_dims(out_w, out_h)?;
+            Ok(FitPlan {
+                out_w,
+                out_h,
+                inner_w,
+                inner_h,
+                dst_x: pad,
+                dst_y: pad,
+                pad,
+            })
+        }
+        crate::Size::Height(h_target) => {
+            let th = (*h_target).max(1);
+            let pad = match fixed_pad {
+                Some(p) => {
+                    if (p as u64).saturating_mul(2) >= th as u64 {
+                        if auto_scaled {
+                            th.saturating_sub(1) / 2
+                        } else {
+                            return Err(trim_margin_too_large_err(p, &th.to_string()));
+                        }
+                    } else {
+                        p
+                    }
+                }
+                None => {
+                    let pct = match margin {
+                        TrimMargin::Percent(pct) => pct,
+                        _ => unreachable!(),
+                    };
+                    let src_pad = b_long as f64 * pct / 100.0;
+                    let comp_h = bh as f64 + 2.0 * src_pad;
+                    let scale = th as f64 / comp_h;
+                    ((src_pad * scale).round().max(0.0) as u32).min(th.saturating_sub(1) / 2)
+                }
+            };
+            let inner_h = th - 2 * pad;
+            let inner_w = scaled_dim_checked(bw, inner_h as f64 / bh as f64, th, false)?;
+            let out_w = checked_padded_dim(inner_w, pad);
+            let out_h = th;
+            check_canvas_dims(out_w, out_h)?;
+            Ok(FitPlan {
+                out_w,
+                out_h,
+                inner_w,
+                inner_h,
+                dst_x: pad,
+                dst_y: pad,
+                pad,
+            })
+        }
+        crate::Size::LongEdge(l_target) | crate::Size::MaxLongEdge(l_target) => {
+            let tl = (*l_target).max(1);
+            let is_max = matches!(size, crate::Size::MaxLongEdge(_));
+            let pad = match fixed_pad {
+                Some(p) => {
+                    let eff_p = if (p as u64).saturating_mul(2) >= tl as u64 {
+                        if auto_scaled {
+                            tl.saturating_sub(1) / 2
+                        } else {
+                            return Err(trim_margin_too_large_err(p, &tl.to_string()));
+                        }
+                    } else {
+                        p
+                    };
+                    if is_max
+                        && (b_long as u64).saturating_add((eff_p as u64).saturating_mul(2))
+                            <= tl as u64
+                    {
+                        let out_w = checked_padded_dim(bw, eff_p);
+                        let out_h = checked_padded_dim(bh, eff_p);
+                        check_canvas_dims(out_w, out_h)?;
+                        return Ok(FitPlan {
+                            out_w,
+                            out_h,
+                            inner_w: bw,
+                            inner_h: bh,
+                            dst_x: eff_p,
+                            dst_y: eff_p,
+                            pad: eff_p,
+                        });
+                    }
+                    eff_p
+                }
+                None => {
+                    let pct = match margin {
+                        TrimMargin::Percent(pct) => pct,
+                        _ => unreachable!(),
+                    };
+                    let natural_pad = ((b_long as f64 * pct / 100.0).round().max(0.0)) as u32;
+                    if is_max
+                        && (b_long as u64).saturating_add((natural_pad as u64).saturating_mul(2))
+                            <= tl as u64
+                    {
+                        let out_w = checked_padded_dim(bw, natural_pad);
+                        let out_h = checked_padded_dim(bh, natural_pad);
+                        check_canvas_dims(out_w, out_h)?;
+                        return Ok(FitPlan {
+                            out_w,
+                            out_h,
+                            inner_w: bw,
+                            inner_h: bh,
+                            dst_x: natural_pad,
+                            dst_y: natural_pad,
+                            pad: natural_pad,
+                        });
+                    }
+                    let src_pad = b_long as f64 * pct / 100.0;
+                    let comp_long = b_long as f64 + 2.0 * src_pad;
+                    let scale = tl as f64 / comp_long;
+                    ((src_pad * scale).round().max(0.0) as u32).min(tl.saturating_sub(1) / 2)
+                }
+            };
+            let inner_long = tl - 2 * pad;
+            let (inner_w, inner_h) = if bw >= bh {
+                let ih = ((bh as f64 * (inner_long as f64 / bw as f64)).round() as u32)
+                    .clamp(1, inner_long);
+                (inner_long, ih)
+            } else {
+                let iw = ((bw as f64 * (inner_long as f64 / bh as f64)).round() as u32)
+                    .clamp(1, inner_long);
+                (iw, inner_long)
+            };
+            let out_w = checked_padded_dim(inner_w, pad);
+            let out_h = checked_padded_dim(inner_h, pad);
+            check_canvas_dims(out_w, out_h)?;
+            Ok(FitPlan {
+                out_w,
+                out_h,
+                inner_w,
+                inner_h,
+                dst_x: pad,
+                dst_y: pad,
+                pad,
+            })
+        }
+        crate::Size::Dimensions(w_target, h_target) => {
+            let tw = (*w_target).max(1);
+            let th = (*h_target).max(1);
+            check_canvas_dims(tw, th)?;
+            let pad = match fixed_pad {
+                Some(p) => {
+                    if (p as u64).saturating_mul(2) >= tw as u64
+                        || (p as u64).saturating_mul(2) >= th as u64
+                    {
+                        if auto_scaled {
+                            tw.min(th).saturating_sub(1) / 2
+                        } else {
+                            return Err(trim_margin_too_large_err(p, &format!("{tw}×{th}")));
+                        }
+                    } else {
+                        p
+                    }
+                }
+                None => {
+                    let pct = match margin {
+                        TrimMargin::Percent(pct) => pct,
+                        _ => unreachable!(),
+                    };
+                    let src_pad = b_long as f64 * pct / 100.0;
+                    let comp_w = bw as f64 + 2.0 * src_pad;
+                    let comp_h = bh as f64 + 2.0 * src_pad;
+                    let scale = (tw as f64 / comp_w).min(th as f64 / comp_h);
+                    ((src_pad * scale).round().max(0.0) as u32)
+                        .min(tw.min(th).saturating_sub(1) / 2)
+                }
+            };
+            let avail_w = tw - 2 * pad;
+            let avail_h = th - 2 * pad;
+            let scale = (avail_w as f64 / bw as f64).min(avail_h as f64 / bh as f64);
+            let inner_w = ((bw as f64 * scale).round() as u32).clamp(1, avail_w);
+            let inner_h = ((bh as f64 * scale).round() as u32).clamp(1, avail_h);
+            let dst_x = (tw - inner_w) / 2;
+            let dst_y = (th - inner_h) / 2;
+            Ok(FitPlan {
+                out_w: tw,
+                out_h: th,
+                inner_w,
+                inner_h,
+                dst_x,
+                dst_y,
+                pad,
+            })
+        }
+    }
+}
+
+fn detect_soft_bleed_sides<T: Copy>(
+    raw: &[T],
+    w: usize,
+    h: usize,
+    stride: usize,
+    alpha_off: usize,
+    bbox: (u32, u32, u32, u32),
+    has_soft: impl Fn(T) -> bool,
+) -> [bool; 4] {
+    let (min_x, min_y, max_x, max_y) = (
+        bbox.0 as usize,
+        bbox.1 as usize,
+        bbox.2 as usize,
+        bbox.3 as usize,
+    );
+    let row_stride = w * stride;
+    let left = min_x > 0
+        && (min_y..=max_y).any(|y| has_soft(raw[y * row_stride + (min_x - 1) * stride + alpha_off]));
+    let right = max_x + 1 < w
+        && (min_y..=max_y).any(|y| has_soft(raw[y * row_stride + (max_x + 1) * stride + alpha_off]));
+    let top = min_y > 0
+        && (min_x..=max_x).any(|x| has_soft(raw[(min_y - 1) * row_stride + x * stride + alpha_off]));
+    let bottom = max_y + 1 < h
+        && (min_x..=max_x).any(|x| has_soft(raw[(max_y + 1) * row_stride + x * stride + alpha_off]));
+    [left, right, top, bottom]
+}
+
+struct BboxScan {
+    bbox: (u32, u32, u32, u32),
+    soft_sides: [bool; 4],
+}
+
+fn scan_bbox_and_soft(img: &DynamicImage) -> Option<BboxScan> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if let Some(rgba) = img.as_rgba8() {
+        let bbox = scan_bbox(rgba.as_raw(), w, h, 4, 3, |a| a >= ALPHA_THRESHOLD_U8)?;
+        let soft_sides = detect_soft_bleed_sides(rgba.as_raw(), w, h, 4, 3, bbox, |a| a > 0);
+        return Some(BboxScan { bbox, soft_sides });
+    }
+    if let Some(la) = img.as_luma_alpha8() {
+        let bbox = scan_bbox(la.as_raw(), w, h, 2, 1, |a| a >= ALPHA_THRESHOLD_U8)?;
+        let soft_sides = detect_soft_bleed_sides(la.as_raw(), w, h, 2, 1, bbox, |a| a > 0);
+        return Some(BboxScan { bbox, soft_sides });
+    }
+    if let Some(rgba16) = img.as_rgba16() {
+        let bbox = scan_bbox(rgba16.as_raw(), w, h, 4, 3, |a| a >= ALPHA_THRESHOLD_U16)?;
+        let soft_sides = detect_soft_bleed_sides(rgba16.as_raw(), w, h, 4, 3, bbox, |a| a > 0);
+        return Some(BboxScan { bbox, soft_sides });
+    }
+    if let Some(la16) = img.as_luma_alpha16() {
+        let bbox = scan_bbox(la16.as_raw(), w, h, 2, 1, |a| a >= ALPHA_THRESHOLD_U16)?;
+        let soft_sides = detect_soft_bleed_sides(la16.as_raw(), w, h, 2, 1, bbox, |a| a > 0);
+        return Some(BboxScan { bbox, soft_sides });
+    }
+    if let Some(rgba32f) = img.as_rgba32f() {
+        let bbox = scan_bbox(rgba32f.as_raw(), w, h, 4, 3, |a| a >= ALPHA_THRESHOLD_F32)?;
+        let soft_sides = detect_soft_bleed_sides(rgba32f.as_raw(), w, h, 4, 3, bbox, |a| {
+            a.is_finite() && a > 1e-4
+        });
+        return Some(BboxScan { bbox, soft_sides });
+    }
+    None
+}
+
+fn downscale_alpha_to_8bit(img: DynamicImage) -> DynamicImage {
+    match img.color() {
+        image::ColorType::La16 => DynamicImage::ImageLumaA8(img.to_luma_alpha8()),
+        image::ColorType::Rgba16 | image::ColorType::Rgba32F => {
+            DynamicImage::ImageRgba8(img.to_rgba8())
+        }
+        _ => img,
+    }
+}
+
+fn alloc_zeroed_vec<T: Copy + Default>(
+    w: u32,
+    h: u32,
+    channels: usize,
+    peak: u64,
+    max_bytes: u64,
+) -> Result<Vec<T>> {
+    let total_elems = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or_else(|| crate::mem_too_large_err(peak, max_bytes))?;
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(total_elems)
+        .map_err(|_| crate::mem_too_large_err(peak, max_bytes))?;
+    dst.resize(total_elems, T::default());
+    Ok(dst)
+}
+
+fn alloc_zeroed_dynamic(
+    w: u32,
+    h: u32,
+    color: image::ColorType,
+    peak: u64,
+    max_bytes: u64,
+) -> Result<DynamicImage> {
+    match color {
+        image::ColorType::Rgba8 => {
+            let buf = alloc_zeroed_vec::<u8>(w, h, 4, peak, max_bytes)?;
+            Ok(DynamicImage::ImageRgba8(
+                RgbaImage::from_raw(w, h, buf).expect("Rgba8 buffer size mismatch"),
+            ))
+        }
+        image::ColorType::La8 => {
+            let buf = alloc_zeroed_vec::<u8>(w, h, 2, peak, max_bytes)?;
+            Ok(DynamicImage::ImageLumaA8(
+                GrayAlphaImage::from_raw(w, h, buf).expect("LumaA8 buffer size mismatch"),
+            ))
+        }
+        image::ColorType::Rgba16 => {
+            let buf = alloc_zeroed_vec::<u16>(w, h, 4, peak, max_bytes)?;
+            Ok(DynamicImage::ImageRgba16(
+                ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(w, h, buf)
+                    .expect("Rgba16 buffer size mismatch"),
+            ))
+        }
+        image::ColorType::La16 => {
+            let buf = alloc_zeroed_vec::<u16>(w, h, 2, peak, max_bytes)?;
+            Ok(DynamicImage::ImageLumaA16(
+                ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(w, h, buf)
+                    .expect("LumaA16 buffer size mismatch"),
+            ))
+        }
+        image::ColorType::Rgba32F => {
+            let buf = alloc_zeroed_vec::<f32>(w, h, 4, peak, max_bytes)?;
+            Ok(DynamicImage::ImageRgba32F(
+                Rgba32FImage::from_raw(w, h, buf).expect("Rgba32F buffer size mismatch"),
+            ))
+        }
+        _ => Ok(DynamicImage::new(w, h, color)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SubrectCopy {
+    sx0: usize,
+    sy0: usize,
+    dx0: usize,
+    dy0: usize,
+    w: usize,
+    h: usize,
+}
+
+fn copy_subrect<T: Copy>(
+    src: &[T],
+    src_w: usize,
+    dst: &mut [T],
+    dst_w: usize,
+    channels: usize,
+    r: SubrectCopy,
+) {
+    let src_stride = src_w * channels;
+    let dst_stride = dst_w * channels;
+    let row_len = r.w * channels;
+    let sx_off = r.sx0 * channels;
+    let dx_off = r.dx0 * channels;
+    for row in 0..r.h {
+        let s0 = (r.sy0 + row) * src_stride + sx_off;
+        let d0 = (r.dy0 + row) * dst_stride + dx_off;
+        dst[d0..d0 + row_len].copy_from_slice(&src[s0..s0 + row_len]);
+    }
+}
+
+fn copy_dynamic_subrect(src: &DynamicImage, dst: &mut DynamicImage, r: SubrectCopy) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let src_w = src.width() as usize;
+    let dst_w = dst.width() as usize;
+    match (src, dst) {
+        (DynamicImage::ImageRgba8(s), DynamicImage::ImageRgba8(d)) => {
+            copy_subrect(s.as_raw(), src_w, d.as_mut(), dst_w, 4, r);
+        }
+        (DynamicImage::ImageLumaA8(s), DynamicImage::ImageLumaA8(d)) => {
+            copy_subrect(s.as_raw(), src_w, d.as_mut(), dst_w, 2, r);
+        }
+        (DynamicImage::ImageRgba16(s), DynamicImage::ImageRgba16(d)) => {
+            copy_subrect(s.as_raw(), src_w, d.as_mut(), dst_w, 4, r);
+        }
+        (DynamicImage::ImageLumaA16(s), DynamicImage::ImageLumaA16(d)) => {
+            copy_subrect(s.as_raw(), src_w, d.as_mut(), dst_w, 2, r);
+        }
+        (DynamicImage::ImageRgba32F(s), DynamicImage::ImageRgba32F(d)) => {
+            copy_subrect(s.as_raw(), src_w, d.as_mut(), dst_w, 4, r);
+        }
+        _ => {}
+    }
+}
+
+fn extract_window(
+    img: &DynamicImage,
+    win_x0: i64,
+    win_y0: i64,
+    win_w: u32,
+    win_h: u32,
+    peak: u64,
+    max_bytes: u64,
+) -> Result<DynamicImage> {
+    let src_w = img.width() as i64;
+    let src_h = img.height() as i64;
+    let win_x1 = win_x0 + win_w as i64;
+    let win_y1 = win_y0 + win_h as i64;
+
+    let copy_sx0 = win_x0.max(0);
+    let copy_sy0 = win_y0.max(0);
+    let copy_sx1 = win_x1.min(src_w);
+    let copy_sy1 = win_y1.min(src_h);
+    let copy_w = (copy_sx1 - copy_sx0).max(0) as usize;
+    let copy_h = (copy_sy1 - copy_sy0).max(0) as usize;
+    let dx0 = (copy_sx0 - win_x0) as usize;
+    let dy0 = (copy_sy0 - win_y0) as usize;
+
+    let mut out = alloc_zeroed_dynamic(win_w, win_h, img.color(), peak, max_bytes)?;
+    copy_dynamic_subrect(
+        img,
+        &mut out,
+        SubrectCopy {
+            sx0: copy_sx0 as usize,
+            sy0: copy_sy0 as usize,
+            dx0,
+            dy0,
+            w: copy_w,
+            h: copy_h,
+        },
+    );
+    Ok(out)
+}
+
+fn blit_into_canvas(
+    src: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    dst_x: u32,
+    dst_y: u32,
+    peak: u64,
+    max_bytes: u64,
+) -> Result<DynamicImage> {
+    let mut dst = alloc_zeroed_dynamic(out_w, out_h, src.color(), peak, max_bytes)?;
+    copy_dynamic_subrect(
+        src,
+        &mut dst,
+        SubrectCopy {
+            sx0: 0,
+            sy0: 0,
+            dx0: dst_x as usize,
+            dy0: dst_y as usize,
+            w: src.width() as usize,
+            h: src.height() as usize,
+        },
+    );
+    Ok(dst)
+}
+
+fn clamp_crop_span(offset: f64, span: f64, limit: f64) -> f64 {
+    let mut s = span.min((limit - offset).max(0.0));
+    while offset + s > limit && s > 0.0 {
+        s = f64::from_bits(s.to_bits() - 1);
+    }
+    s
+}
+
+/// Auto-trims transparent margins around visible pixels and fits the trimmed
+/// subject directly into `size` with exact final margins and aspect-fit
+/// (`contain`) centering for two-sided sizes (`Dimensions(W, H)`).
+///
+/// - Images without an alpha channel or fully transparent images are returned
+///   unchanged with `handled_resize: false` so the standard resize stage runs.
+/// - Preserves 16-bit/32F depth when `opts.downscale_to_8bit` is `false` (PNG);
+///   downscales to 8-bit before resizing when `opts.downscale_to_8bit` is `true`.
+/// - Uses premultiplied alpha resampling (`fast_image_resize` default) and
+///   optional soft-edge bleed when `pad > 0` and semi-transparent edge pixels
+///   border `bbox`.
+pub(crate) fn trim_and_fit_with_guard(
+    mut img: DynamicImage,
+    size: &crate::Size,
+    opts: TrimFitOptions,
+    max_bytes: u64,
+    mut reserve: impl FnMut(u64) -> Result<()>,
+) -> Result<TrimFitOutcome> {
+    if !img.color().has_alpha() || img.width() == 0 || img.height() == 0 {
+        return Ok(TrimFitOutcome {
+            img,
+            handled_resize: false,
+            upscale: None,
+        });
+    }
+
+    let Some(BboxScan { bbox, soft_sides }) = scan_bbox_and_soft(&img) else {
+        return Ok(TrimFitOutcome {
+            img,
+            handled_resize: false,
+            upscale: None,
+        });
+    };
+
+    let (min_x, min_y, max_x, max_y) = bbox;
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let plan = plan_trim_fit(bw, bh, size, opts.margin, opts.dpi, opts.pad_scale)?;
+
+    let upscale = if plan.inner_w > bw || plan.inner_h > bh {
+        Some((bw, bh, plan.inner_w, plan.inner_h))
+    } else {
+        None
+    };
+
+    // Downscale 16-bit / 32F to 8-bit before allocating crop/resize/canvas
+    // buffers when output format does not preserve high bit depth.
+    if opts.downscale_to_8bit {
+        img = downscale_alpha_to_8bit(img);
+    }
+
+    let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
+    let src_w = img.width();
+    let src_h = img.height();
+    let src_bytes = (src_w as u64)
+        .saturating_mul(src_h as u64)
+        .saturating_mul(bpp);
+
+    let sx = bw as f64 / plan.inner_w as f64;
+    let sy = bh as f64 / plan.inner_h as f64;
+    let max_bleed_x = if plan.pad == 0 {
+        0
+    } else {
+        plan.pad
+            .min(MAX_BLEED_DST_PX)
+            .min((MAX_BLEED_SRC_PX / sx).ceil().max(1.0) as u32)
+    };
+    let max_bleed_y = if plan.pad == 0 {
+        0
+    } else {
+        plan.pad
+            .min(MAX_BLEED_DST_PX)
+            .min((MAX_BLEED_SRC_PX / sy).ceil().max(1.0) as u32)
+    };
+
+    let mut bleed_l = if soft_sides[0] {
+        max_bleed_x.min(plan.dst_x)
+    } else {
+        0
+    };
+    let mut bleed_r = if soft_sides[1] {
+        max_bleed_x.min(plan.out_w - plan.dst_x - plan.inner_w)
+    } else {
+        0
+    };
+    let mut bleed_t = if soft_sides[2] {
+        max_bleed_y.min(plan.dst_y)
+    } else {
+        0
+    };
+    let mut bleed_b = if soft_sides[3] {
+        max_bleed_y.min(plan.out_h - plan.dst_y - plan.inner_h)
+    } else {
+        0
+    };
+
+    // Fast path: 1:1 subject scale (no resize needed) -> direct blit into target canvas.
+    if plan.inner_w == bw && plan.inner_h == bh {
+        let win_x0 = min_x as i64 - bleed_l as i64;
+        let win_y0 = min_y as i64 - bleed_t as i64;
+        let copy_w = bw + bleed_l + bleed_r;
+        let copy_h = bh + bleed_t + bleed_b;
+        let dst_x0 = plan.dst_x - bleed_l;
+        let dst_y0 = plan.dst_y - bleed_t;
+
+        // If the source canvas already matches the target canvas and placement
+        // with no cropping/padding needed (e.g. tight crop already exact), return as-is.
+        if bleed_l == 0
+            && bleed_r == 0
+            && bleed_t == 0
+            && bleed_b == 0
+            && plan.out_w == src_w
+            && plan.out_h == src_h
+            && min_x == plan.dst_x
+            && min_y == plan.dst_y
+            && plan.pad == 0
+        {
+            return Ok(TrimFitOutcome {
+                img,
+                handled_resize: true,
+                upscale: None,
+            });
+        }
+
+        let dst_bytes = (plan.out_w as u64)
+            .checked_mul(plan.out_h as u64)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| crate::mem_too_large_err(u64::MAX, max_bytes))?;
+        let peak = src_bytes.saturating_add(dst_bytes);
+        if dst_bytes > max_bytes || peak > max_bytes {
+            return Err(crate::mem_too_large_err(peak, max_bytes));
+        }
+        reserve(peak)?;
+
+        let mut dst = alloc_zeroed_dynamic(plan.out_w, plan.out_h, img.color(), peak, max_bytes)?;
+        let copy_sx0 = win_x0.max(0);
+        let copy_sy0 = win_y0.max(0);
+        let copy_sx1 = (win_x0 + copy_w as i64).min(src_w as i64);
+        let copy_sy1 = (win_y0 + copy_h as i64).min(src_h as i64);
+        let cw = (copy_sx1 - copy_sx0).max(0) as usize;
+        let ch = (copy_sy1 - copy_sy0).max(0) as usize;
+        let dx = (dst_x0 as i64 + (copy_sx0 - win_x0)) as usize;
+        let dy = (dst_y0 as i64 + (copy_sy0 - win_y0)) as usize;
+
+        copy_dynamic_subrect(
+            &img,
+            &mut dst,
+            SubrectCopy {
+                sx0: copy_sx0 as usize,
+                sy0: copy_sy0 as usize,
+                dx0: dx,
+                dy0: dy,
+                w: cw,
+                h: ch,
+            },
+        );
+        return Ok(TrimFitOutcome {
+            img: dst,
+            handled_resize: true,
+            upscale: None,
+        });
+    }
+
+    // Compute source crop box with soft-edge bleed (ensuring win_w/win_h stay within MAX_CANVAS_DIM).
+    let compute_win = |bl: u32, br: u32, bt: u32, bb: u32| {
+        let rw = plan.inner_w + bl + br;
+        let rh = plan.inner_h + bt + bb;
+        let sl = min_x as f64 - (bl as f64) * sx;
+        let st = min_y as f64 - (bt as f64) * sy;
+        let scw = (rw as f64) * sx;
+        let sch = (rh as f64) * sy;
+        let wx0 = sl.floor() as i64;
+        let wy0 = st.floor() as i64;
+        let wx1 = (sl + scw).ceil() as i64;
+        let wy1 = (st + sch).ceil() as i64;
+        let ww = (wx1 - wx0).max(1) as u32;
+        let wh = (wy1 - wy0).max(1) as u32;
+        (rw, rh, sl, st, scw, sch, wx0, wy0, ww, wh)
+    };
+
+    let (mut res_w, mut res_h, mut src_left, mut src_top, mut src_crop_w, mut src_crop_h, mut win_x0, mut win_y0, mut win_w, mut win_h) =
+        compute_win(bleed_l, bleed_r, bleed_t, bleed_b);
+    if win_w > MAX_CANVAS_DIM {
+        bleed_l = 0;
+        bleed_r = 0;
+        (res_w, res_h, src_left, src_top, src_crop_w, src_crop_h, win_x0, win_y0, win_w, win_h) =
+            compute_win(bleed_l, bleed_r, bleed_t, bleed_b);
+    }
+    if win_h > MAX_CANVAS_DIM {
+        bleed_t = 0;
+        bleed_b = 0;
+        (res_w, res_h, src_left, src_top, src_crop_w, src_crop_h, win_x0, win_y0, win_w, win_h) =
+            compute_win(bleed_l, bleed_r, bleed_t, bleed_b);
+    }
+
+    check_canvas_dims(win_w, win_h)?;
+    check_canvas_dims(res_w, res_h)?;
+
+    let win_bytes = (win_w as u64)
+        .checked_mul(win_h as u64)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| crate::mem_too_large_err(u64::MAX, max_bytes))?;
+    let res_bytes = (res_w as u64)
+        .checked_mul(res_h as u64)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| crate::mem_too_large_err(u64::MAX, max_bytes))?;
+    let dst_bytes = (plan.out_w as u64)
+        .checked_mul(plan.out_h as u64)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| crate::mem_too_large_err(u64::MAX, max_bytes))?;
+
+    let needs_canvas = res_w != plan.out_w || res_h != plan.out_h;
+    // Live memory peaks across the 3 phases:
+    //   1) extract_window: src + win_buf
+    //   2) resize (src dropped): win_buf + premul(win_buf) + resized
+    //   3) blit to canvas (win_buf dropped): resized + dst
+    let peak_extract = src_bytes.saturating_add(win_bytes);
+    let peak_resize = win_bytes.saturating_mul(2).saturating_add(res_bytes);
+    let peak_canvas = if needs_canvas {
+        res_bytes.saturating_add(dst_bytes)
+    } else {
+        res_bytes
+    };
+    let peak = peak_extract.max(peak_resize).max(peak_canvas);
+    if dst_bytes > max_bytes || peak > max_bytes {
+        return Err(crate::mem_too_large_err(peak, max_bytes));
+    }
+    reserve(peak)?;
+
+    let color = img.color();
+    let win_buf = extract_window(&img, win_x0, win_y0, win_w, win_h, peak, max_bytes)?;
+    drop(img);
+
+    let crop_left = (src_left - win_x0 as f64).clamp(0.0, (win_w as f64 - 1e-6).max(0.0));
+    let crop_top = (src_top - win_y0 as f64).clamp(0.0, (win_h as f64 - 1e-6).max(0.0));
+    let crop_w = clamp_crop_span(crop_left, src_crop_w, win_w as f64);
+    let crop_h = clamp_crop_span(crop_top, src_crop_h, win_h as f64);
+
+    let resized = if win_buf.pixel_type().is_some() {
+        let mut dst = alloc_zeroed_dynamic(res_w, res_h, color, peak, max_bytes)?;
+        let resize_opts = ResizeOptions::new().crop(crop_left, crop_top, crop_w, crop_h);
+        let mut resizer = Resizer::new();
+        if resizer.resize(&win_buf, &mut dst, &resize_opts).is_ok() {
+            dst
+        } else {
+            win_buf.resize_exact(res_w, res_h, image::imageops::FilterType::Lanczos3)
+        }
+    } else {
+        win_buf.resize_exact(res_w, res_h, image::imageops::FilterType::Lanczos3)
+    };
+    drop(win_buf);
+
+    let final_img = if needs_canvas {
+        let place_x = plan.dst_x - bleed_l;
+        let place_y = plan.dst_y - bleed_t;
+        blit_into_canvas(&resized, plan.out_w, plan.out_h, place_x, place_y, peak, max_bytes)?
+    } else {
+        resized
+    };
+
+    Ok(TrimFitOutcome {
+        img: final_img,
+        handled_resize: true,
+        upscale,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +1737,187 @@ mod tests {
             trim_image_with_guard(DynamicImage::ImageRgba32F(rgba32f), TrimMargin::Px(5), 300, 7999, |_| Ok(())).is_err(),
             "Rgba32F must account for 16 bytes/px"
         );
+    }
+
+    #[test]
+    fn plan_trim_fit_exact_geometry_across_size_variants() {
+        // 1) w20cm (2362 px) + 5mm @ 300 DPI (59 px) on 200x100 subject.
+        let p_w = plan_trim_fit(
+            200,
+            100,
+            &crate::Size::Width(2362),
+            TrimMargin::Mm(5.0),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_w.out_w, 2362);
+        assert_eq!(p_w.pad, 59);
+        assert_eq!(p_w.inner_w, 2244);
+        assert_eq!(p_w.inner_h, 1122);
+        assert_eq!(p_w.out_h, 1122 + 2 * 59);
+        assert_eq!((p_w.dst_x, p_w.dst_y), (59, 59));
+
+        // 2) 500x500 + 20px on 300x100 subject -> contain 460x153 centered.
+        let p_dim = plan_trim_fit(
+            300,
+            100,
+            &crate::Size::Dimensions(500, 500),
+            TrimMargin::Px(20),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!((p_dim.out_w, p_dim.out_h), (500, 500));
+        assert_eq!((p_dim.inner_w, p_dim.inner_h), (460, 153));
+        assert_eq!(p_dim.dst_x, 20);
+        assert_eq!(p_dim.dst_y, 173);
+        assert_eq!(p_dim.pad, 20);
+
+        // 3) 50% + w1000 on square subject -> 1000x1000 with pad=250, inner=500x500.
+        let p_pct = plan_trim_fit(
+            100,
+            100,
+            &crate::Size::Width(1000),
+            TrimMargin::Percent(50.0),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!((p_pct.out_w, p_pct.out_h), (1000, 1000));
+        assert_eq!((p_pct.inner_w, p_pct.inner_h), (500, 500));
+        assert_eq!(p_pct.pad, 250);
+
+        // 4) 100% + w1000 on square subject -> valid, pad=333, inner=334.
+        let p_pct100 = plan_trim_fit(
+            100,
+            100,
+            &crate::Size::Width(1000),
+            TrimMargin::Percent(100.0),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!((p_pct100.out_w, p_pct100.out_h), (1000, 1000));
+        assert_eq!(p_pct100.pad, 333);
+        assert_eq!(p_pct100.inner_w, 334);
+
+        // 5) MaxLongEdge no-upscale when bbox_long + 2*pad <= L.
+        let p_max = plan_trim_fit(
+            200,
+            100,
+            &crate::Size::MaxLongEdge(500),
+            TrimMargin::Px(20),
+            300,
+            None,
+        )
+        .unwrap();
+        assert_eq!((p_max.inner_w, p_max.inner_h), (200, 100));
+        assert_eq!((p_max.out_w, p_max.out_h), (240, 140));
+        assert_eq!(p_max.pad, 20);
+
+        // 6) Impossible fixed pad errors when pad_scale is None, succeeds when Stage 5 auto-scaled.
+        assert!(
+            plan_trim_fit(200, 200, &crate::Size::Width(100), TrimMargin::Px(60), 300, None)
+                .is_err()
+        );
+        assert!(plan_trim_fit(
+            200,
+            200,
+            &crate::Size::Dimensions(100, 500),
+            TrimMargin::Px(50),
+            300,
+            None
+        )
+        .is_err());
+        let p_scaled = plan_trim_fit(
+            1000,
+            1000,
+            &crate::Size::MaxLongEdge(500),
+            TrimMargin::Px(300),
+            300,
+            Some(500.0 / 1600.0),
+        )
+        .unwrap();
+        assert_eq!(p_scaled.out_w, 500);
+        assert_eq!(p_scaled.pad, 94);
+        assert_eq!(p_scaled.inner_w, 312);
+    }
+
+    #[test]
+    fn trim_and_fit_preserves_soft_edge_bleed_and_16bit_depth_for_png() {
+        // 1) Soft-edge halo (alpha=10) right next to subject survives when pad > 0 and is cut when pad == 0.
+        let mut rgba = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 0]));
+        for y in 30..70 {
+            for x in 30..70 {
+                rgba.put_pixel(x, y, Rgba([255, 220, 40, 255]));
+            }
+            // Soft anti-aliased fringe along left edge (x=29, alpha=10)
+            rgba.put_pixel(29, y, Rgba([255, 220, 40, 10]));
+        }
+        let with_pad = trim_and_fit_with_guard(
+            DynamicImage::ImageRgba8(rgba.clone()),
+            &crate::Size::Width(120),
+            TrimFitOptions {
+                margin: TrimMargin::Px(20),
+                dpi: 300,
+                pad_scale: None,
+                downscale_to_8bit: false,
+            },
+            crate::decode::max_alloc(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(with_pad.handled_resize);
+        assert_eq!(with_pad.upscale, Some((40, 40, 80, 80)));
+        let out_buf = with_pad.img.as_rgba8().unwrap();
+        assert_eq!((out_buf.width(), out_buf.height()), (120, 120));
+        // Soft fringe pixel just outside left subject edge (x=19, y=60) has smooth non-zero alpha
+        // and clean yellow RGB (no dark premul artifact).
+        let fringe = out_buf.get_pixel(19, 60).0;
+        assert!(fringe[3] > 0, "soft fringe pixel should smoothly bleed into padding");
+        assert!(fringe[0] >= 200 && fringe[1] >= 180, "premultiplied resize must not darken fringe RGB: {fringe:?}");
+        // Far outer margin (x=0..15) remains completely pure transparent.
+        assert_eq!(out_buf.get_pixel(0, 60).0, [0, 0, 0, 0]);
+        assert_eq!(out_buf.get_pixel(10, 60).0, [0, 0, 0, 0]);
+
+        // 2) 16-bit RGBA preserves 16-bit for PNG (downscale_to_8bit=false) and downscales for non-PNG (true).
+        let mut rgba16 = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_pixel(60, 60, Rgba([0, 0, 0, 0]));
+        for y in 20..40 {
+            for x in 20..40 {
+                rgba16.put_pixel(x, y, Rgba([60000, 40000, 20000, 65535]));
+            }
+        }
+        let keep16 = trim_and_fit_with_guard(
+            DynamicImage::ImageRgba16(rgba16.clone()),
+            &crate::Size::Width(100),
+            TrimFitOptions {
+                margin: TrimMargin::Px(10),
+                dpi: 300,
+                pad_scale: None,
+                downscale_to_8bit: false,
+            },
+            crate::decode::max_alloc(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(keep16.img.as_rgba16().is_some(), "PNG must keep 16-bit depth");
+        assert_eq!((keep16.img.width(), keep16.img.height()), (100, 100));
+
+        let drop16 = trim_and_fit_with_guard(
+            DynamicImage::ImageRgba16(rgba16),
+            &crate::Size::Width(100),
+            TrimFitOptions {
+                margin: TrimMargin::Px(10),
+                dpi: 300,
+                pad_scale: None,
+                downscale_to_8bit: true,
+            },
+            crate::decode::max_alloc(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(drop16.img.as_rgba8().is_some(), "non-PNG must downscale 16->8 bit before resize");
+        assert_eq!((drop16.img.width(), drop16.img.height()), (100, 100));
     }
 }

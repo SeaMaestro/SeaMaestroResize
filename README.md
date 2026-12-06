@@ -69,9 +69,12 @@ SeaMaestro.exe scan.jpg --size w20cm_h10cm --dpi 300 --format pdf
 ```
 
 One side follows the image ratio; two sides give exactly that physical size with
-a centre crop. JPEG, PNG, TIFF and BMP carry the DPI in their headers; WebP,
-AVIF and JXL carry it in EXIF. PDF pages are exactly the requested size, and
-GIF, ICO and QOI have no DPI field — the banner says so once.
+a centre crop. Pixel dimensions are rounded to the nearest integer (`round`, as
+in Photoshop/GIMP); if a print shop requires a strict minimum pixel count, check
+the resulting size or pass exact pixels directly. JPEG, PNG, TIFF and BMP carry
+the DPI in their headers; WebP, AVIF and JXL carry it in EXIF. PDF pages are
+exactly the requested size, and GIF, ICO and QOI have no DPI field — the banner
+says so once.
 
 ## How it works
 
@@ -111,6 +114,7 @@ type photo.jpg | SeaMaestro.exe --format webp > out.webp
 
 - [Features](#features) · [Supported formats](#supported-formats)
 - [CLI options & EXE rename](#cli-options--exe-rename) — every flag
+- [Size limit (`--max`)](#size-limit---max) · [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim)
 - [Examples](#examples)
 - [PDF & merge](#pdf--merge)
 - [SVG & PDF](#svg--pdf)
@@ -154,6 +158,12 @@ inference runtime is never unpacked from the executable.
 - **Multi-drive & USB routing** — inputs are grouped by drive/network prefix,
   each disk keeps its own output; removable USB drives are never written back
   (output lands next to the program).
+- **Size limit (`--max`)**: fit a single file, batch (including multi-drive runs),
+  or `--merge` PDF set under a decimal KB/MB cap by stepping down lossy quality
+  first and capping the long edge second.
+- **Trim transparent margins (`--trim`)**: auto-crop empty alpha borders (~6%
+  threshold) with equal symmetric padding (`2%` default, or `0`, `px`, `%`, `mm`)
+  in both Light and Cut builds.
 - **Quality control** for lossy formats, lossless WebP/JXL/PDF, progressive JPEG.
 - **Grayscale** (`--bw`), **sharpen** (`--sharpen`), and **Smart Scan** (`--scan`).
 - **Background cut** (`SeaMaestroCut.exe`, `--cut`): AI matting (BEN2) on the GPU
@@ -210,35 +220,38 @@ Tokens may be separated by `_`, `-`, or glued together.
 
 | CLI flag | EXE token | Description |
 | --- | --- | --- |
-| `--size 800` / `w800` / `h600` / `800x600` / `50pct` / `w20cm` / `h10cm` / `w20cm_h10cm` | same tokens | 800 = long edge, w800 = width, h600 = height, 800x600 = cover crop, 50pct = percentage; w20cm/h10cm = one side in cm (the other follows the ratio); w20cm_h10cm = exactly 20×10 cm with a centre crop |
-| `--dpi <1..10000>` | `dpi150` | Print resolution used by cm sizes (default 300) |
+| `--size 800` / `l800` / `w800` / `h600` / `800x600` / `w800_h600` / `50pct` / `w20cm` / `h10cm` / `w20cm_h10cm` / `0` | same tokens (`50p`, `50%` too) | 800/l800 = long edge, w800 = width, h600 = height, 800x600 / w800_h600 = cover crop, 50pct = percentage, 0 = original; w20cm/h10cm = one side in cm (the other follows the ratio); w20cm_h10cm = exactly 20×10 cm with a centre crop |
+| `--max <SIZE>` | `max17`, `max17mb`, `max500kb`, `max1.5mb` | Max total output size in decimal KB/MB (bare number = MB; also `--max17mb`) — see [Size limit (`--max`)](#size-limit---max) |
+| `--dpi <1..10000>` | `dpi150` | Print resolution used by cm sizes and `--trim` mm margins (default 300) |
 | `--quality <1..100>` | `q85` | Lossy quality, default 85 |
-| `--format webp\|jpg\|png\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token | Output format; jpeg by default, png with `cut` |
-| `--bw` | `bw`, `gray`, `grey`, `mono` | Grayscale |
+| `--format webp\|jpg\|png\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token (`jpeg`, `tif` too) | Output format; jpeg by default, png with `cut` |
+| `--bw` | `bw`, `gray`, `grey`, `mono`, `grayscale` | Grayscale |
 | `--lossless` | `lossless` | Lossless WebP / JXL / PDF (JPEG & AVIF stay lossy) |
 | `--progressive` | `progressive`, `prog` | Progressive JPEG |
 | `--sharpen` | `sharp` | Sharpen after resize (sigma 1.0, threshold 3) |
 | `--scan` | `scan` | Smart Scan filter for document photos (combine with `pdf`/`merge`) |
 | `--crop` | `crop` | Auto-crop & deskew a scanned page |
+| `--trim` / `--trim=<MARGIN>` | `trim`, `trim0`, `trim20`, `trim20px`, `trim5p`, `trim5mm` | Auto-trim transparent margins with symmetric padding (default `2%`; also `--trim 20px`, `--trim20px`) — see [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim) |
 | `--cut` | `cut`, `cutout` | Background cut (cut build): remove background, keep transparency |
-| `--soft` / `--hard` | `soft` / `hard` | Edge style: soft = raw model alpha (default), hard = crisp flat art |
+| `--soft` / `--hard` | `soft` / `hard` | Edge style: soft = raw model alpha (default; alias `--raw-alpha`), hard = crisp flat art (alias `--alpha-levels`) |
 | `--plain` | `plain` | Keep raw edge colour, no halo cleanup (alias `--no-de-fringe`) |
 | `--nocut` | `nocut` | Resize only, even when the exe name or a flag asks for a cut |
 | `--tile` | `tile` | Tiled inference for very large frames (off by default) |
-| `--norefine` | `norefine` | Skip the edge refine: global mask only — nets, webbing, thin strands |
+| `--norefine` | `norefine` | Skip the edge refine: global mask only — nets, webbing, thin strands (alias `--no-refine`) |
 | `--epauto` / `--epcpu` / `--epdml` | `epauto` / `epcpu` / `epdml` | Inference provider: auto (default), CPU, DirectML |
 | `--threads4` | `threads4` | CPU threads for the cut — put your core count in place of `4` (0 = all cores) |
 | `--bgwhite` / `--bgnone` / `--bg#rrggbb` | same tokens | Backdrop: needed for jpeg/pdf, mattes any format once set; `bgnone` keeps alpha |
 | `--exif` | `exif` | Keep EXIF metadata (cleared by default; alias `--keep-exif`) |
 | `--merge` | `merge` | One PDF per folder, mirroring the tree (Path Compression; implies `--format pdf`) |
 | `--name` | `name` | Keep the original file names — no `_cut`/`_w800`/`_q85` suffix (a clash gets `_1`) |
-| `--output <FILE>` | — | Output file name/path (single file only) |
+| `--output <FILE\|DIR>` | — | Output file path (single file) or output directory (batch, non-merge) |
+| `--preview <DIR>` | — | Also write a print preview per frame into `DIR` (matted, max 2000 px, no upscale) |
 | `--nopause` | `nopause` | Do not wait for Enter on exit (alias `--no-pause`) |
 | `--shanty` | `shanty` | Sea shanties while working |
 | `--lang <CODE>` | `_en`, `_ru`, `_uk`, `_de`, `_es`, `_fr`, `_el`, `_fil` | Interface language (default English) |
-| `--profile` | *(hidden)* | Print per-stage timings — see [Diagnostics](#diagnostics) |
+| `--profile` | `profile` *(hidden)* | Print per-stage timings — see [Diagnostics](#diagnostics) |
 
-Spaced forms (`--bg white`, `--ep cpu`, `--threads 4`) keep working too.
+Spaced and one-word forms (`--bg white`, `--ep cpu`, `--threads 4`, `--max17mb`, `--trim 20px`, `--trim=20px`) all work.
 
 Usage:
 
@@ -259,12 +272,84 @@ Sheet orientation is never forced: the output keeps the way the photo was taken
 (EXIF `Orientation` is applied before cropping, so a page shot sideways stays
 sideways).
 
+## Size limit (`--max`)
+
+Fit an entire run under a target total size — handy for email attachments, upload
+portals, and merged document packs.
+
+- **Syntax & units**: pass `--max 17MB`, `--max 500kb`, `--max 1.5` (bare number
+  = MB), or the one-word form `--max17mb`. Limits use **decimal** units
+  (`1 KB = 1 000 B`, `1 MB = 1 000 000 B`).
+- **EXE rename tokens**: `max17`, `max17mb`, `max500kb`, `max1.5mb`, plus glued
+  forms such as `SeaMaestro_max17mbwebp.exe`, `SeaMaestro_max500kbw.exe`
+  (`max500k` + `bw`), or `SeaMaestro_max10merge.exe` (`max10` + `merge`).
+- **Scope**:
+  - *Standard mode*: caps the combined size of all output files produced in the
+    run.
+  - *`--merge` mode*: caps the combined size of all merged PDFs produced in the
+    run, reusing unchanged PDFs and page streams where possible.
+  - *Multi-drive runs*: inputs spanning multiple drives share one unified
+    `--max` budget while each drive still keeps its own output folder.
+- **How it reduces size**:
+  1. The first pass encodes at your requested (or default) settings into a
+     temporary staging folder; if the total is already within the limit, files
+     are moved into place immediately.
+  2. **Quality first**: for lossy formats (`JPEG`, `WebP`, `AVIF`, `JXL`, and
+     lossy `PDF`), when `--quality` / `qN` was not set explicitly, quality steps
+     down toward a format floor (`60` for JPEG/PDF/JXL, `55` for WebP, `40` for
+     AVIF), jumping straight to resize when far over budget and recovering via a
+     midpoint check if a jump overshoots below 80% of the cap.
+  3. **Resolution second**: if the batch is still over budget — or when using a
+     lossless format (`PNG`, `TIFF`, `BMP`, `GIF`, `QOI`, `ICO`) or an
+     explicitly locked `--quality` — the long edge is capped uniformly down to a
+     minimum of `500 px`.
+  4. If even the quality floor and `500 px` long edge cannot reach the limit,
+     SeaMaestro writes the smallest achieved result and prints a clear warning
+     with the overage.
+- **Restrictions**: `--max` cannot be combined with `--cut`, print sizes in `cm`
+  (`w20cm`/`h10cm`), PDF `--lossless` / `--quality 100`, or `stdin` pipe input.
+  In `SeaMaestroCut.exe` (where `cut` is enabled by the file name), simply add
+  `--nocut` — or put `nocut` (or remove `cut`) in the exe name — to use `--max`.
+
+## Trim transparent margins (`--trim`)
+
+Auto-crops empty transparent borders around a subject using the alpha channel
+(visibility threshold ~6% opacity, `alpha >= 16/255`, so faint neural cutout
+halo noise is ignored while soft edges survive) and adds equal symmetric padding
+on all four sides.
+
+- **Default & explicit margins**: bare `--trim` (or `trim` in the exe name) adds
+  a **`2%`** margin based on the trimmed subject's long side. Explicit values:
+  - `0` — tight crop with no padding,
+  - pixels: `20` or `20px` (up to `5000`),
+  - percent: `5%`, `5p`, or `5pct` (up to `100%`),
+  - millimetres: `5mm` (up to `500mm`, converted using `--dpi`, default 300).
+- **CLI & EXE forms**: `--trim`, `--trim=20px`, `--trim 20px`, `--trim20px`;
+  EXE tokens `trim`, `trim0`, `trim20`, `trim20px`, `trim5p`, `trim5mm` (glued
+  forms such as `SeaMaestroCut_w800_trim_png.exe` work too).
+- **Light & Cut builds**: works in `SeaMaestro.exe` (on transparent PNG/WebP/SVG
+  and other alpha sources) and in `SeaMaestroCut.exe` (right after background
+  cut, before flattening or resize). Opaque images without an alpha channel (and
+  without `--cut`) bypass `--trim` and go through the standard resize pipeline
+  (including centre cover-crop for `WxH`).
+- **Exact fit with `--size` & print sizes in `cm`**: when combined with `--size`
+  (without `--crop`/`--scan`), margins are held exact in the **final** image —
+  for example, `--trim 5mm --size w20cm --dpi 300` produces an exact 20 cm wide
+  output (`2362 px`) with exact 5 mm (`59 px`) borders on all four sides, and
+  percentage margins scale proportionally with the trimmed subject. Two-sided
+  sizes (`1000x1000`, `w20cm_h10cm`) fit the entire trimmed subject centred
+  inside the margin box (**contain / aspect-fit**) without clipping edges.
+
 ## Examples
 
 ```powershell
 SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg
 SeaMaestro.exe --size 1024x768 --format jpeg --progressive *.jpg
 SeaMaestro.exe --size 50pct --format avif photo.heic
+SeaMaestro.exe --max 17MB photos\
+SeaMaestro.exe --merge --max 17MB --scan scans\
+SeaMaestro.exe --trim 20px --format png logo.png
+SeaMaestroCut.exe --trim 5% --size 800 portrait.jpg
 SeaMaestro.exe poster.jpg --size w20cm --dpi 150
 SeaMaestro.exe scan.jpg --size w20cm_h10cm --dpi 300 --format pdf
 SeaMaestro.exe --size 300 --format png --bw --output result.png photo.jpg

@@ -24,6 +24,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Cargo.toml version matches release tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $tagVersion = $env:RELEASE_TAG -replace '^v', ''
+          $cargoToml = Get-Content Cargo.toml -Raw -Encoding utf8
+          if ($cargoToml -notmatch '(?ms)^\[package\]\r?\n(?:(?!^\[).)*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not find [package] version in Cargo.toml'
+          }
+          $cargoVersion = $Matches[1]
+          if ($cargoVersion -ne $tagVersion) {
+            throw "Version mismatch: tag '$($env:RELEASE_TAG)' expects Cargo.toml version '$tagVersion', got '$cargoVersion'"
+          }
+          Write-Host "version ok: tag $($env:RELEASE_TAG) matches Cargo.toml $cargoVersion"
+
       - name: Install NASM
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b
 

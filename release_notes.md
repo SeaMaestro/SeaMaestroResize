@@ -1,5 +1,94 @@
 <!-- The first block (before the first ---) is published; create a separate Discussion for every release and put its URL in the Discussion section. -->
 
+## SeaMaestro v2.5.8
+
+## ✨ What's New
+
+**Fit a batch or merged PDF into a size limit (`--max`).** Pass `--max 17MB`,
+`--max 500kb`, or `--max 1.5` (bare number = MB, decimal KB/MB), or bake
+`max17mb` / `max500kb` (glued forms included) into the exe name. Works across
+single files, folders, multi-drive runs, and `--merge` PDFs: SeaMaestro first
+steps down lossy quality to a format-specific floor (unless `--quality` was
+locked), then uniformly caps the long edge down to 500 px if needed, reusing
+unchanged PDFs and page streams without redundant re-encoding. Cannot be
+combined with `--cut` (use `--nocut` / `nocut` in `SeaMaestroCut.exe`), print
+sizes in `cm`, PDF `--lossless` / `--quality 100`, or `stdin` pipe input.
+
+**Auto-trim transparent margins (`--trim`).** Crops empty transparent borders
+using the alpha channel (~6 % opacity threshold to reject faint cutout halo
+noise while preserving soft edges) and adds equal symmetric padding on all four
+sides. Defaults to `2%` (`--trim` or `trim` in the exe name), with explicit
+`0`, pixel (`20px`), percent (`5%` / `5p`), or millimetre (`5mm`) margins in
+both CLI and exe-rename forms. When combined with `--size` or print sizes in
+`cm`, the trimmed subject is fitted directly into the exact target dimensions
+with exact final margins (e.g. `--trim 5mm --size w20cm` gives an exact 20 cm
+width and 5 mm borders on all four sides; two-sided sizes like `1000x1000` or
+`w20cm_h10cm` centre-fit the whole subject without clipping). Works in both
+Light and Cut builds.
+
+## 🐛 Bug Fixes & Performance
+
+**Memory budget & `MemPermit` lifetime fixes.** Resolved memory-reservation
+deadlocks, kept encode/decode/trim `MemPermit` guards alive for the actual
+lifetime of allocated buffers, and added a RAM-bounded decoded cache for
+multi-pass `--max` runs.
+
+**Streaming cross-group `--merge` with bounded memory.** Multi-folder PDF merges
+now stream pages in parallel across folder groups inside a bounded memory window
+and surface rebuild errors cleanly instead of silently dropping them.
+
+**Faster decoding and zero-copy encoding.** Eliminated unnecessary buffer copies
+on encode paths and sped up JXL, EXIF, and TIFF decoding.
+
+**EXIF stripping & rotation in JPEG passthrough.** JPEG passthrough now strips
+EXIF by default (matching the rest of the pipeline unless `--exif` is requested)
+and applies EXIF orientation cleanly.
+
+**Filesystem and overwrite safety guards.** Strengthened protection for source
+files and `--preview` outputs, guarded against Windows junctions/reparse points
+during traversal and staging cleanup, and improved handling of long NTFS file
+names and paths.
+
+## 📦 The two files
+
+| file | what it is | size |
+| --- | --- | --- |
+| `SeaMaestro.exe` | resizer: resize, `--max`, `--trim`, print sizes, PDF/merge, formats, crop/scan | ~35 MB |
+| `SeaMaestroCut.exe` | the same plus AI background cut (BEN2, DirectML or CPU) | ~300 MB |
+
+Both are self-contained. The cut build unpacks its inference runtime once into
+`%LOCALAPPDATA%\SeaMaestro\ort\`.
+
+## 💬 Discussion
+
+Questions, feedback, ideas and bug reports are welcome in GitHub Discussions:
+
+https://github.com/SeaMaestro/SeaMaestroResize/discussions
+
+## 🔔 Signing
+
+This release is **unsigned**. Windows SmartScreen may show an "Unknown
+publisher" warning on first run.
+
+SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
+SHA-256 (cut build, SeaMaestroCut.exe): TO_BE_FILLED
+Size: TO_BE_FILLED MB (PE executable, 64-bit)
+VirusTotal (light build): TO_BE_FILLED
+VirusTotal (cut build): TO_BE_FILLED
+
+The release contains two files: `SeaMaestro.exe` (resizer) and
+`SeaMaestroCut.exe` (resizer + background cut). The cut build writes its
+inference runtime into `%LOCALAPPDATA%\SeaMaestro\ort\` on first use; an
+unsigned executable that drops DLLs can trip antivirus heuristics — if the cut
+fails to start, check Windows Security → Protection history.
+
+## 📄 License
+
+MIT. See [LICENSE](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/LICENSE) and [THIRD_PARTY_LICENSES.md](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/THIRD_PARTY_LICENSES.md).
+
+---
+
+
 ## SeaMaestro v2.5.7
 
 ## ✨ What's New

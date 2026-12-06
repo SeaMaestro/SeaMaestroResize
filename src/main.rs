@@ -288,7 +288,7 @@ fn cli_command() -> clap::Command {
     ));
     #[cfg(feature = "bg")]
     {
-        cmd = cmd.after_help(format!("{}\n\n  {}", m.after_help, m.cut_example));
+        cmd = cmd.after_help(format!("{}\n    {}", m.after_help, m.cut_example));
     }
     #[cfg(not(feature = "bg"))]
     {
@@ -381,18 +381,18 @@ enum EpChoice {
 #[command(
     name = "SeaMaestro",
     after_help = "INPUT: JPEG JXL PNG WebP AVIF ICO TIFF QOI BMP GIF SVG SVGZ HEIC HEIF HIF\nTGA PNM PBM PGM PPM PAM DDS HDR EXR FF\nRAW: CR2 CR3 CRW NEF NRW ARW SRF SR2 DNG RAF ORF PEF\nRW2 MRW MEF ERF KDC DCS DCR SRW IIQ 3FR MOS X3F ARI\n\
-    OUTPUT: webp jpeg avif jxl png ico tiff qoi bmp gif pdf\n\n  \
+    OUTPUT: webp jpeg avif png jxl ico tiff qoi bmp gif pdf\n\n  \
     CLI EXAMPLES:\n    \
     SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg\n    \
-    SeaMaestro.exe --size 1024x768 --format jpeg --progressive *.jpg\n    \
-    SeaMaestro.exe --size 50pct --format avif photo.heic\n    \
-    SeaMaestro.exe --size 300 --format png --bw --output result.png photo.jpg\n    \
-    SeaMaestro.exe --merge vacation_folder\n    \
+    SeaMaestro.exe --max 17MB *.jpg\n    \
+    SeaMaestro.exe --trim 20px --format png logo.png\n    \
+    SeaMaestro.exe --merge --scan scans\\\n    \
     type photo.jpg | SeaMaestro.exe --format webp > out.webp\n\n  \
     EXE RENAME EXAMPLES (Windows):\n    \
     SeaMaestro_q80_w800_webp.exe      → quality 80, 800px wide, WebP\n    \
-    SeaMaestro1920jpgq85.exe          → 1920px wide, JPEG, quality 85\n    \
-    SeaMaestro_w300_h300_png_bw.exe   → 300×300 cover crop, PNG, grayscale"
+    SeaMaestro1920jpgq85.exe          → 1920px long edge, JPEG, quality 85\n    \
+    SeaMaestro_max17mb_merge.exe      → merged PDFs up to 17 MB total\n    \
+    SeaMaestro_trim5p_png.exe         → trim transparent margins (+5%), PNG"
 )]
 struct Cli {
     #[arg(long, help_heading = "RESIZE")]
@@ -487,6 +487,7 @@ pub(crate) struct Config {
     scan: bool,
     crop: bool,
     pub(crate) trim: Option<trim::TrimMargin>,
+    pub(crate) trim_pad_scale: Option<f64>,
     no_pause: bool,
     output: Option<String>,
     shanty: bool,
@@ -510,7 +511,7 @@ pub(crate) struct Config {
 }
 
 #[derive(Clone)]
-enum Size {
+pub(crate) enum Size {
     Width(u32),
     Height(u32),
     LongEdge(u32),
@@ -845,6 +846,7 @@ pub(crate) fn config_default() -> Config {
         scan: false,
         crop: false,
         trim: None,
+        trim_pad_scale: None,
         no_pause: false,
         output: None,
         shanty: false,
@@ -2557,6 +2559,14 @@ fn capped_target_size(base: Option<&Size>, cap_long_side: u32) -> Option<Size> {
     }
 }
 
+fn stage5_trim_pad_scale(base_long: u32, cap: u32) -> Option<f64> {
+    if base_long > 0 {
+        Some((cap as f64 / base_long as f64).min(1.0))
+    } else {
+        None
+    }
+}
+
 fn finalize_staged_file(staged: &Path, final_path: &Path) -> Result<()> {
     ensure_dir(final_path)?;
     let src = fs_path(staged);
@@ -3058,6 +3068,13 @@ fn run_max_engine(
         .collect();
     let out_total_0 = sum_staged_bytes(&entries0);
     let ok_count_0 = entries0.iter().filter(|o| matches!(o, TaskOutcome::Ok(_))).count();
+    let pass0_long_sides: Vec<u32> = entries0
+        .iter()
+        .map(|o| match o {
+            TaskOutcome::Ok(e) => e.long_side(),
+            TaskOutcome::Err(_) => 0,
+        })
+        .collect();
 
     let mut best = CandidateSet {
         entries: entries0,
@@ -3308,6 +3325,8 @@ fn run_max_engine(
                     let applied_cap = if needs_resize {
                         let cap = cap1.unwrap();
                         fc.target_size = capped_target_size(config.target_size.as_ref(), cap);
+                        let base_long = pass0_long_sides.get(idx).copied().unwrap_or(0).max(e.long_side());
+                        fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap);
                         any_resized_1 = true;
                         Some(cap)
                     } else {
@@ -3380,6 +3399,8 @@ fn run_max_engine(
                                     }
                                     fc.target_size =
                                         capped_target_size(config.target_size.as_ref(), cap2);
+                                    let base_long = pass0_long_sides.get(idx).copied().unwrap_or(0).max(e.long_side());
+                                    fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap2);
                                     any_resized_2 = true;
                                     Some((idx, fc, Some(cap2)))
                                 }
@@ -3434,6 +3455,8 @@ fn run_max_engine(
                             }
                             fc.target_size =
                                 capped_target_size(config.target_size.as_ref(), floor_cap);
+                            let base_long = pass0_long_sides.get(idx).copied().unwrap_or(0).max(e.long_side());
+                            fc.trim_pad_scale = stage5_trim_pad_scale(base_long, floor_cap);
                             Some((idx, fc, Some(floor_cap)))
                         }
                         _ => None,
@@ -4159,14 +4182,21 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
     let (trim_need, enc_w, enc_h) = if let Some(margin) = config.trim {
         let base = if is_svg { (svg_w, svg_h) } else { (decode_w, decode_h) };
         let (trim_w, trim_h) = trim::worst_case_dims(base.0, base.1, margin, config.dpi);
-        let t_need = decode_raster.saturating_add(raster_need(trim_w, trim_h));
         let (ew, eh) = match config.target_size.as_ref() {
+            Some(size @ Size::Percent(_)) => {
+                let (pw, ph) = planned_dims(size, trim_w, trim_h);
+                let (sw, sh) = trim::worst_case_dims(tw, th, margin, config.dpi);
+                (pw.max(tw).max(sw), ph.max(th).max(sh))
+            }
             Some(size) => {
                 let (pw, ph) = planned_dims(size, trim_w, trim_h);
                 (pw.max(tw), ph.max(th))
             }
             None => (trim_w, trim_h),
         };
+        let t_need = decode_raster
+            .saturating_add(raster_need(trim_w, trim_h))
+            .max(raster_need(ew, eh).saturating_mul(2));
         (t_need, ew, eh)
     } else {
         (0, tw, th)
@@ -4495,14 +4525,21 @@ fn post_decode_stage_need(decoded_dims: (u32, u32), target_dims: (u32, u32), con
         .saturating_mul(4);
     let (trim_need, enc_w, enc_h) = if let Some(margin) = config.trim {
         let (trim_w, trim_h) = trim::worst_case_dims(decoded_dims.0, decoded_dims.1, margin, config.dpi);
-        let t_need = src_raster.saturating_add(raster_need(trim_w, trim_h));
         let (ew, eh) = match config.target_size.as_ref() {
+            Some(size @ Size::Percent(_)) => {
+                let (pw, ph) = planned_dims(size, trim_w, trim_h);
+                let (sw, sh) = trim::worst_case_dims(target_dims.0, target_dims.1, margin, config.dpi);
+                (pw.max(target_dims.0).max(sw), ph.max(target_dims.1).max(sh))
+            }
             Some(size) => {
                 let (pw, ph) = planned_dims(size, trim_w, trim_h);
                 (pw.max(target_dims.0), ph.max(target_dims.1))
             }
             None => (trim_w, trim_h),
         };
+        let t_need = src_raster
+            .saturating_add(raster_need(trim_w, trim_h))
+            .max(raster_need(ew, eh).saturating_mul(2));
         (t_need, ew, eh)
     } else {
         (0, target_dims.0, target_dims.1)
@@ -4573,18 +4610,43 @@ fn finish_pipeline_stages(
     if config.cut {
         decoded.img = cut::apply_cut(&decoded.img, config)?;
     }
+    let mut trim_handled_resize = false;
+    let mut trim_downscaled_depth = false;
     if let Some(margin) = config.trim {
         if orient && !already_oriented {
             decoded.img = apply_orient(decoded.img, raw_orient);
             already_oriented = true;
         }
-        decoded.img = trim::trim_image_with_guard(
-            decoded.img,
-            margin,
-            config.dpi,
-            crate::decode::max_alloc(),
-            |peak| stage_budget.ensure_peak(peak),
-        )?;
+        if let Some(size) = config.target_size.as_ref().filter(|_| !config.crop && !config.scan) {
+            let outcome = trim::trim_and_fit_with_guard(
+                decoded.img,
+                size,
+                trim::TrimFitOptions {
+                    margin,
+                    dpi: config.dpi,
+                    pad_scale: config.trim_pad_scale,
+                    downscale_to_8bit: config.format != ImageFormat::Png,
+                },
+                crate::decode::max_alloc(),
+                |peak| stage_budget.ensure_peak(peak),
+            )?;
+            decoded.img = outcome.img;
+            trim_handled_resize = outcome.handled_resize;
+            trim_downscaled_depth = outcome.handled_resize && config.format != ImageFormat::Png;
+            if let Some((w0, h0, tw, th)) = outcome.upscale {
+                if upscale.is_none() {
+                    upscale = Some(UpscaleNote { w0, h0, tw, th });
+                }
+            }
+        } else {
+            decoded.img = trim::trim_image_with_guard(
+                decoded.img,
+                margin,
+                config.dpi,
+                crate::decode::max_alloc(),
+                |peak| stage_budget.ensure_peak(peak),
+            )?;
+        }
     }
     if should_flatten(config) && decoded.img.color().has_alpha() {
         let rgb = match config.bg_color.as_deref() {
@@ -4595,10 +4657,20 @@ fn finish_pipeline_stages(
     }
     let stages = build_stages(config);
     #[cfg(feature = "bg")]
-    let stages: Vec<Stage> = if resize_before_cut {
+    let skip_resize = resize_before_cut || trim_handled_resize;
+    #[cfg(not(feature = "bg"))]
+    let skip_resize = trim_handled_resize;
+    #[cfg(feature = "bg")]
+    let skip_depth = resize_before_cut || trim_downscaled_depth;
+    #[cfg(not(feature = "bg"))]
+    let skip_depth = trim_downscaled_depth;
+    let stages: Vec<Stage> = if skip_resize || skip_depth {
         stages
             .into_iter()
-            .filter(|stage| !matches!(stage, Stage::Resize | Stage::DepthDownscale))
+            .filter(|stage| {
+                !(skip_resize && matches!(stage, Stage::Resize))
+                    && !(skip_depth && matches!(stage, Stage::DepthDownscale))
+            })
             .collect()
     } else {
         stages
@@ -7754,6 +7826,18 @@ fn run_max_merge_engine(
     );
     let out_total_0 = groups0.iter().map(|g| g.pdf_bytes).fold(0u64, u64::saturating_add);
     let ok_pdfs_0 = groups0.iter().filter(|g| g.staged_pdf_path.is_some()).count();
+    let pass0_long_sides: Vec<Vec<u32>> = groups0
+        .iter()
+        .map(|g| {
+            g.pages
+                .iter()
+                .map(|o| match o {
+                    MergePageOutcome::Ok(p) => p.long_side(),
+                    MergePageOutcome::Err(_) => 0,
+                })
+                .collect()
+        })
+        .collect();
 
     let mut best = MergeCandidateSet {
         groups: groups0,
@@ -7964,10 +8048,12 @@ fn run_max_merge_engine(
         let plans_r1: Vec<Vec<MergePagePlan>> = current
             .groups
             .iter()
-            .map(|g| {
+            .enumerate()
+            .map(|(gi, g)| {
                 g.pages
                     .iter()
-                    .map(|o| match o {
+                    .enumerate()
+                    .map(|(pi, o)| match o {
                         MergePageOutcome::Ok(p) => {
                             let needs_resize =
                                 cap1.is_some_and(|cap| p.can_resize && p.long_side() > cap);
@@ -7988,6 +8074,13 @@ fn run_max_merge_engine(
                                 let cap = cap1.unwrap();
                                 fc.target_size =
                                     capped_target_size(config.target_size.as_ref(), cap);
+                                let base_long = pass0_long_sides
+                                    .get(gi)
+                                    .and_then(|gp| gp.get(pi))
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .max(p.long_side());
+                                fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap);
                                 any_resized_1 = true;
                                 Some(cap)
                             } else {
@@ -8041,10 +8134,12 @@ fn run_max_merge_engine(
                         let plans_r2: Vec<Vec<MergePagePlan>> = current
                             .groups
                             .iter()
-                            .map(|g| {
+                            .enumerate()
+                            .map(|(gi, g)| {
                                 g.pages
                                     .iter()
-                                    .map(|o| match o {
+                                    .enumerate()
+                                    .map(|(pi, o)| match o {
                                         MergePageOutcome::Ok(p)
                                             if p.can_resize && p.long_side() > cap2 =>
                                         {
@@ -8054,6 +8149,13 @@ fn run_max_merge_engine(
                                             }
                                             fc.target_size =
                                                 capped_target_size(config.target_size.as_ref(), cap2);
+                                            let base_long = pass0_long_sides
+                                                .get(gi)
+                                                .and_then(|gp| gp.get(pi))
+                                                .copied()
+                                                .unwrap_or(0)
+                                                .max(p.long_side());
+                                            fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap2);
                                             any_resized_2 = true;
                                             Some((fc, Some(cap2)))
                                         }
@@ -8101,10 +8203,12 @@ fn run_max_merge_engine(
                 let plans_floor: Vec<Vec<MergePagePlan>> = current
                     .groups
                     .iter()
-                    .map(|g| {
+                    .enumerate()
+                    .map(|(gi, g)| {
                         g.pages
                             .iter()
-                            .map(|o| match o {
+                            .enumerate()
+                            .map(|(pi, o)| match o {
                                 MergePageOutcome::Ok(p)
                                     if p.can_resize && p.long_side() > floor_cap =>
                                 {
@@ -8114,6 +8218,13 @@ fn run_max_merge_engine(
                                     }
                                     fc.target_size =
                                         capped_target_size(config.target_size.as_ref(), floor_cap);
+                                    let base_long = pass0_long_sides
+                                        .get(gi)
+                                        .and_then(|gp| gp.get(pi))
+                                        .copied()
+                                        .unwrap_or(0)
+                                        .max(p.long_side());
+                                    fc.trim_pad_scale = stage5_trim_pad_scale(base_long, floor_cap);
                                     Some((fc, Some(floor_cap)))
                                 }
                                 _ => None,
@@ -11510,6 +11621,302 @@ mod trim_tests {
                 .status();
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trim_5mm_with_print_w20cm_dpi300_exact_width_and_margins() {
+        // 500x400 canvas with a 200x100 opaque subject inside.
+        let mut rgba = RgbaImage::from_pixel(500, 400, Rgba([0, 0, 0, 0]));
+        for y in 120..220 {
+            for x in 100..300 {
+                rgba.put_pixel(x, y, Rgba([30, 120, 210, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.dpi = 300;
+        cfg.print_w_cm = Some(20.0);
+        cfg.trim = Some(TrimMargin::Mm(5.0));
+        resolve_print(&mut cfg).unwrap();
+
+        let (mut decoded, upscale) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        let out = decoded.img.as_rgba8().expect("stays Rgba8");
+        // w20cm @ 300 DPI = 2362 px; 5mm @ 300 DPI = 59 px on all 4 sides.
+        // inner = 2244 x 1122 -> total = 2362 x 1240.
+        assert_eq!(out.width(), 2362);
+        assert_eq!(out.height(), 1122 + 2 * 59);
+        assert!(upscale.is_some(), "subject was upscaled from 200x100 to 2244x1122");
+
+        // Exact 59 px transparent margins on all 4 sides.
+        assert_eq!(out.get_pixel(58, out.height() / 2).0[3], 0);
+        assert_eq!(out.get_pixel(59, out.height() / 2).0[3], 255);
+        assert_eq!(out.get_pixel(out.width() - 59, out.height() / 2).0[3], 0);
+        assert_eq!(out.get_pixel(out.width() - 60, out.height() / 2).0[3], 255);
+        assert_eq!(out.get_pixel(out.width() / 2, 58).0[3], 0);
+        assert_eq!(out.get_pixel(out.width() / 2, 59).0[3], 255);
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() - 59).0[3], 0);
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() - 60).0[3], 255);
+        decoded.release_permit();
+    }
+
+    #[test]
+    fn trim_20px_with_500x500_bg_white_contain_centers_without_dark_halo() {
+        // 400x300 transparent canvas with a bright yellow 300x100 subject (+ soft anti-aliased fringe).
+        let mut rgba = RgbaImage::from_pixel(400, 300, Rgba([0, 0, 0, 0]));
+        for y in 80..180 {
+            for x in 50..350 {
+                rgba.put_pixel(x, y, Rgba([255, 240, 80, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(20));
+        cfg.target_size = Some(Size::Dimensions(500, 500));
+        cfg.bg_color = Some("white".to_string());
+
+        let (mut decoded, upscale) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        let rgb = decoded.img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (500, 500));
+        let note = upscale.expect("300x100 -> 460x153 is an upscale");
+        assert_eq!((note.w0, note.h0, note.tw, note.th), (300, 100, 460, 153));
+
+        // Left/right white margins are exactly 20 px; top/bottom are >= 20 px (173 / 174).
+        for x in 0..20 {
+            assert_eq!(rgb.get_pixel(x, 250).0, [255, 255, 255], "left margin x={x} must be white");
+            assert_eq!(rgb.get_pixel(499 - x, 250).0, [255, 255, 255], "right margin x={} must be white", 499 - x);
+        }
+        assert_eq!(rgb.get_pixel(20, 250).0, [255, 240, 80]);
+        assert_eq!(rgb.get_pixel(479, 250).0, [255, 240, 80]);
+        for y in 0..173 {
+            assert_eq!(rgb.get_pixel(250, y).0, [255, 255, 255]);
+        }
+        for y in (173 + 153)..500 {
+            assert_eq!(rgb.get_pixel(250, y).0, [255, 255, 255]);
+        }
+        assert_eq!(rgb.get_pixel(250, 173).0, [255, 240, 80]);
+        assert_eq!(rgb.get_pixel(250, 173 + 152).0, [255, 240, 80]);
+        decoded.release_permit();
+
+        // Also test soft-edged yellow subject resized + flattened onto white: zero dark halo!
+        let mut soft_rgba = rgba;
+        for y in 80..180 {
+            soft_rgba.put_pixel(49, y, Rgba([255, 240, 80, 12]));
+            soft_rgba.put_pixel(350, y, Rgba([255, 240, 80, 12]));
+        }
+        let soft_png = encode_rgba_png(&soft_rgba);
+        let (mut decoded_soft, _) = run_pipeline(&soft_png, &cfg, None, None, None, None).unwrap();
+        let soft_rgb = decoded_soft.img.to_rgb8();
+        assert_eq!((soft_rgb.width(), soft_rgb.height()), (500, 500));
+        // Check entire horizontal slice across the subject and boundary:
+        // R must never dip below 250 and G must never dip below 235 (no dark/gray halo on yellow->white edge).
+        for x in 0..500 {
+            let p = soft_rgb.get_pixel(x, 250).0;
+            assert!(
+                p[0] >= 250 && p[1] >= 235 && p[2] >= 75,
+                "dark halo detected at x={x}: {p:?}"
+            );
+        }
+        decoded_soft.release_permit();
+    }
+
+    #[test]
+    fn trim_5mm_with_print_w20cm_h10cm_dpi300_contain_fits_exact_canvas() {
+        // Tall 100x200 subject inside 400x400 canvas.
+        let mut rgba = RgbaImage::from_pixel(400, 400, Rgba([0, 0, 0, 0]));
+        for y in 100..300 {
+            for x in 150..250 {
+                rgba.put_pixel(x, y, Rgba([40, 180, 90, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.dpi = 300;
+        cfg.print_w_cm = Some(20.0);
+        cfg.print_h_cm = Some(10.0);
+        cfg.trim = Some(TrimMargin::Mm(5.0));
+        resolve_print(&mut cfg).unwrap();
+
+        let (mut decoded, _) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        let out = decoded.img.as_rgba8().expect("stays Rgba8");
+        assert_eq!((out.width(), out.height()), (2362, 1181));
+
+        // Top and bottom margins are exactly 59 px (height-limited); left/right are well above 59 px.
+        assert_eq!(out.get_pixel(1181, 58).0[3], 0);
+        assert_eq!(out.get_pixel(1181, 59).0[3], 255);
+        assert_eq!(out.get_pixel(1181, 1181 - 59).0[3], 0);
+        assert_eq!(out.get_pixel(1181, 1181 - 60).0[3], 255);
+        for x in 0..59 {
+            assert_eq!(out.get_pixel(x, 590).0[3], 0);
+            assert_eq!(out.get_pixel(2361 - x, 590).0[3], 0);
+        }
+        decoded.release_permit();
+    }
+
+    #[test]
+    fn trim_50_percent_with_w1000_square_object_produces_1000x1000_with_250px_pad() {
+        let mut rgba = RgbaImage::from_pixel(300, 300, Rgba([0, 0, 0, 0]));
+        for y in 100..200 {
+            for x in 100..200 {
+                rgba.put_pixel(x, y, Rgba([200, 50, 100, 255]));
+            }
+        }
+        let png = encode_rgba_png(&rgba);
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Percent(50.0));
+        cfg.target_size = Some(Size::Width(1000));
+
+        let (mut decoded, _) = run_pipeline(&png, &cfg, None, None, None, None).unwrap();
+        let out = decoded.img.as_rgba8().expect("stays Rgba8");
+        assert_eq!((out.width(), out.height()), (1000, 1000));
+        // Subject occupies [250..750, 250..750] (500x500), pad = 250 px on all 4 sides.
+        assert_eq!(out.get_pixel(249, 500).0[3], 0);
+        assert_eq!(out.get_pixel(250, 500).0[3], 255);
+        assert_eq!(out.get_pixel(749, 500).0[3], 255);
+        assert_eq!(out.get_pixel(750, 500).0[3], 0);
+        assert_eq!(out.get_pixel(500, 249).0[3], 0);
+        assert_eq!(out.get_pixel(500, 250).0[3], 255);
+        assert_eq!(out.get_pixel(500, 749).0[3], 255);
+        assert_eq!(out.get_pixel(500, 750).0[3], 0);
+        decoded.release_permit();
+    }
+
+    #[test]
+    fn impossible_fixed_trim_margin_errors_cleanly_while_max_stage5_scales_pad_to_500px() {
+        // 1) Explicit impossible fixed margin (--trim 60px --size w100) returns a clean error.
+        let mut small = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 0]));
+        for y in 20..80 {
+            for x in 20..80 {
+                small.put_pixel(x, y, Rgba([10, 100, 200, 255]));
+            }
+        }
+        let small_png = encode_rgba_png(&small);
+        let mut bad_cfg = config_default();
+        bad_cfg.format = ImageFormat::Png;
+        bad_cfg.trim = Some(TrimMargin::Px(60));
+        bad_cfg.target_size = Some(Size::Width(100));
+        let err = run_pipeline(&small_png, &bad_cfg, None, None, None, None)
+            .err()
+            .expect("--trim 60px --size w100 must return an error");
+        let msg_text = err.to_string();
+        assert!(
+            msg_text.contains("60") && msg_text.contains("100"),
+            "error should explain margin vs target size, got: {msg_text}"
+        );
+
+        // 2) Large noisy transparent PNG with --trim 300px --max 20KB passes Stage 5 down to 500 px without error.
+        let dir = std::env::temp_dir().join(format!(
+            "seamaestro_trim_stage5_{}_{:08x}",
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("big_card.png");
+        let output = dir.join("big_card_trim300.png");
+
+        let mut big = RgbaImage::from_pixel(1200, 1200, Rgba([0, 0, 0, 0]));
+        let mut state: u32 = 0xCAFE_BABE;
+        for y in 100..1100 {
+            for x in 100..1100 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let r = (state >> 24) as u8;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let g = (state >> 24) as u8;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let b = (state >> 24) as u8;
+                big.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        fs::write(&input, encode_rgba_png(&big)).unwrap();
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png; // lossless -> skips Stage 4, goes straight to Stage 5 resize down to 500 px
+        cfg.trim = Some(TrimMargin::Px(300));
+        cfg.max_bytes = Some(20_000);
+
+        let staging = max_size::StagingDir::create_near(&dir).unwrap();
+        let tasks = vec![(input.clone(), output.clone())];
+        let res = run_max_engine(&tasks, staging.path(), &cfg, 20_000, 1, &None);
+        staging.cleanup();
+
+        let entry = match &res.entries[0] {
+            TaskOutcome::Ok(e) => e,
+            TaskOutcome::Err(err) => panic!("Stage 5 with --trim 300px must not fail, got: {err}"),
+        };
+        assert_eq!(entry.out_w.max(entry.out_h), max_size::MIN_LONG_SIDE);
+        assert!(
+            entry.final_path.file_name().unwrap().to_string_lossy().contains("_trim300"),
+            "trim_pad_scale must not alter _trim300 filename suffix"
+        );
+        let raw_out = fs::read(&entry.final_path).unwrap();
+        let (img_out, _, _) = decode_image(&raw_out, Some(&entry.final_path), None, None, false).unwrap();
+        let out_rgba = img_out.as_rgba8().unwrap();
+        assert_eq!((out_rgba.width(), out_rgba.height()), (500, 500));
+        // Scaled pad = round(300 * 500 / 1600) = 94 px; outer margins must be transparent, center opaque.
+        assert_eq!(out_rgba.get_pixel(93, 250).0[3], 0);
+        assert_eq!(out_rgba.get_pixel(94, 250).0[3], 255);
+        assert_eq!(out_rgba.get_pixel(250, 250).0[3], 255);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opaque_jpeg_bypasses_trim_into_standard_cover_crop_and_svg_renders_crisp_w20cm() {
+        // 1) Opaque JPEG 400x200 + --trim 20px --size 100x100 bypasses trim -> standard 100x100 cover-crop.
+        let mut rgb = image::RgbImage::from_pixel(400, 200, image::Rgb([20, 80, 180]));
+        for y in 0..200 {
+            for x in 100..300 {
+                rgb.put_pixel(x, y, image::Rgb([240, 200, 40]));
+            }
+        }
+        let mut enc_cfg = config_default();
+        enc_cfg.format = ImageFormat::Jpeg;
+        enc_cfg.quality = 95;
+        let jpeg = crate::encode::encode_to_vec(&image::DynamicImage::ImageRgb8(rgb), &enc_cfg, None, None).unwrap();
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.trim = Some(TrimMargin::Px(20));
+        cfg.target_size = Some(Size::Dimensions(100, 100));
+
+        let (mut decoded, _) = run_pipeline(&jpeg, &cfg, None, None, None, None).unwrap();
+        let out_rgb = decoded.img.to_rgb8();
+        assert_eq!((out_rgb.width(), out_rgb.height()), (100, 100));
+        // Center cover-crop of 400x200 keeps [100..300, 0..200] which is all yellow -> corner (0,0) is yellow, no white/transparent pad.
+        let corner = out_rgb.get_pixel(0, 0).0;
+        assert!(corner[0] > 200 && corner[1] > 160 && corner[2] < 80, "expected cover-cropped yellow corner, got {corner:?}");
+        decoded.release_permit();
+
+        // 2) Small SVG 100x100 + --trim 5mm --size w20cm --dpi 300 renders crisply to exact 2362 px width & 59 px pad.
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect x="25" y="35" width="50" height="25" fill="#1188dd"/></svg>"##;
+        let parsed = parse_svg(svg_bytes, None).unwrap();
+        let mut svg_cfg = config_default();
+        svg_cfg.format = ImageFormat::Png;
+        svg_cfg.dpi = 300;
+        svg_cfg.print_w_cm = Some(20.0);
+        svg_cfg.trim = Some(TrimMargin::Mm(5.0));
+        resolve_print(&mut svg_cfg).unwrap();
+
+        let svg_render = svg_render_dims((parsed.width, parsed.height), &svg_cfg);
+        assert_eq!(svg_render.0, (2362, 2362));
+        let (mut decoded_svg, _) = run_pipeline(svg_bytes, &svg_cfg, None, Some(&parsed), Some(svg_render), None).unwrap();
+        let out_svg = decoded_svg.img.as_rgba8().unwrap();
+        assert_eq!(out_svg.width(), 2362);
+        // Exact 59 px transparent margin on left/right (outermost rect edge pixel may be anti-aliased by resvg at fractional 25*23.62 = 590.5).
+        assert_eq!(out_svg.get_pixel(58, out_svg.height() / 2).0[3], 0);
+        assert!(out_svg.get_pixel(59, out_svg.height() / 2).0[3] >= trim::ALPHA_THRESHOLD_U8);
+        assert_eq!(out_svg.get_pixel(70, out_svg.height() / 2).0[3], 255);
+        assert_eq!(out_svg.get_pixel(out_svg.width() - 59, out_svg.height() / 2).0[3], 0);
+        assert!(out_svg.get_pixel(out_svg.width() - 60, out_svg.height() / 2).0[3] >= trim::ALPHA_THRESHOLD_U8);
+        assert_eq!(out_svg.get_pixel(out_svg.width() - 71, out_svg.height() / 2).0[3], 255);
+        decoded_svg.release_permit();
     }
 }
 
