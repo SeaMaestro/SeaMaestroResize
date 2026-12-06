@@ -15,7 +15,7 @@ combined with `--cut` (use `--nocut` / `nocut` in `SeaMaestroCut.exe`), print
 sizes in `cm`, PDF `--lossless` / `--quality 100`, or `stdin` pipe input.
 
 **Auto-trim transparent margins (`--trim`).** Crops empty transparent borders
-using the alpha channel (~6 % opacity threshold to reject faint cutout halo
+using the alpha channel (~15% opacity threshold to reject faint cutout halo
 noise while preserving soft edges) and adds equal symmetric padding on all four
 sides. Defaults to `2%` (`--trim` or `trim` in the exe name), with explicit
 `0`, pixel (`20px`), percent (`5%` / `5p`), or millimetre (`5mm`) margins in

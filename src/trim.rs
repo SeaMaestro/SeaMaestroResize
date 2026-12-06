@@ -2,11 +2,12 @@ use anyhow::{bail, Result};
 use fast_image_resize::{IntoImageView, ResizeOptions, Resizer};
 use image::{DynamicImage, GrayAlphaImage, ImageBuffer, LumaA, Rgba, Rgba32FImage, RgbaImage};
 
-/// Alpha visibility thresholds (~6.3% opacity) chosen to reject residual neural
-/// background noise (`0..=15` in BEN2 `--soft` output) while keeping soft edges.
-pub(crate) const ALPHA_THRESHOLD_U8: u8 = 16;
-pub(crate) const ALPHA_THRESHOLD_U16: u16 = 16 * 257; // 4112
-pub(crate) const ALPHA_THRESHOLD_F32: f32 = 16.0 / 255.0;
+/// Alpha visibility thresholds (~14.9% opacity) chosen to reject residual neural
+/// background noise (such as `alpha = 17..=21` corner haze in BEN2 `--soft` output)
+/// while keeping visible soft edges inside padding.
+pub(crate) const ALPHA_THRESHOLD_U8: u8 = 38;
+pub(crate) const ALPHA_THRESHOLD_U16: u16 = 38 * 257; // 9766
+pub(crate) const ALPHA_THRESHOLD_F32: f32 = 38.0 / 255.0;
 
 pub(crate) const DEFAULT_PERCENT: f64 = 2.0;
 pub(crate) const MAX_TRIM_PX: u32 = 5000;
@@ -1777,31 +1778,35 @@ mod tests {
     #[test]
     fn rgba8_center_object_ignores_alpha_noise_and_keeps_exact_pad() {
         let mut rgba = RgbaImage::from_pixel(100, 80, Rgba([200, 100, 50, 0]));
-        // Scatter neural background noise (alpha 1..=15) across the whole frame.
+        // Scatter neural background noise (alpha 1..=37, including typical BEN2 --soft corner haze 17..=21) across the whole frame.
         for y in 0..80 {
             for x in 0..100 {
-                let noise = ((x + y) % 15 + 1) as u8;
+                let noise = ((x + y) % 37 + 1) as u8;
                 rgba.put_pixel(x, y, Rgba([10, 20, 30, noise]));
             }
         }
-        // Solid object in [30..=49, 20..=39] -> 20x20.
+        // Explicit corner noise at alpha = 21 and boundary alpha = 37 must be ignored.
+        rgba.put_pixel(0, 0, Rgba([10, 20, 30, 21]));
+        rgba.put_pixel(99, 79, Rgba([10, 20, 30, 37]));
+        // Solid object in [30..=49, 20..=39] -> 20x20, with bottom-right corner at exact threshold alpha = 38.
         for y in 20..=39 {
             for x in 30..=49 {
                 rgba.put_pixel(x, y, Rgba([255, 0, 0, 200]));
             }
         }
+        rgba.put_pixel(49, 39, Rgba([255, 0, 0, 38]));
         // Soft anti-aliased halo pixel (alpha = 10) right next to the object at (29, 25).
         rgba.put_pixel(29, 25, Rgba([255, 0, 0, 10]));
 
         let out = trim_image(DynamicImage::ImageRgba8(rgba), TrimMargin::Px(5), 300).unwrap();
         let out_rgba = out.as_rgba8().expect("stays Rgba8");
         assert_eq!((out_rgba.width(), out_rgba.height()), (30, 30));
-        // Object starts at (5, 5) and ends at (24, 24).
+        // Object starts at (5, 5) and ends at (24, 24) (including exact alpha = 38 corner).
         assert_eq!(out_rgba.get_pixel(5, 5).0, [255, 0, 0, 200]);
-        assert_eq!(out_rgba.get_pixel(24, 24).0, [255, 0, 0, 200]);
+        assert_eq!(out_rgba.get_pixel(24, 24).0, [255, 0, 0, 38]);
         // Soft halo pixel inside the original image bounds is preserved at (4, 10).
         assert_eq!(out_rgba.get_pixel(4, 10).0, [255, 0, 0, 10]);
-        // Threshold pixel (alpha == 15) outside object is not part of bbox.
+        // Sub-threshold pixels (alpha <= 37) outside object are not part of bbox.
         assert!(out_rgba.get_pixel(0, 0).0[3] < ALPHA_THRESHOLD_U8);
     }
 
@@ -1835,39 +1840,40 @@ mod tests {
     fn pad_zero_trims_tight_to_subject_and_handles_lumaa8_and_rgba16() {
         // LumaA8 tight crop
         let mut la = GrayAlphaImage::from_pixel(40, 30, LumaA([0, 0]));
-        la.put_pixel(2, 2, LumaA([200, 15])); // noise below threshold
+        la.put_pixel(0, 0, LumaA([200, 21])); // BEN2 corner noise -> ignored
+        la.put_pixel(2, 2, LumaA([200, 37])); // noise just below threshold (38) -> ignored
         for y in 10..=19 {
             for x in 12..=21 {
-                la.put_pixel(x, y, LumaA([180, 16])); // exact threshold -> visible
+                la.put_pixel(x, y, LumaA([180, 38])); // exact threshold -> visible
             }
         }
         let out_la = trim_image(DynamicImage::ImageLumaA8(la), TrimMargin::Px(0), 300).unwrap();
         let la_buf = out_la.as_luma_alpha8().expect("stays LumaA8");
         assert_eq!((la_buf.width(), la_buf.height()), (10, 10));
-        assert_eq!(la_buf.get_pixel(0, 0).0, [180, 16]);
-        assert_eq!(la_buf.get_pixel(9, 9).0, [180, 16]);
+        assert_eq!(la_buf.get_pixel(0, 0).0, [180, 38]);
+        assert_eq!(la_buf.get_pixel(9, 9).0, [180, 38]);
 
         // Rgba16 preserves 16-bit depth and expands symmetrically
         let mut rgba16 = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_pixel(30, 30, Rgba([0, 0, 0, 0]));
-        rgba16.put_pixel(0, 0, Rgba([1000, 2000, 3000, 4111])); // below 4112 -> ignored
+        rgba16.put_pixel(0, 0, Rgba([1000, 2000, 3000, 9765])); // below 9766 -> ignored
         for y in 20..=29 {
             for x in 0..=9 {
-                rgba16.put_pixel(x, y, Rgba([50000, 40000, 30000, 4112])); // exact threshold
+                rgba16.put_pixel(x, y, Rgba([50000, 40000, 30000, 9766])); // exact threshold
             }
         }
         let out16 = trim_image(DynamicImage::ImageRgba16(rgba16), TrimMargin::Px(4), 300).unwrap();
         let buf16 = out16.as_rgba16().expect("preserves 16-bit Rgba16 depth");
         assert_eq!((buf16.width(), buf16.height()), (18, 18));
         assert_eq!(buf16.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert_eq!(buf16.get_pixel(4, 4).0, [50000, 40000, 30000, 4112]);
-        assert_eq!(buf16.get_pixel(13, 13).0, [50000, 40000, 30000, 4112]);
+        assert_eq!(buf16.get_pixel(4, 4).0, [50000, 40000, 30000, 9766]);
+        assert_eq!(buf16.get_pixel(13, 13).0, [50000, 40000, 30000, 9766]);
         assert_eq!(buf16.get_pixel(13, 14).0, [0, 0, 0, 0]);
     }
 
     #[test]
     fn transparent_and_opaque_non_alpha_images_return_unchanged() {
         // Fully transparent Rgba8 (with sub-threshold noise)
-        let trans = RgbaImage::from_pixel(32, 24, Rgba([100, 100, 100, 15]));
+        let trans = RgbaImage::from_pixel(32, 24, Rgba([100, 100, 100, 37]));
         let out_trans = trim_image(DynamicImage::ImageRgba8(trans), TrimMargin::Px(0), 300).unwrap();
         assert_eq!((out_trans.width(), out_trans.height()), (32, 24));
 

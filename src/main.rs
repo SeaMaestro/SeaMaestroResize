@@ -11911,8 +11911,9 @@ mod trim_tests {
     #[test]
     fn pipeline_trim_with_bg_white_produces_centered_white_card() {
         let mut rgba = RgbaImage::from_pixel(120, 100, Rgba([0, 0, 0, 0]));
-        // Background alpha noise (1..=15)
-        rgba.put_pixel(119, 0, Rgba([20, 20, 20, 15]));
+        // Background alpha noise (1..=37, including BEN2 --soft corner haze)
+        rgba.put_pixel(119, 0, Rgba([20, 20, 20, 21]));
+        rgba.put_pixel(119, 99, Rgba([20, 20, 20, 37]));
         // Subject touching left & bottom edges: x=0..=39, y=60..=99 -> 40x40
         for y in 60..=99 {
             for x in 0..=39 {

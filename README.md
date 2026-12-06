@@ -161,7 +161,7 @@ inference runtime is never unpacked from the executable.
 - **Size limit (`--max`)**: fit a single file, batch (including multi-drive runs),
   or `--merge` PDF set under a decimal KB/MB cap by stepping down lossy quality
   first and capping the long edge second.
-- **Trim transparent margins (`--trim`)**: auto-crop empty alpha borders (~6%
+- **Trim transparent margins (`--trim`)**: auto-crop empty alpha borders (~15%
   threshold) with equal symmetric padding (`2%` default, or `0`, `px`, `%`, `mm`)
   in both Light and Cut builds.
 - **Quality control** for lossy formats, lossless WebP/JXL/PDF, progressive JPEG.
@@ -314,7 +314,7 @@ portals, and merged document packs.
 ## Trim transparent margins (`--trim`)
 
 Auto-crops empty transparent borders around a subject using the alpha channel
-(visibility threshold ~6% opacity, `alpha >= 16/255`, so faint neural cutout
+(visibility threshold ~15% opacity, `alpha >= 38/255`, so faint neural cutout
 halo noise is ignored while soft edges survive) and adds equal symmetric padding
 on all four sides.
 
