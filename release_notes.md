@@ -36,11 +36,11 @@ proportionally with the reduction. Works in both Light and Cut builds.
 
 ## 🐛 Bug Fixes & Performance
 
-**Cleaner BEN2 cutout borders.** Suppressed the 1-px zero-padding alpha spike
-along physical outer frame edges and corners of raw BEN2 masks before upscaling
-and edge-tile selection, eliminating corner haze in both `--soft` and `--hard`
-outputs without touching real subjects reaching the frame edge or internal tile
-seams.
+**Cleaner BEN2 cutout borders.** Suppressed weak (`< 50%`) 1-px zero-padding
+alpha spikes along physical outer frame edges and corners of raw BEN2 masks
+before upscaling and edge-tile selection, eliminating corner haze in both
+`--soft` and `--hard` outputs without touching strong objects/lines along the
+frame edge or internal tile seams.
 
 **Memory budget & `MemPermit` lifetime fixes.** Resolved memory-reservation
 deadlocks, kept encode/decode/trim `MemPermit` guards alive for the actual

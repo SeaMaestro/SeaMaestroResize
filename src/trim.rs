@@ -391,10 +391,34 @@ fn merge_bbox(acc: &mut Option<(u32, u32, u32, u32)>, box_b: (u32, u32, u32, u32
     }
 }
 
+/// Worst-case RAM in bytes for the row-wise hysteresis scanner scratch buffers
+/// (`prev_runs`, `cur_runs`, `comps`, `next_comps`, `remap`) on a row of width `w`:
+/// - `prev_runs` and `cur_runs`: up to `ceil(w / 2)` runs each (checkerboard),
+/// - `comps` and `next_comps`: up to `w` active components before compaction (both buffers
+///   retain high-water capacity across row swaps),
+/// - `remap`: up to `w` `u32` entries.
+pub(crate) fn hysteresis_scratch_bytes(w: usize) -> u64 {
+    if w == 0 {
+        return 0;
+    }
+    let w64 = w as u64;
+    let max_runs = w64.div_ceil(2);
+    let max_comps = w64;
+    let run_bytes = std::mem::size_of::<HystRun>() as u64;
+    let comp_bytes = std::mem::size_of::<HystComp>() as u64;
+    let u32_bytes = std::mem::size_of::<u32>() as u64;
+    max_runs
+        .saturating_mul(2)
+        .saturating_mul(run_bytes)
+        .saturating_add(max_comps.saturating_mul(2).saturating_mul(comp_bytes))
+        .saturating_add(max_comps.saturating_mul(u32_bytes))
+}
+
 /// Exact single-pass row-wise 8-connected hysteresis bbox detector (`O(width)` RAM).
 ///
 /// Seeds components at `Strong` and extends through 8-connected `Weak` runs;
 /// falls back to the union of all `Weak` pixels if no `Strong` pixel exists.
+#[allow(clippy::too_many_arguments)]
 fn scan_hysteresis_bbox<T: Copy>(
     raw: &[T],
     w: usize,
@@ -402,32 +426,42 @@ fn scan_hysteresis_bbox<T: Copy>(
     stride: usize,
     alpha_off: usize,
     need_soft_sides: bool,
+    max_bytes: u64,
+    reserve: &mut impl FnMut(u64) -> Result<()>,
     classify: impl Fn(T) -> AlphaClass,
-) -> Option<BboxScan> {
+) -> Result<Option<BboxScan>> {
     if w == 0 || h == 0 {
-        return None;
+        return Ok(None);
     }
     let row_stride = w * stride;
     let last_x = w - 1;
     let last_y = h - 1;
 
-    // O(1) fast path: opposite corners both Strong guarantees full-frame bbox with no soft bleed outside.
+    // O(1) fast path: opposite corners both Strong guarantees full-frame bbox with no soft bleed outside
+    // and zero scratch buffer allocation.
     let tl = classify(raw[alpha_off]);
     let br = classify(raw[last_y * row_stride + last_x * stride + alpha_off]);
     if tl == AlphaClass::Strong && br == AlphaClass::Strong {
-        return Some(BboxScan {
+        return Ok(Some(BboxScan {
             bbox: (0, 0, last_x as u32, last_y as u32),
             soft_sides: [false; 4],
-        });
+        }));
     }
     let tr = classify(raw[last_x * stride + alpha_off]);
     let bl = classify(raw[last_y * row_stride + alpha_off]);
     if tr == AlphaClass::Strong && bl == AlphaClass::Strong {
-        return Some(BboxScan {
+        return Ok(Some(BboxScan {
             bbox: (0, 0, last_x as u32, last_y as u32),
             soft_sides: [false; 4],
-        });
+        }));
     }
+
+    let src_bytes = (raw.len() as u64).saturating_mul(std::mem::size_of::<T>() as u64);
+    let scan_peak = src_bytes.saturating_add(hysteresis_scratch_bytes(w));
+    if scan_peak > max_bytes {
+        return Err(crate::mem_too_large_err(scan_peak, max_bytes));
+    }
+    reserve(scan_peak)?;
 
     let mut prev_runs: Vec<HystRun> = Vec::new();
     let mut cur_runs: Vec<HystRun> = Vec::new();
@@ -586,7 +620,9 @@ fn scan_hysteresis_bbox<T: Copy>(
         }
     }
 
-    let bbox = strong_bbox.or(weak_bbox)?;
+    let Some(bbox) = strong_bbox.or(weak_bbox) else {
+        return Ok(None);
+    };
     let soft_sides = if need_soft_sides && has_soft {
         detect_soft_bleed_sides(raw, w, h, stride, alpha_off, bbox, |a| {
             classify(a) != AlphaClass::Transparent
@@ -594,27 +630,82 @@ fn scan_hysteresis_bbox<T: Copy>(
     } else {
         [false; 4]
     };
-    Some(BboxScan { bbox, soft_sides })
+    Ok(Some(BboxScan { bbox, soft_sides }))
 }
 
-fn scan_image_bbox(img: &DynamicImage, need_soft_sides: bool) -> Option<BboxScan> {
+fn scan_image_bbox(
+    img: &DynamicImage,
+    need_soft_sides: bool,
+    max_bytes: u64,
+    reserve: &mut impl FnMut(u64) -> Result<()>,
+) -> Result<Option<BboxScan>> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if let Some(rgba) = img.as_rgba8() {
-        return scan_hysteresis_bbox(rgba.as_raw(), w, h, 4, 3, need_soft_sides, classify_u8);
+        return scan_hysteresis_bbox(
+            rgba.as_raw(),
+            w,
+            h,
+            4,
+            3,
+            need_soft_sides,
+            max_bytes,
+            reserve,
+            classify_u8,
+        );
     }
     if let Some(la) = img.as_luma_alpha8() {
-        return scan_hysteresis_bbox(la.as_raw(), w, h, 2, 1, need_soft_sides, classify_u8);
+        return scan_hysteresis_bbox(
+            la.as_raw(),
+            w,
+            h,
+            2,
+            1,
+            need_soft_sides,
+            max_bytes,
+            reserve,
+            classify_u8,
+        );
     }
     if let Some(rgba16) = img.as_rgba16() {
-        return scan_hysteresis_bbox(rgba16.as_raw(), w, h, 4, 3, need_soft_sides, classify_u16);
+        return scan_hysteresis_bbox(
+            rgba16.as_raw(),
+            w,
+            h,
+            4,
+            3,
+            need_soft_sides,
+            max_bytes,
+            reserve,
+            classify_u16,
+        );
     }
     if let Some(la16) = img.as_luma_alpha16() {
-        return scan_hysteresis_bbox(la16.as_raw(), w, h, 2, 1, need_soft_sides, classify_u16);
+        return scan_hysteresis_bbox(
+            la16.as_raw(),
+            w,
+            h,
+            2,
+            1,
+            need_soft_sides,
+            max_bytes,
+            reserve,
+            classify_u16,
+        );
     }
     if let Some(rgba32f) = img.as_rgba32f() {
-        return scan_hysteresis_bbox(rgba32f.as_raw(), w, h, 4, 3, need_soft_sides, classify_f32);
+        return scan_hysteresis_bbox(
+            rgba32f.as_raw(),
+            w,
+            h,
+            4,
+            3,
+            need_soft_sides,
+            max_bytes,
+            reserve,
+            classify_f32,
+        );
     }
-    None
+    Ok(None)
 }
 
 struct BlitPlan {
@@ -760,7 +851,7 @@ pub(crate) fn trim_image_with_guard(
         return Ok(img);
     }
 
-    let Some(BboxScan { bbox, .. }) = scan_image_bbox(&img, false) else {
+    let Some(BboxScan { bbox, .. }) = scan_image_bbox(&img, false, max_bytes, &mut reserve)? else {
         return Ok(img);
     };
     let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
@@ -1275,8 +1366,12 @@ struct BboxScan {
     soft_sides: [bool; 4],
 }
 
-fn scan_bbox_and_soft(img: &DynamicImage) -> Option<BboxScan> {
-    scan_image_bbox(img, true)
+fn scan_bbox_and_soft(
+    img: &DynamicImage,
+    max_bytes: u64,
+    reserve: &mut impl FnMut(u64) -> Result<()>,
+) -> Result<Option<BboxScan>> {
+    scan_image_bbox(img, true, max_bytes, reserve)
 }
 
 /// Estimates peak RAM in bytes held during a `fast_image_resize 6.1.0` convolution resize with an
@@ -1586,7 +1681,8 @@ pub(crate) fn trim_and_fit_with_guard(
         });
     }
 
-    let Some(BboxScan { bbox, soft_sides }) = scan_bbox_and_soft(&img) else {
+    let Some(BboxScan { bbox, soft_sides }) = scan_bbox_and_soft(&img, max_bytes, &mut reserve)?
+    else {
         return Ok(TrimFitOutcome {
             img,
             handled_resize: false,
@@ -2544,6 +2640,10 @@ mod tests {
         );
     }
 
+    fn scan_bbox_unbounded(img: &DynamicImage) -> Option<BboxScan> {
+        scan_bbox_and_soft(img, u64::MAX, &mut |_| Ok(())).unwrap()
+    }
+
     #[test]
     fn hysteresis_ignores_corner_noise_47_and_74_in_both_trim_paths() {
         let mut rgba = RgbaImage::from_pixel(200, 150, Rgba([0, 0, 0, 0]));
@@ -2558,7 +2658,7 @@ mod tests {
             }
         }
         let img = DynamicImage::ImageRgba8(rgba);
-        let scan = scan_bbox_and_soft(&img).expect("bbox found");
+        let scan = scan_bbox_unbounded(&img).expect("bbox found");
         assert_eq!(scan.bbox, (60, 50, 139, 99));
 
         let trimmed = trim_image(img.clone(), TrimMargin::Px(0), 300).unwrap();
@@ -2611,7 +2711,7 @@ mod tests {
         }
         // d where a >= 16: 90 - 80*(d-1)/39 >= 15.5 => d <= 37 (a(37)=16, a(38)=14).
         let img = DynamicImage::ImageRgba8(rgba);
-        let scan = scan_bbox_and_soft(&img).expect("bbox found");
+        let scan = scan_bbox_unbounded(&img).expect("bbox found");
         assert_eq!(scan.bbox, (80 - 37, 60 - 37, 119 + 37, 99 + 37));
         assert_eq!(scan.soft_sides, [true, true, true, true]);
     }
@@ -2637,7 +2737,7 @@ mod tests {
         }
         let dots_img = DynamicImage::ImageRgba8(dots);
         assert_eq!(
-            scan_bbox_and_soft(&dots_img).unwrap().bbox,
+            scan_bbox_unbounded(&dots_img).unwrap().bbox,
             (80, 56, 243, 119)
         );
 
@@ -2651,7 +2751,7 @@ mod tests {
         wm.put_pixel(29, 60, Rgba([255, 255, 255, 16]));
         wm.put_pixel(28, 60, Rgba([255, 255, 255, 15]));
         let wm_img = DynamicImage::ImageRgba8(wm);
-        let wm_scan = scan_bbox_and_soft(&wm_img).unwrap();
+        let wm_scan = scan_bbox_unbounded(&wm_img).unwrap();
         assert_eq!(wm_scan.bbox, (29, 40, 169, 79));
         assert!(wm_scan.soft_sides[0]);
     }
@@ -2670,7 +2770,7 @@ mod tests {
         u_img.put_pixel(70, 50, Rgba([0, 0, 0, 200]));
         u_img.put_pixel(0, 0, Rgba([0, 0, 0, 90]));
         assert_eq!(
-            scan_bbox_and_soft(&DynamicImage::ImageRgba8(u_img)).unwrap().bbox,
+            scan_bbox_unbounded(&DynamicImage::ImageRgba8(u_img)).unwrap().bbox,
             (20, 10, 70, 50)
         );
 
@@ -2681,7 +2781,7 @@ mod tests {
                 img.put_pixel(w - 1, y, Rgba([255, 255, 255, 255]));
             }
             img.put_pixel(0, 0, Rgba([255, 255, 255, 74]));
-            let scan = scan_bbox_and_soft(&DynamicImage::ImageRgba8(img)).unwrap();
+            let scan = scan_bbox_unbounded(&DynamicImage::ImageRgba8(img)).unwrap();
             assert_eq!(scan.bbox, (w - 1, 10, w - 1, 53), "width={w}");
         }
     }
@@ -2706,7 +2806,7 @@ mod tests {
                     rgba.put_pixel(x, y, Rgba([100, 150, 200, 255]));
                 }
             }
-            let scan = scan_bbox_and_soft(&DynamicImage::ImageRgba8(rgba)).unwrap();
+            let scan = scan_bbox_unbounded(&DynamicImage::ImageRgba8(rgba)).unwrap();
             assert_eq!(scan.bbox, (x0, y0, x1, y1));
             assert_eq!(scan.soft_sides, expected_soft);
         }
@@ -2720,7 +2820,7 @@ mod tests {
         la16.put_pixel(15, 10, LumaA([50000, ALPHA_STRONG_U16]));
         la16.put_pixel(16, 10, LumaA([50000, ALPHA_WEAK_U16]));
         la16.put_pixel(17, 10, LumaA([50000, ALPHA_WEAK_U16 - 1]));
-        let la16_scan = scan_bbox_and_soft(&DynamicImage::ImageLumaA16(la16)).unwrap();
+        let la16_scan = scan_bbox_unbounded(&DynamicImage::ImageLumaA16(la16)).unwrap();
         assert_eq!(la16_scan.bbox, (15, 10, 16, 10));
         assert_eq!(la16_scan.soft_sides, [false, true, false, false]);
 
@@ -2733,7 +2833,7 @@ mod tests {
         f32_img.put_pixel(12, 14, Rgba([1.0, 0.5, 0.2, f32::INFINITY])); // +Inf -> strong seed
         f32_img.put_pixel(13, 15, Rgba([1.0, 0.5, 0.2, ALPHA_WEAK_F32])); // diagonal weak connected
         f32_img.put_pixel(14, 15, Rgba([1.0, 0.5, 0.2, ALPHA_WEAK_F32 * 0.5])); // sub-weak soft fringe
-        let f32_scan = scan_bbox_and_soft(&DynamicImage::ImageRgba32F(f32_img)).unwrap();
+        let f32_scan = scan_bbox_unbounded(&DynamicImage::ImageRgba32F(f32_img)).unwrap();
         assert_eq!(f32_scan.bbox, (12, 14, 13, 15));
         assert_eq!(f32_scan.soft_sides, [false, true, false, false]);
     }
@@ -2754,7 +2854,164 @@ mod tests {
         rgba.put_pixel(0, 0, Rgba([200, 200, 200, 90]));
         rgba.put_pixel(1, 1, Rgba([200, 200, 200, 90]));
 
-        let scan = scan_bbox_and_soft(&DynamicImage::ImageRgba8(rgba)).unwrap();
+        let scan = scan_bbox_unbounded(&DynamicImage::ImageRgba8(rgba)).unwrap();
         assert_eq!(scan.bbox, (10, 8, 118, 56));
+    }
+
+    #[test]
+    fn hysteresis_scratch_budget_guards_both_trim_paths_and_fast_path_skips_reserve() {
+        assert_eq!(hysteresis_scratch_bytes(0), 0);
+        // w=100: 2*50*12 + 2*100*24 + 100*4 = 1200 + 4800 + 400 = 6400 B
+        assert_eq!(hysteresis_scratch_bytes(100), 6400);
+        // w=101: 2*51*12 + 2*101*24 + 101*4 = 1224 + 4848 + 404 = 6476 B
+        assert_eq!(hysteresis_scratch_bytes(101), 6476);
+
+        // 100x10 Rgba8 => src_bytes = 4000 B; scratch = 6400 B => scan_peak = 10400 B.
+        let src_bytes = 100u64 * 10 * 4;
+        let scan_peak = src_bytes + hysteresis_scratch_bytes(100);
+        assert_eq!(scan_peak, 10_400);
+
+        let mut centered = RgbaImage::from_pixel(100, 10, Rgba([0, 0, 0, 0]));
+        for y in 2..8 {
+            for x in 10..90 {
+                centered.put_pixel(x, y, Rgba([200, 100, 50, 255]));
+            }
+        }
+        let centered_img = DynamicImage::ImageRgba8(centered);
+        let fit_opts = TrimFitOptions {
+            margin: TrimMargin::Px(0),
+            dpi: 300,
+            pad_scale: None,
+            downscale_to_8bit: false,
+        };
+
+        // 1a) Tight max_bytes fits src (4000) + dst (80*6*4=1920) = 5920, but NOT src + scratch (10400).
+        let mut trim_calls = 0usize;
+        assert!(
+            trim_image_with_guard(
+                centered_img.clone(),
+                TrimMargin::Px(0),
+                300,
+                scan_peak - 1,
+                |_| {
+                    trim_calls += 1;
+                    Ok(())
+                },
+            )
+            .is_err(),
+            "trim_image_with_guard must reject when max_bytes < src + scratch"
+        );
+        assert_eq!(trim_calls, 0);
+
+        let mut fit_calls = 0usize;
+        assert!(
+            trim_and_fit_with_guard(
+                centered_img.clone(),
+                &crate::Size::Width(80),
+                fit_opts,
+                scan_peak - 1,
+                |_| {
+                    fit_calls += 1;
+                    Ok(())
+                },
+            )
+            .is_err(),
+            "trim_and_fit_with_guard must reject when max_bytes < src + scratch"
+        );
+        assert_eq!(fit_calls, 0);
+
+        // 1b) Reserve callback rejection before allocating scanner buffers.
+        let mut seen_trim_peaks = Vec::new();
+        assert!(
+            trim_image_with_guard(
+                centered_img.clone(),
+                TrimMargin::Px(0),
+                300,
+                u64::MAX,
+                |p| {
+                    seen_trim_peaks.push(p);
+                    bail!("budget denied");
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(seen_trim_peaks, vec![scan_peak]);
+
+        let mut seen_fit_peaks = Vec::new();
+        assert!(
+            trim_and_fit_with_guard(
+                centered_img.clone(),
+                &crate::Size::Width(80),
+                fit_opts,
+                u64::MAX,
+                |p| {
+                    seen_fit_peaks.push(p);
+                    bail!("budget denied");
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(seen_fit_peaks, vec![scan_peak]);
+
+        // 1c) Exact scan_peak succeeds in both paths (and scratch is freed before blit).
+        let mut ok_trim_peaks = Vec::new();
+        let trimmed_ok = trim_image_with_guard(
+            centered_img.clone(),
+            TrimMargin::Px(0),
+            300,
+            scan_peak,
+            |p| {
+                ok_trim_peaks.push(p);
+                Ok(())
+            },
+        )
+        .expect("trim_image_with_guard succeeds at exact scan_peak");
+        assert_eq!((trimmed_ok.width(), trimmed_ok.height()), (80, 6));
+        assert!(ok_trim_peaks.contains(&scan_peak));
+
+        let mut ok_fit_peaks = Vec::new();
+        let fitted_ok = trim_and_fit_with_guard(
+            centered_img,
+            &crate::Size::Width(80),
+            fit_opts,
+            scan_peak,
+            |p| {
+                ok_fit_peaks.push(p);
+                Ok(())
+            },
+        )
+        .expect("trim_and_fit_with_guard succeeds at exact scan_peak");
+        assert_eq!((fitted_ok.img.width(), fitted_ok.img.height()), (80, 6));
+        assert!(ok_fit_peaks.contains(&scan_peak));
+
+        // 2) Under the SAME tight budget (max_bytes = src_bytes = 4000, reserve always fails),
+        //    both opposite-Strong-corner pairs pass via O(1) fast path without reserving scratch.
+        for corners in [((0u32, 0u32), (99u32, 9u32)), ((99, 0), (0, 9))] {
+            let mut fast = RgbaImage::from_pixel(100, 10, Rgba([0, 0, 0, 0]));
+            fast.put_pixel(corners.0 .0, corners.0 .1, Rgba([255, 255, 255, 255]));
+            fast.put_pixel(corners.1 .0, corners.1 .1, Rgba([255, 255, 255, 255]));
+            let fast_img = DynamicImage::ImageRgba8(fast);
+
+            let out_trim = trim_image_with_guard(
+                fast_img.clone(),
+                TrimMargin::Px(0),
+                300,
+                src_bytes,
+                |_| bail!("O(1) fast path must not call reserve"),
+            )
+            .expect("trim_image_with_guard O(1) fast path must succeed under tight budget");
+            assert_eq!((out_trim.width(), out_trim.height()), (100, 10));
+
+            let out_fit = trim_and_fit_with_guard(
+                fast_img,
+                &crate::Size::Width(100),
+                fit_opts,
+                src_bytes,
+                |_| bail!("O(1) fast path must not call reserve"),
+            )
+            .expect("trim_and_fit_with_guard O(1) fast path must succeed under tight budget");
+            assert!(out_fit.handled_resize);
+            assert_eq!((out_fit.img.width(), out_fit.img.height()), (100, 10));
+        }
     }
 }

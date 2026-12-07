@@ -229,6 +229,15 @@ fn patch_border_mask(
     }
 }
 
+const BORDER_SPIKE_MAX: f32 = 0.5;
+
+#[inline]
+fn clamp_border_spike(slot: &mut f32, limit: f32) {
+    if !slot.is_nan() && *slot < BORDER_SPIKE_MAX {
+        *slot = slot.min(limit);
+    }
+}
+
 fn suppress_outer_border_spike(
     logits: &mut [f32],
     width: usize,
@@ -269,51 +278,51 @@ fn suppress_outer_border_spike(
     if borders.top {
         for x in 1..w - 1 {
             let limit = row_neighbor_max(1, x, logits);
-            logits[x] = logits[x].min(limit);
+            clamp_border_spike(&mut logits[x], limit);
         }
     }
     if borders.bottom {
         let row = (h - 1) * w;
         for x in 1..w - 1 {
             let limit = row_neighbor_max(h - 2, x, logits);
-            logits[row + x] = logits[row + x].min(limit);
+            clamp_border_spike(&mut logits[row + x], limit);
         }
     }
     if borders.left {
         for y in 1..h - 1 {
             let limit = col_neighbor_max(1, y, logits);
-            logits[y * w] = logits[y * w].min(limit);
+            clamp_border_spike(&mut logits[y * w], limit);
         }
     }
     if borders.right {
         for y in 1..h - 1 {
             let limit = col_neighbor_max(w - 2, y, logits);
-            logits[y * w + (w - 1)] = logits[y * w + (w - 1)].min(limit);
+            clamp_border_spike(&mut logits[y * w + (w - 1)], limit);
         }
     }
 
     if borders.top && borders.left {
         let limit = logits[w + 1].max(logits[w + 2]).max(logits[2 * w + 1]);
-        logits[0] = logits[0].min(limit);
+        clamp_border_spike(&mut logits[0], limit);
     } else if borders.top {
         let limit = logits[w].max(logits[w + 1]);
-        logits[0] = logits[0].min(limit);
+        clamp_border_spike(&mut logits[0], limit);
     } else if borders.left {
         let limit = logits[1].max(logits[w + 1]);
-        logits[0] = logits[0].min(limit);
+        clamp_border_spike(&mut logits[0], limit);
     }
 
     if borders.top && borders.right {
         let limit = logits[w + (w - 2)]
             .max(logits[w + (w - 3)])
             .max(logits[2 * w + (w - 2)]);
-        logits[w - 1] = logits[w - 1].min(limit);
+        clamp_border_spike(&mut logits[w - 1], limit);
     } else if borders.top {
         let limit = logits[w + (w - 1)].max(logits[w + (w - 2)]);
-        logits[w - 1] = logits[w - 1].min(limit);
+        clamp_border_spike(&mut logits[w - 1], limit);
     } else if borders.right {
         let limit = logits[w - 2].max(logits[w + (w - 2)]);
-        logits[w - 1] = logits[w - 1].min(limit);
+        clamp_border_spike(&mut logits[w - 1], limit);
     }
 
     let bl = (h - 1) * w;
@@ -321,13 +330,13 @@ fn suppress_outer_border_spike(
         let limit = logits[(h - 2) * w + 1]
             .max(logits[(h - 2) * w + 2])
             .max(logits[(h - 3) * w + 1]);
-        logits[bl] = logits[bl].min(limit);
+        clamp_border_spike(&mut logits[bl], limit);
     } else if borders.bottom {
         let limit = logits[(h - 2) * w].max(logits[(h - 2) * w + 1]);
-        logits[bl] = logits[bl].min(limit);
+        clamp_border_spike(&mut logits[bl], limit);
     } else if borders.left {
         let limit = logits[bl + 1].max(logits[(h - 2) * w + 1]);
-        logits[bl] = logits[bl].min(limit);
+        clamp_border_spike(&mut logits[bl], limit);
     }
 
     let br = bl + (w - 1);
@@ -335,13 +344,13 @@ fn suppress_outer_border_spike(
         let limit = logits[(h - 2) * w + (w - 2)]
             .max(logits[(h - 2) * w + (w - 3)])
             .max(logits[(h - 3) * w + (w - 2)]);
-        logits[br] = logits[br].min(limit);
+        clamp_border_spike(&mut logits[br], limit);
     } else if borders.bottom {
         let limit = logits[(h - 2) * w + (w - 1)].max(logits[(h - 2) * w + (w - 2)]);
-        logits[br] = logits[br].min(limit);
+        clamp_border_spike(&mut logits[br], limit);
     } else if borders.right {
         let limit = logits[bl + (w - 2)].max(logits[(h - 2) * w + (w - 2)]);
-        logits[br] = logits[br].min(limit);
+        clamp_border_spike(&mut logits[br], limit);
     }
 }
 
@@ -1379,6 +1388,41 @@ mod tests {
             0.25,
             "internal bottom-right seam untouched"
         );
+    }
+
+    #[test]
+    fn border_spike_preserves_strong_1px_line_along_border_and_suppresses_weak_spikes() {
+        let (w, h) = (10usize, 8usize);
+        let mut grid = vec![0.0f32; w * h];
+        grid[0] = 0.85;
+        grid[1] = 0.85;
+        grid[2] = 0.50;
+        grid[4] = 0.49;
+        grid[6] = 0.29;
+        grid[w - 1] = 0.29;
+        grid[3] = f32::NAN;
+
+        suppress_outer_border_spike(&mut grid, w, h, BorderMask::ALL);
+
+        assert_eq!(grid[0], 0.85, "strong corner >= 0.50 must stay untouched");
+        assert_eq!(grid[1], 0.85, "strong 1-px top-edge pixel >= 0.50 must stay untouched");
+        assert_eq!(grid[2], 0.50, "exact 0.50 threshold pixel must stay untouched");
+        assert!(grid[3].is_nan(), "NaN must not be clamped");
+        assert_eq!(grid[4], 0.0, "weak 0.49 spike on top border must be suppressed");
+        assert_eq!(grid[6], 0.0, "weak 0.29 spike on top border must be suppressed");
+        assert_eq!(grid[w - 1], 0.0, "weak 0.29 corner spike must be suppressed");
+
+        let mut empty_patch = vec![0.0f32; w * h];
+        empty_patch[0] = 0.29;
+        empty_patch[5] = 0.15;
+        suppress_outer_border_spike(
+            &mut empty_patch,
+            w,
+            h,
+            patch_border_mask(0, 0, 1024, 1024, 3000, 3000),
+        );
+        assert_eq!(empty_patch[0], 0.0);
+        assert_eq!(empty_patch[5], 0.0);
     }
 
     #[test]

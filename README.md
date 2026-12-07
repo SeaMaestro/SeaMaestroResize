@@ -317,12 +317,15 @@ portals, and merged document packs.
 ## Trim transparent margins (`--trim`)
 
 Auto-crops empty transparent borders around a subject using exact row-wise
-alpha hysteresis (seeds solid foreground at `alpha >= 128/255`, follows
-8-connected soft edges, shadows, smoke, and glass down to `alpha >= 16/255`,
-and falls back to `>= 16/255` for pale semi-transparent watermarks — ignoring
-detached neural cutout haze) and adds equal symmetric padding on all four
-sides. In `SeaMaestroCut.exe`, 1-px outer-border zero-padding spikes from the
-BEN2 mask are also suppressed at physical frame edges before upscaling.
+alpha hysteresis and adds equal symmetric padding on all four sides: if the
+frame has at least one pixel with `alpha >= 128/255`, the bounding box includes
+all 8-connected components of `alpha >= 16/255` that contain such a pixel
+(keeping soft edges, shadows, smoke, and glass while ignoring detached neural
+cutout haze); if no pixel reaches `128/255` (for example, a pale watermark),
+the bounding box falls back to all pixels with `alpha >= 16/255` (in that
+fallback mode, isolated faint artifacts `>= 16/255` are also included). In
+`SeaMaestroCut.exe`, weak (`< 50%`) 1-px outer-border zero-padding spikes from
+the BEN2 mask are also suppressed at physical frame edges before upscaling.
 
 - **Default & explicit margins**: bare `--trim` (or `trim` in the exe name) adds
   a **`2%`** margin based on the trimmed subject's long side. Explicit values:
