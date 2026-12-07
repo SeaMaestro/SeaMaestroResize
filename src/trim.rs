@@ -2,12 +2,16 @@ use anyhow::{bail, Result};
 use fast_image_resize::{IntoImageView, ResizeOptions, Resizer};
 use image::{DynamicImage, GrayAlphaImage, ImageBuffer, LumaA, Rgba, Rgba32FImage, RgbaImage};
 
-/// Alpha visibility thresholds (~14.9% opacity) chosen to reject residual neural
-/// background noise (such as `alpha = 17..=21` corner haze in BEN2 `--soft` output)
-/// while keeping visible soft edges inside padding.
-pub(crate) const ALPHA_THRESHOLD_U8: u8 = 38;
-pub(crate) const ALPHA_THRESHOLD_U16: u16 = 38 * 257; // 9766
-pub(crate) const ALPHA_THRESHOLD_F32: f32 = 38.0 / 255.0;
+/// Hysteresis alpha visibility thresholds:
+/// - `STRONG` (~50.2% opacity, 128/255) seeds foreground components;
+/// - `WEAK` (~6.3% opacity, 16/255) preserves connected soft shadows/smoke/hair
+///   and serves as fallback when no pixel reaches `STRONG` (e.g. pale watermarks).
+pub(crate) const ALPHA_STRONG_U8: u8 = 128;
+pub(crate) const ALPHA_WEAK_U8: u8 = 16;
+pub(crate) const ALPHA_STRONG_U16: u16 = 128 * 257; // 32896
+pub(crate) const ALPHA_WEAK_U16: u16 = 16 * 257; // 4112
+pub(crate) const ALPHA_STRONG_F32: f32 = 128.0 / 255.0;
+pub(crate) const ALPHA_WEAK_F32: f32 = 16.0 / 255.0;
 
 pub(crate) const DEFAULT_PERCENT: f64 = 2.0;
 pub(crate) const MAX_TRIM_PX: u32 = 5000;
@@ -276,72 +280,341 @@ fn clamp_pad(pad: u32, bbox_w: u32, bbox_h: u32) -> u32 {
     pad.min(max_pad_w).min(max_pad_h)
 }
 
-/// Scans an interleaved pixel slice with an alpha channel to find the inclusive
-/// bounding box `(min_x, min_y, max_x, max_y)` of pixels passing `is_visible`.
-fn scan_bbox<T: Copy>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlphaClass {
+    Transparent,
+    Soft,
+    Weak,
+    Strong,
+}
+
+#[inline]
+fn classify_u8(a: u8) -> AlphaClass {
+    if a >= ALPHA_STRONG_U8 {
+        AlphaClass::Strong
+    } else if a >= ALPHA_WEAK_U8 {
+        AlphaClass::Weak
+    } else if a > 0 {
+        AlphaClass::Soft
+    } else {
+        AlphaClass::Transparent
+    }
+}
+
+#[inline]
+fn classify_u16(a: u16) -> AlphaClass {
+    if a >= ALPHA_STRONG_U16 {
+        AlphaClass::Strong
+    } else if a >= ALPHA_WEAK_U16 {
+        AlphaClass::Weak
+    } else if a > 0 {
+        AlphaClass::Soft
+    } else {
+        AlphaClass::Transparent
+    }
+}
+
+#[inline]
+fn classify_f32(a: f32) -> AlphaClass {
+    if a.is_nan() || a <= 0.0 {
+        AlphaClass::Transparent
+    } else if a >= ALPHA_STRONG_F32 {
+        AlphaClass::Strong
+    } else if a >= ALPHA_WEAK_F32 {
+        AlphaClass::Weak
+    } else if a > 1e-4 {
+        AlphaClass::Soft
+    } else {
+        AlphaClass::Transparent
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HystRun {
+    x0: u32,
+    x1: u32,
+    cid: u32,
+}
+
+#[derive(Clone, Copy)]
+struct HystComp {
+    parent: u32,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    has_seed: bool,
+}
+
+#[inline]
+fn dsu_find(comps: &mut [HystComp], mut id: u32) -> u32 {
+    let mut root = id;
+    while comps[root as usize].parent != root {
+        root = comps[root as usize].parent;
+    }
+    while comps[id as usize].parent != root {
+        let next = comps[id as usize].parent;
+        comps[id as usize].parent = root;
+        id = next;
+    }
+    root
+}
+
+#[inline]
+fn dsu_union(comps: &mut [HystComp], a: u32, b: u32) -> u32 {
+    let ra = dsu_find(comps, a);
+    let rb = dsu_find(comps, b);
+    if ra == rb {
+        return ra;
+    }
+    let b_comp = comps[rb as usize];
+    comps[rb as usize].parent = ra;
+    let dst = &mut comps[ra as usize];
+    dst.min_x = dst.min_x.min(b_comp.min_x);
+    dst.min_y = dst.min_y.min(b_comp.min_y);
+    dst.max_x = dst.max_x.max(b_comp.max_x);
+    dst.max_y = dst.max_y.max(b_comp.max_y);
+    dst.has_seed |= b_comp.has_seed;
+    ra
+}
+
+#[inline]
+fn merge_bbox(acc: &mut Option<(u32, u32, u32, u32)>, box_b: (u32, u32, u32, u32)) {
+    match acc {
+        Some((x0, y0, x1, y1)) => {
+            *x0 = (*x0).min(box_b.0);
+            *y0 = (*y0).min(box_b.1);
+            *x1 = (*x1).max(box_b.2);
+            *y1 = (*y1).max(box_b.3);
+        }
+        None => *acc = Some(box_b),
+    }
+}
+
+/// Exact single-pass row-wise 8-connected hysteresis bbox detector (`O(width)` RAM).
+///
+/// Seeds components at `Strong` and extends through 8-connected `Weak` runs;
+/// falls back to the union of all `Weak` pixels if no `Strong` pixel exists.
+fn scan_hysteresis_bbox<T: Copy>(
     raw: &[T],
     w: usize,
     h: usize,
     stride: usize,
     alpha_off: usize,
-    is_visible: impl Fn(T) -> bool,
-) -> Option<(u32, u32, u32, u32)> {
+    need_soft_sides: bool,
+    classify: impl Fn(T) -> AlphaClass,
+) -> Option<BboxScan> {
     if w == 0 || h == 0 {
         return None;
     }
     let row_stride = w * stride;
+    let last_x = w - 1;
+    let last_y = h - 1;
 
-    let mut min_y = None;
-    'top: for y in 0..h {
-        let row = &raw[y * row_stride..(y + 1) * row_stride];
-        let mut off = alpha_off;
-        while off < row_stride {
-            if is_visible(row[off]) {
-                min_y = Some(y);
-                break 'top;
-            }
-            off += stride;
-        }
+    // O(1) fast path: opposite corners both Strong guarantees full-frame bbox with no soft bleed outside.
+    let tl = classify(raw[alpha_off]);
+    let br = classify(raw[last_y * row_stride + last_x * stride + alpha_off]);
+    if tl == AlphaClass::Strong && br == AlphaClass::Strong {
+        return Some(BboxScan {
+            bbox: (0, 0, last_x as u32, last_y as u32),
+            soft_sides: [false; 4],
+        });
     }
-    let min_y = min_y?;
-
-    let mut max_y = min_y;
-    'bottom: for y in (min_y..h).rev() {
-        let row = &raw[y * row_stride..(y + 1) * row_stride];
-        let mut off = alpha_off;
-        while off < row_stride {
-            if is_visible(row[off]) {
-                max_y = y;
-                break 'bottom;
-            }
-            off += stride;
-        }
+    let tr = classify(raw[last_x * stride + alpha_off]);
+    let bl = classify(raw[last_y * row_stride + alpha_off]);
+    if tr == AlphaClass::Strong && bl == AlphaClass::Strong {
+        return Some(BboxScan {
+            bbox: (0, 0, last_x as u32, last_y as u32),
+            soft_sides: [false; 4],
+        });
     }
 
-    let mut min_x = w;
-    let mut max_x = 0usize;
-    for y in min_y..=max_y {
+    let mut prev_runs: Vec<HystRun> = Vec::new();
+    let mut cur_runs: Vec<HystRun> = Vec::new();
+    let mut comps: Vec<HystComp> = Vec::new();
+    let mut next_comps: Vec<HystComp> = Vec::new();
+    let mut remap: Vec<u32> = Vec::new();
+
+    let mut strong_bbox: Option<(u32, u32, u32, u32)> = None;
+    let mut weak_bbox: Option<(u32, u32, u32, u32)> = None;
+    let mut has_soft = false;
+
+    for y in 0..h {
         let row = &raw[y * row_stride..(y + 1) * row_stride];
-        for x in 0..min_x {
-            if is_visible(row[x * stride + alpha_off]) {
-                min_x = x;
-                break;
-            }
-        }
-        if max_x + 1 < w {
-            for x in (max_x + 1..w).rev() {
-                if is_visible(row[x * stride + alpha_off]) {
-                    max_x = x;
-                    break;
+        let y_u32 = y as u32;
+        cur_runs.clear();
+        let mut p = 0usize;
+        let prev_len = prev_runs.len();
+
+        let mut x = 0usize;
+        while x < w {
+            match classify(row[x * stride + alpha_off]) {
+                AlphaClass::Transparent => {
+                    x += 1;
+                }
+                AlphaClass::Soft => {
+                    has_soft = true;
+                    x += 1;
+                }
+                cls @ (AlphaClass::Weak | AlphaClass::Strong) => {
+                    let x0 = x as u32;
+                    let mut x1 = x0;
+                    let mut run_seed = cls == AlphaClass::Strong;
+                    if cls == AlphaClass::Weak {
+                        has_soft = true;
+                    }
+                    x += 1;
+                    while x < w {
+                        match classify(row[x * stride + alpha_off]) {
+                            AlphaClass::Strong => {
+                                run_seed = true;
+                                x1 = x as u32;
+                                x += 1;
+                            }
+                            AlphaClass::Weak => {
+                                has_soft = true;
+                                x1 = x as u32;
+                                x += 1;
+                            }
+                            AlphaClass::Soft => {
+                                has_soft = true;
+                                x += 1;
+                                break;
+                            }
+                            AlphaClass::Transparent => {
+                                x += 1;
+                                break;
+                            }
+                        }
+                    }
+
+                    merge_bbox(&mut weak_bbox, (x0, y_u32, x1, y_u32));
+
+                    while p < prev_len && prev_runs[p].x1.saturating_add(1) < x0 {
+                        p += 1;
+                    }
+                    let mut j = p;
+                    let x1_plus_1 = x1.saturating_add(1);
+                    let mut cid: Option<u32> = None;
+                    while j < prev_len && prev_runs[j].x0 <= x1_plus_1 {
+                        let prev_cid = prev_runs[j].cid;
+                        cid = Some(match cid {
+                            None => dsu_find(&mut comps, prev_cid),
+                            Some(cur_c) => dsu_union(&mut comps, cur_c, prev_cid),
+                        });
+                        j += 1;
+                    }
+                    if j > p {
+                        p = j - 1;
+                    }
+
+                    let final_cid = match cid {
+                        Some(root) => {
+                            let c = &mut comps[root as usize];
+                            c.min_x = c.min_x.min(x0);
+                            c.min_y = c.min_y.min(y_u32);
+                            c.max_x = c.max_x.max(x1);
+                            c.max_y = c.max_y.max(y_u32);
+                            c.has_seed |= run_seed;
+                            root
+                        }
+                        None => {
+                            let id = comps.len() as u32;
+                            comps.push(HystComp {
+                                parent: id,
+                                min_x: x0,
+                                min_y: y_u32,
+                                max_x: x1,
+                                max_y: y_u32,
+                                has_seed: run_seed,
+                            });
+                            id
+                        }
+                    };
+                    cur_runs.push(HystRun {
+                        x0,
+                        x1,
+                        cid: final_cid,
+                    });
                 }
             }
         }
-        if min_x == 0 && max_x + 1 == w {
-            break;
+
+        if cur_runs.is_empty() {
+            if !comps.is_empty() {
+                for (idx, c) in comps.iter().enumerate() {
+                    if c.parent as usize == idx && c.has_seed {
+                        merge_bbox(&mut strong_bbox, (c.min_x, c.min_y, c.max_x, c.max_y));
+                    }
+                }
+                comps.clear();
+                prev_runs.clear();
+            }
+            continue;
+        }
+
+        remap.clear();
+        remap.resize(comps.len(), u32::MAX);
+        next_comps.clear();
+        for run in &mut cur_runs {
+            let root = dsu_find(&mut comps, run.cid) as usize;
+            let mapped = remap[root];
+            let new_id = if mapped == u32::MAX {
+                let id = next_comps.len() as u32;
+                let mut c = comps[root];
+                c.parent = id;
+                next_comps.push(c);
+                remap[root] = id;
+                id
+            } else {
+                mapped
+            };
+            run.cid = new_id;
+        }
+        for (idx, c) in comps.iter().enumerate() {
+            if c.parent as usize == idx && remap[idx] == u32::MAX && c.has_seed {
+                merge_bbox(&mut strong_bbox, (c.min_x, c.min_y, c.max_x, c.max_y));
+            }
+        }
+        std::mem::swap(&mut comps, &mut next_comps);
+        std::mem::swap(&mut prev_runs, &mut cur_runs);
+    }
+
+    for c in &comps {
+        if c.has_seed {
+            merge_bbox(&mut strong_bbox, (c.min_x, c.min_y, c.max_x, c.max_y));
         }
     }
 
-    Some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+    let bbox = strong_bbox.or(weak_bbox)?;
+    let soft_sides = if need_soft_sides && has_soft {
+        detect_soft_bleed_sides(raw, w, h, stride, alpha_off, bbox, |a| {
+            classify(a) != AlphaClass::Transparent
+        })
+    } else {
+        [false; 4]
+    };
+    Some(BboxScan { bbox, soft_sides })
+}
+
+fn scan_image_bbox(img: &DynamicImage, need_soft_sides: bool) -> Option<BboxScan> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if let Some(rgba) = img.as_rgba8() {
+        return scan_hysteresis_bbox(rgba.as_raw(), w, h, 4, 3, need_soft_sides, classify_u8);
+    }
+    if let Some(la) = img.as_luma_alpha8() {
+        return scan_hysteresis_bbox(la.as_raw(), w, h, 2, 1, need_soft_sides, classify_u8);
+    }
+    if let Some(rgba16) = img.as_rgba16() {
+        return scan_hysteresis_bbox(rgba16.as_raw(), w, h, 4, 3, need_soft_sides, classify_u16);
+    }
+    if let Some(la16) = img.as_luma_alpha16() {
+        return scan_hysteresis_bbox(la16.as_raw(), w, h, 2, 1, need_soft_sides, classify_u16);
+    }
+    if let Some(rgba32f) = img.as_rgba32f() {
+        return scan_hysteresis_bbox(rgba32f.as_raw(), w, h, 4, 3, need_soft_sides, classify_f32);
+    }
+    None
 }
 
 struct BlitPlan {
@@ -487,20 +760,14 @@ pub(crate) fn trim_image_with_guard(
         return Ok(img);
     }
 
+    let Some(BboxScan { bbox, .. }) = scan_image_bbox(&img, false) else {
+        return Ok(img);
+    };
+    let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
+        return Ok(img);
+    };
+
     if let Some(rgba) = img.as_rgba8() {
-        let Some(bbox) = scan_bbox(
-            rgba.as_raw(),
-            src_w as usize,
-            src_h as usize,
-            4,
-            3,
-            |a| a >= ALPHA_THRESHOLD_U8,
-        ) else {
-            return Ok(img);
-        };
-        let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
-            return Ok(img);
-        };
         let dst = blit_region(rgba.as_raw(), src_w as usize, 4, &plan, max_bytes, &mut reserve)?;
         let buf = RgbaImage::from_raw(plan.out_w, plan.out_h, dst)
             .expect("trim Rgba8 buffer size mismatch");
@@ -508,19 +775,6 @@ pub(crate) fn trim_image_with_guard(
     }
 
     if let Some(la) = img.as_luma_alpha8() {
-        let Some(bbox) = scan_bbox(
-            la.as_raw(),
-            src_w as usize,
-            src_h as usize,
-            2,
-            1,
-            |a| a >= ALPHA_THRESHOLD_U8,
-        ) else {
-            return Ok(img);
-        };
-        let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
-            return Ok(img);
-        };
         let dst = blit_region(la.as_raw(), src_w as usize, 2, &plan, max_bytes, &mut reserve)?;
         let buf = GrayAlphaImage::from_raw(plan.out_w, plan.out_h, dst)
             .expect("trim LumaA8 buffer size mismatch");
@@ -528,19 +782,6 @@ pub(crate) fn trim_image_with_guard(
     }
 
     if let Some(rgba16) = img.as_rgba16() {
-        let Some(bbox) = scan_bbox(
-            rgba16.as_raw(),
-            src_w as usize,
-            src_h as usize,
-            4,
-            3,
-            |a| a >= ALPHA_THRESHOLD_U16,
-        ) else {
-            return Ok(img);
-        };
-        let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
-            return Ok(img);
-        };
         let dst = blit_region(rgba16.as_raw(), src_w as usize, 4, &plan, max_bytes, &mut reserve)?;
         let buf = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(plan.out_w, plan.out_h, dst)
             .expect("trim Rgba16 buffer size mismatch");
@@ -548,19 +789,6 @@ pub(crate) fn trim_image_with_guard(
     }
 
     if let Some(la16) = img.as_luma_alpha16() {
-        let Some(bbox) = scan_bbox(
-            la16.as_raw(),
-            src_w as usize,
-            src_h as usize,
-            2,
-            1,
-            |a| a >= ALPHA_THRESHOLD_U16,
-        ) else {
-            return Ok(img);
-        };
-        let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
-            return Ok(img);
-        };
         let dst = blit_region(la16.as_raw(), src_w as usize, 2, &plan, max_bytes, &mut reserve)?;
         let buf = ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(plan.out_w, plan.out_h, dst)
             .expect("trim LumaA16 buffer size mismatch");
@@ -568,19 +796,6 @@ pub(crate) fn trim_image_with_guard(
     }
 
     if let Some(rgba32f) = img.as_rgba32f() {
-        let Some(bbox) = scan_bbox(
-            rgba32f.as_raw(),
-            src_w as usize,
-            src_h as usize,
-            4,
-            3,
-            |a| a >= ALPHA_THRESHOLD_F32,
-        ) else {
-            return Ok(img);
-        };
-        let Some(plan) = plan_blit(src_w, src_h, bbox, margin, dpi) else {
-            return Ok(img);
-        };
         let dst = blit_region(rgba32f.as_raw(), src_w as usize, 4, &plan, max_bytes, &mut reserve)?;
         let buf = Rgba32FImage::from_raw(plan.out_w, plan.out_h, dst)
             .expect("trim Rgba32F buffer size mismatch");
@@ -1061,35 +1276,7 @@ struct BboxScan {
 }
 
 fn scan_bbox_and_soft(img: &DynamicImage) -> Option<BboxScan> {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if let Some(rgba) = img.as_rgba8() {
-        let bbox = scan_bbox(rgba.as_raw(), w, h, 4, 3, |a| a >= ALPHA_THRESHOLD_U8)?;
-        let soft_sides = detect_soft_bleed_sides(rgba.as_raw(), w, h, 4, 3, bbox, |a| a > 0);
-        return Some(BboxScan { bbox, soft_sides });
-    }
-    if let Some(la) = img.as_luma_alpha8() {
-        let bbox = scan_bbox(la.as_raw(), w, h, 2, 1, |a| a >= ALPHA_THRESHOLD_U8)?;
-        let soft_sides = detect_soft_bleed_sides(la.as_raw(), w, h, 2, 1, bbox, |a| a > 0);
-        return Some(BboxScan { bbox, soft_sides });
-    }
-    if let Some(rgba16) = img.as_rgba16() {
-        let bbox = scan_bbox(rgba16.as_raw(), w, h, 4, 3, |a| a >= ALPHA_THRESHOLD_U16)?;
-        let soft_sides = detect_soft_bleed_sides(rgba16.as_raw(), w, h, 4, 3, bbox, |a| a > 0);
-        return Some(BboxScan { bbox, soft_sides });
-    }
-    if let Some(la16) = img.as_luma_alpha16() {
-        let bbox = scan_bbox(la16.as_raw(), w, h, 2, 1, |a| a >= ALPHA_THRESHOLD_U16)?;
-        let soft_sides = detect_soft_bleed_sides(la16.as_raw(), w, h, 2, 1, bbox, |a| a > 0);
-        return Some(BboxScan { bbox, soft_sides });
-    }
-    if let Some(rgba32f) = img.as_rgba32f() {
-        let bbox = scan_bbox(rgba32f.as_raw(), w, h, 4, 3, |a| a >= ALPHA_THRESHOLD_F32)?;
-        let soft_sides = detect_soft_bleed_sides(rgba32f.as_raw(), w, h, 4, 3, bbox, |a| {
-            a.is_finite() && a > 1e-4
-        });
-        return Some(BboxScan { bbox, soft_sides });
-    }
-    None
+    scan_image_bbox(img, true)
 }
 
 /// Estimates peak RAM in bytes held during a `fast_image_resize 6.1.0` convolution resize with an
@@ -1817,36 +2004,41 @@ mod tests {
     #[test]
     fn rgba8_center_object_ignores_alpha_noise_and_keeps_exact_pad() {
         let mut rgba = RgbaImage::from_pixel(100, 80, Rgba([200, 100, 50, 0]));
-        // Scatter neural background noise (alpha 1..=37, including typical BEN2 --soft corner haze 17..=21) across the whole frame.
+        // Low sub-weak background haze (alpha 1..=15) across the whole frame is ignored even when adjacent.
         for y in 0..80 {
             for x in 0..100 {
-                let noise = ((x + y) % 37 + 1) as u8;
+                let noise = ((x + y) % 15 + 1) as u8;
                 rgba.put_pixel(x, y, Rgba([10, 20, 30, noise]));
             }
         }
-        // Explicit corner noise at alpha = 21 and boundary alpha = 37 must be ignored.
-        rgba.put_pixel(0, 0, Rgba([10, 20, 30, 21]));
-        rgba.put_pixel(99, 79, Rgba([10, 20, 30, 37]));
-        // Solid object in [30..=49, 20..=39] -> 20x20, with bottom-right corner at exact threshold alpha = 38.
+        // Detached noise up to 127 (including typical BEN2 corner spikes 47/74 and upper bound 127) must be ignored.
+        rgba.put_pixel(0, 0, Rgba([10, 20, 30, 47]));
+        rgba.put_pixel(99, 0, Rgba([10, 20, 30, 74]));
+        rgba.put_pixel(99, 79, Rgba([10, 20, 30, 127]));
+        rgba.put_pixel(10, 70, Rgba([10, 20, 30, 120]));
+        // Solid object in [30..=49, 20..=39] -> 20x20, with connected soft halo (alpha=16) at (29, 25)
+        // and bottom-right corner at alpha=16 connected to strong core.
         for y in 20..=39 {
             for x in 30..=49 {
                 rgba.put_pixel(x, y, Rgba([255, 0, 0, 200]));
             }
         }
-        rgba.put_pixel(49, 39, Rgba([255, 0, 0, 38]));
-        // Soft anti-aliased halo pixel (alpha = 10) right next to the object at (29, 25).
-        rgba.put_pixel(29, 25, Rgba([255, 0, 0, 10]));
+        rgba.put_pixel(49, 39, Rgba([255, 0, 0, 16]));
+        // Connected soft shadow/halo >= 16 at (29, 25) becomes part of bbox: x in [29..=49] (21px), y in [20..=39] (20px).
+        rgba.put_pixel(29, 25, Rgba([255, 0, 0, 16]));
+        // Adjacent sub-weak fringe (alpha = 15) at (28, 25) is outside bbox, yet preserved in padding.
+        rgba.put_pixel(28, 25, Rgba([255, 0, 0, 15]));
 
         let out = trim_image(DynamicImage::ImageRgba8(rgba), TrimMargin::Px(5), 300).unwrap();
         let out_rgba = out.as_rgba8().expect("stays Rgba8");
-        assert_eq!((out_rgba.width(), out_rgba.height()), (30, 30));
-        // Object starts at (5, 5) and ends at (24, 24) (including exact alpha = 38 corner).
-        assert_eq!(out_rgba.get_pixel(5, 5).0, [255, 0, 0, 200]);
-        assert_eq!(out_rgba.get_pixel(24, 24).0, [255, 0, 0, 38]);
-        // Soft halo pixel inside the original image bounds is preserved at (4, 10).
-        assert_eq!(out_rgba.get_pixel(4, 10).0, [255, 0, 0, 10]);
-        // Sub-threshold pixels (alpha <= 37) outside object are not part of bbox.
-        assert!(out_rgba.get_pixel(0, 0).0[3] < ALPHA_THRESHOLD_U8);
+        assert_eq!((out_rgba.width(), out_rgba.height()), (31, 30));
+        // Object bbox starts at x=29 -> dst x=5; solid core starts at x=30 -> dst x=6.
+        assert_eq!(out_rgba.get_pixel(5, 10).0, [255, 0, 0, 16]);
+        assert_eq!(out_rgba.get_pixel(6, 5).0, [255, 0, 0, 200]);
+        assert_eq!(out_rgba.get_pixel(25, 24).0, [255, 0, 0, 16]);
+        // Sub-weak fringe (alpha=15) survives inside the 5px transparent margin at (4, 10).
+        assert_eq!(out_rgba.get_pixel(4, 10).0, [255, 0, 0, 15]);
+        assert!(out_rgba.get_pixel(0, 0).0[3] < ALPHA_WEAK_U8);
     }
 
     #[test]
@@ -1879,40 +2071,42 @@ mod tests {
     fn pad_zero_trims_tight_to_subject_and_handles_lumaa8_and_rgba16() {
         // LumaA8 tight crop
         let mut la = GrayAlphaImage::from_pixel(40, 30, LumaA([0, 0]));
-        la.put_pixel(0, 0, LumaA([200, 21])); // BEN2 corner noise -> ignored
-        la.put_pixel(2, 2, LumaA([200, 37])); // noise just below threshold (38) -> ignored
+        la.put_pixel(0, 0, LumaA([200, 47])); // detached corner noise -> ignored
+        la.put_pixel(2, 2, LumaA([200, 127])); // detached below strong seed -> ignored
         for y in 10..=19 {
             for x in 12..=21 {
-                la.put_pixel(x, y, LumaA([180, 38])); // exact threshold -> visible
+                la.put_pixel(x, y, LumaA([180, 128])); // strong seed core
             }
         }
+        la.put_pixel(21, 19, LumaA([180, 16])); // connected weak edge pixel
         let out_la = trim_image(DynamicImage::ImageLumaA8(la), TrimMargin::Px(0), 300).unwrap();
         let la_buf = out_la.as_luma_alpha8().expect("stays LumaA8");
         assert_eq!((la_buf.width(), la_buf.height()), (10, 10));
-        assert_eq!(la_buf.get_pixel(0, 0).0, [180, 38]);
-        assert_eq!(la_buf.get_pixel(9, 9).0, [180, 38]);
+        assert_eq!(la_buf.get_pixel(0, 0).0, [180, 128]);
+        assert_eq!(la_buf.get_pixel(9, 9).0, [180, 16]);
 
         // Rgba16 preserves 16-bit depth and expands symmetrically
         let mut rgba16 = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_pixel(30, 30, Rgba([0, 0, 0, 0]));
-        rgba16.put_pixel(0, 0, Rgba([1000, 2000, 3000, 9765])); // below 9766 -> ignored
+        rgba16.put_pixel(0, 0, Rgba([1000, 2000, 3000, ALPHA_STRONG_U16 - 1])); // detached < strong -> ignored
         for y in 20..=29 {
             for x in 0..=9 {
-                rgba16.put_pixel(x, y, Rgba([50000, 40000, 30000, 9766])); // exact threshold
+                rgba16.put_pixel(x, y, Rgba([50000, 40000, 30000, ALPHA_STRONG_U16]));
             }
         }
+        rgba16.put_pixel(9, 29, Rgba([50000, 40000, 30000, ALPHA_WEAK_U16]));
         let out16 = trim_image(DynamicImage::ImageRgba16(rgba16), TrimMargin::Px(4), 300).unwrap();
         let buf16 = out16.as_rgba16().expect("preserves 16-bit Rgba16 depth");
         assert_eq!((buf16.width(), buf16.height()), (18, 18));
         assert_eq!(buf16.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert_eq!(buf16.get_pixel(4, 4).0, [50000, 40000, 30000, 9766]);
-        assert_eq!(buf16.get_pixel(13, 13).0, [50000, 40000, 30000, 9766]);
+        assert_eq!(buf16.get_pixel(4, 4).0, [50000, 40000, 30000, ALPHA_STRONG_U16]);
+        assert_eq!(buf16.get_pixel(13, 13).0, [50000, 40000, 30000, ALPHA_WEAK_U16]);
         assert_eq!(buf16.get_pixel(13, 14).0, [0, 0, 0, 0]);
     }
 
     #[test]
     fn transparent_and_opaque_non_alpha_images_return_unchanged() {
-        // Fully transparent Rgba8 (with sub-threshold noise)
-        let trans = RgbaImage::from_pixel(32, 24, Rgba([100, 100, 100, 37]));
+        // Fully transparent Rgba8 (with sub-weak haze < 16)
+        let trans = RgbaImage::from_pixel(32, 24, Rgba([100, 100, 100, 15]));
         let out_trans = trim_image(DynamicImage::ImageRgba8(trans), TrimMargin::Px(0), 300).unwrap();
         assert_eq!((out_trans.width(), out_trans.height()), (32, 24));
 
@@ -2348,5 +2542,219 @@ mod tests {
             max_seen_peak < 150 * 1024 * 1024,
             "zero-bleed resize peak ({max_seen_peak}) unexpectedly inflated"
         );
+    }
+
+    #[test]
+    fn hysteresis_ignores_corner_noise_47_and_74_in_both_trim_paths() {
+        let mut rgba = RgbaImage::from_pixel(200, 150, Rgba([0, 0, 0, 0]));
+        rgba.put_pixel(0, 0, Rgba([80, 80, 80, 47]));
+        rgba.put_pixel(1, 0, Rgba([80, 80, 80, 42]));
+        rgba.put_pixel(199, 0, Rgba([80, 80, 80, 74]));
+        rgba.put_pixel(0, 149, Rgba([80, 80, 80, 66]));
+        rgba.put_pixel(199, 149, Rgba([80, 80, 80, 127]));
+        for y in 50..100 {
+            for x in 60..140 {
+                rgba.put_pixel(x, y, Rgba([20, 140, 220, 255]));
+            }
+        }
+        let img = DynamicImage::ImageRgba8(rgba);
+        let scan = scan_bbox_and_soft(&img).expect("bbox found");
+        assert_eq!(scan.bbox, (60, 50, 139, 99));
+
+        let trimmed = trim_image(img.clone(), TrimMargin::Px(0), 300).unwrap();
+        assert_eq!((trimmed.width(), trimmed.height()), (80, 50));
+
+        let fitted = trim_and_fit_with_guard(
+            img,
+            &crate::Size::Width(80),
+            TrimFitOptions {
+                margin: TrimMargin::Px(0),
+                dpi: 300,
+                pad_scale: None,
+                downscale_to_8bit: false,
+            },
+            crate::decode::max_alloc(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!((fitted.img.width(), fitted.img.height()), (80, 50));
+    }
+
+    #[test]
+    fn hysteresis_preserves_connected_soft_shadow_90_to_10() {
+        let mut rgba = RgbaImage::from_pixel(200, 160, Rgba([0, 0, 0, 0]));
+        // Core at [80..120, 60..100]; linear shadow decays from 90 (d=1) to 10 (d=40).
+        for y in 0..160u32 {
+            for x in 0..200u32 {
+                let dx = if x < 80 {
+                    80 - x
+                } else if x >= 120 {
+                    x - 119
+                } else {
+                    0
+                };
+                let dy = if y < 60 {
+                    60 - y
+                } else if y >= 100 {
+                    y - 99
+                } else {
+                    0
+                };
+                let d = dx.max(dy);
+                if d == 0 {
+                    rgba.put_pixel(x, y, Rgba([30, 90, 200, 255]));
+                } else if d <= 40 {
+                    let a = (90.0 - 80.0 * (d - 1) as f64 / 39.0).round() as u8;
+                    rgba.put_pixel(x, y, Rgba([10, 10, 20, a]));
+                }
+            }
+        }
+        // d where a >= 16: 90 - 80*(d-1)/39 >= 15.5 => d <= 37 (a(37)=16, a(38)=14).
+        let img = DynamicImage::ImageRgba8(rgba);
+        let scan = scan_bbox_and_soft(&img).expect("bbox found");
+        assert_eq!(scan.bbox, (80 - 37, 60 - 37, 119 + 37, 99 + 37));
+        assert_eq!(scan.soft_sides, [true, true, true, true]);
+    }
+
+    #[test]
+    fn hysteresis_keeps_detached_4x4_dots_and_pale_watermark_50() {
+        // 1) Detached 4x4 alpha=255 dots 20 px from main block stay included.
+        let mut dots = RgbaImage::from_pixel(300, 200, Rgba([0, 0, 0, 0]));
+        for y in 80..120 {
+            for x in 80..220 {
+                dots.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        for y in 56..60 {
+            for x in 140..144 {
+                dots.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        for y in 98..102 {
+            for x in 240..244 {
+                dots.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        let dots_img = DynamicImage::ImageRgba8(dots);
+        assert_eq!(
+            scan_bbox_and_soft(&dots_img).unwrap().bbox,
+            (80, 56, 243, 119)
+        );
+
+        // 2) Pale watermark (max alpha = 50, no pixel >= 128) triggers >= 16 fallback.
+        let mut wm = RgbaImage::from_pixel(200, 120, Rgba([0, 0, 0, 0]));
+        for y in 40..80 {
+            for x in 30..170 {
+                wm.put_pixel(x, y, Rgba([255, 255, 255, 50]));
+            }
+        }
+        wm.put_pixel(29, 60, Rgba([255, 255, 255, 16]));
+        wm.put_pixel(28, 60, Rgba([255, 255, 255, 15]));
+        let wm_img = DynamicImage::ImageRgba8(wm);
+        let wm_scan = scan_bbox_and_soft(&wm_img).unwrap();
+        assert_eq!(wm_scan.bbox, (29, 40, 169, 79));
+        assert!(wm_scan.soft_sides[0]);
+    }
+
+    #[test]
+    fn hysteresis_handles_1px_line_u_shape_and_exact_1024_1025_widths() {
+        // 1) Thin 1-px diagonal + U-shape where left arm is weak (alpha=20) and seed (200) sits at bottom right.
+        let mut u_img = RgbaImage::from_pixel(100, 60, Rgba([0, 0, 0, 0]));
+        for y in 10..=50 {
+            u_img.put_pixel(20, y, Rgba([0, 0, 0, 20]));
+            u_img.put_pixel(70, y, Rgba([0, 0, 0, 20]));
+        }
+        for x in 20..=70 {
+            u_img.put_pixel(x, 50, Rgba([0, 0, 0, 20]));
+        }
+        u_img.put_pixel(70, 50, Rgba([0, 0, 0, 200]));
+        u_img.put_pixel(0, 0, Rgba([0, 0, 0, 90]));
+        assert_eq!(
+            scan_bbox_and_soft(&DynamicImage::ImageRgba8(u_img)).unwrap().bbox,
+            (20, 10, 70, 50)
+        );
+
+        // 2) Exact 1-px vertical line on widths 1024 and 1025 (zero grid quantization error).
+        for w in [1024u32, 1025u32] {
+            let mut img = RgbaImage::from_pixel(w, 64, Rgba([0, 0, 0, 0]));
+            for y in 10..54 {
+                img.put_pixel(w - 1, y, Rgba([255, 255, 255, 255]));
+            }
+            img.put_pixel(0, 0, Rgba([255, 255, 255, 74]));
+            let scan = scan_bbox_and_soft(&DynamicImage::ImageRgba8(img)).unwrap();
+            assert_eq!(scan.bbox, (w - 1, 10, w - 1, 53), "width={w}");
+        }
+    }
+
+    #[test]
+    fn hysteresis_handles_objects_flush_to_each_edge_and_corner() {
+        let cases = [
+            ((0u32, 10u32, 19u32, 29u32), [false; 4]),
+            ((40, 10, 59, 29), [false; 4]),
+            ((20, 0, 39, 15), [false; 4]),
+            ((20, 30, 39, 49), [false; 4]),
+            ((0, 0, 59, 49), [false; 4]),
+            ((0, 0, 0, 0), [false; 4]),
+            ((59, 0, 59, 0), [false; 4]),
+            ((0, 49, 0, 49), [false; 4]),
+            ((59, 49, 59, 49), [false; 4]),
+        ];
+        for ((x0, y0, x1, y1), expected_soft) in cases {
+            let mut rgba = RgbaImage::from_pixel(60, 50, Rgba([0, 0, 0, 0]));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    rgba.put_pixel(x, y, Rgba([100, 150, 200, 255]));
+                }
+            }
+            let scan = scan_bbox_and_soft(&DynamicImage::ImageRgba8(rgba)).unwrap();
+            assert_eq!(scan.bbox, (x0, y0, x1, y1));
+            assert_eq!(scan.soft_sides, expected_soft);
+        }
+    }
+
+    #[test]
+    fn hysteresis_handles_u16_and_f32_including_nan_and_infinities() {
+        // LumaA16 native thresholds
+        let mut la16 = ImageBuffer::<LumaA<u16>, Vec<u16>>::from_pixel(40, 30, LumaA([0, 0]));
+        la16.put_pixel(0, 0, LumaA([50000, ALPHA_STRONG_U16 - 1]));
+        la16.put_pixel(15, 10, LumaA([50000, ALPHA_STRONG_U16]));
+        la16.put_pixel(16, 10, LumaA([50000, ALPHA_WEAK_U16]));
+        la16.put_pixel(17, 10, LumaA([50000, ALPHA_WEAK_U16 - 1]));
+        let la16_scan = scan_bbox_and_soft(&DynamicImage::ImageLumaA16(la16)).unwrap();
+        assert_eq!(la16_scan.bbox, (15, 10, 16, 10));
+        assert_eq!(la16_scan.soft_sides, [false, true, false, false]);
+
+        // Rgba32F with NaN, -Inf, negative values, detached weak, connected weak, and +Inf seed
+        let mut f32_img = Rgba32FImage::from_pixel(40, 30, Rgba([0.0, 0.0, 0.0, 0.0]));
+        f32_img.put_pixel(0, 0, Rgba([1.0, 1.0, 1.0, f32::NAN]));
+        f32_img.put_pixel(1, 0, Rgba([1.0, 1.0, 1.0, f32::NEG_INFINITY]));
+        f32_img.put_pixel(2, 0, Rgba([1.0, 1.0, 1.0, -0.5]));
+        f32_img.put_pixel(39, 29, Rgba([1.0, 1.0, 1.0, 0.45])); // detached < strong -> ignored
+        f32_img.put_pixel(12, 14, Rgba([1.0, 0.5, 0.2, f32::INFINITY])); // +Inf -> strong seed
+        f32_img.put_pixel(13, 15, Rgba([1.0, 0.5, 0.2, ALPHA_WEAK_F32])); // diagonal weak connected
+        f32_img.put_pixel(14, 15, Rgba([1.0, 0.5, 0.2, ALPHA_WEAK_F32 * 0.5])); // sub-weak soft fringe
+        let f32_scan = scan_bbox_and_soft(&DynamicImage::ImageRgba32F(f32_img)).unwrap();
+        assert_eq!(f32_scan.bbox, (12, 14, 13, 15));
+        assert_eq!(f32_scan.soft_sides, [false, true, false, false]);
+    }
+
+    #[test]
+    fn hysteresis_checkerboard_stays_exact_under_row_compaction() {
+        let mut rgba = RgbaImage::from_pixel(129, 65, Rgba([0, 0, 0, 0]));
+        // 8-connected checkerboard inside [10..=118, 8..=56] with a single strong seed in the center.
+        for y in 8..=56 {
+            for x in 10..=118 {
+                if (x + y) % 2 == 0 {
+                    rgba.put_pixel(x, y, Rgba([200, 200, 200, 24]));
+                }
+            }
+        }
+        rgba.put_pixel(64, 32, Rgba([200, 200, 200, 255]));
+        // Detached checkerboard island at top-left (weak only) must be ignored.
+        rgba.put_pixel(0, 0, Rgba([200, 200, 200, 90]));
+        rgba.put_pixel(1, 1, Rgba([200, 200, 200, 90]));
+
+        let scan = scan_bbox_and_soft(&DynamicImage::ImageRgba8(rgba)).unwrap();
+        assert_eq!(scan.bbox, (10, 8, 118, 56));
     }
 }

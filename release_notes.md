@@ -15,9 +15,11 @@ combined with `--cut` (use `--nocut` / `nocut` in `SeaMaestroCut.exe`), print
 sizes in `cm`/`mm`, PDF `--lossless` / `--quality 100`, or `stdin` pipe input.
 
 **Auto-trim transparent margins (`--trim`) and symmetric `cm`/`mm` units.**
-Crops empty transparent borders using the alpha channel (~15% opacity threshold
-to reject faint cutout halo noise while preserving soft edges) and adds equal
-symmetric padding on all four sides. Defaults to `2%` (`--trim` or `trim` in the
+Crops empty transparent borders using exact row-wise alpha hysteresis (seeds
+foreground at `alpha >= 128/255`, keeps connected soft shadows, glass, smoke,
+and hair down to `alpha >= 16/255`, falls back to `>= 16/255` for pale
+watermarks, and ignores detached cutout noise) and adds equal symmetric padding
+on all four sides. Defaults to `2%` (`--trim` or `trim` in the
 exe name), with explicit `0`, pixel (`20px`), percent (`5%` / `5p`), millimetre
 (`5mm`), or centimetre (`1cm`) margins in both CLI and exe-rename forms (including
 glued names like `SeaMaestroCuttrim1000x1000bgwhite.exe`). Print sizes in `--size`
@@ -33,6 +35,12 @@ and when `--max` downscales a frame to meet the size limit, fixed margins scale
 proportionally with the reduction. Works in both Light and Cut builds.
 
 ## 🐛 Bug Fixes & Performance
+
+**Cleaner BEN2 cutout borders.** Suppressed the 1-px zero-padding alpha spike
+along physical outer frame edges and corners of raw BEN2 masks before upscaling
+and edge-tile selection, eliminating corner haze in both `--soft` and `--hard`
+outputs without touching real subjects reaching the frame edge or internal tile
+seams.
 
 **Memory budget & `MemPermit` lifetime fixes.** Resolved memory-reservation
 deadlocks, kept encode/decode/trim `MemPermit` guards alive for the actual

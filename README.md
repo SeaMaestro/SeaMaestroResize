@@ -162,9 +162,10 @@ inference runtime is never unpacked from the executable.
 - **Size limit (`--max`)**: fit a single file, batch (including multi-drive runs),
   or `--merge` PDF set under a decimal KB/MB cap by stepping down lossy quality
   first and capping the long edge second.
-- **Trim transparent margins (`--trim`)**: auto-crop empty alpha borders (~15%
-  threshold) with equal symmetric padding (`2%` default, or `0`, `px`, `%`,
-  `mm`, `cm`) in both Light and Cut builds.
+- **Trim transparent margins (`--trim`)**: auto-crop empty alpha borders using
+  hysteresis detection (drops detached background haze while keeping soft
+  shadows, smoke and pale watermarks) with equal symmetric padding (`2%`
+  default, or `0`, `px`, `%`, `mm`, `cm`) in both Light and Cut builds.
 - **Quality control** for lossy formats, lossless WebP/JXL/PDF, progressive JPEG.
 - **Grayscale** (`--bw`), **sharpen** (`--sharpen`), and **Smart Scan** (`--scan`).
 - **Background cut** (`SeaMaestroCut.exe`, `--cut`): AI matting (BEN2) on the GPU
@@ -315,10 +316,13 @@ portals, and merged document packs.
 
 ## Trim transparent margins (`--trim`)
 
-Auto-crops empty transparent borders around a subject using the alpha channel
-(visibility threshold ~15% opacity, `alpha >= 38/255`, so faint neural cutout
-halo noise is ignored while soft edges survive) and adds equal symmetric padding
-on all four sides.
+Auto-crops empty transparent borders around a subject using exact row-wise
+alpha hysteresis (seeds solid foreground at `alpha >= 128/255`, follows
+8-connected soft edges, shadows, smoke, and glass down to `alpha >= 16/255`,
+and falls back to `>= 16/255` for pale semi-transparent watermarks — ignoring
+detached neural cutout haze) and adds equal symmetric padding on all four
+sides. In `SeaMaestroCut.exe`, 1-px outer-border zero-padding spikes from the
+BEN2 mask are also suppressed at physical frame edges before upscaling.
 
 - **Default & explicit margins**: bare `--trim` (or `trim` in the exe name) adds
   a **`2%`** margin based on the trimmed subject's long side. Explicit values:

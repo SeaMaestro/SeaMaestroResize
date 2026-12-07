@@ -192,6 +192,159 @@ fn infer(session: &mut Session, tensor: Tensor<f32>) -> Result<Vec<f32>> {
     Ok(data)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BorderMask {
+    top: bool,
+    bottom: bool,
+    left: bool,
+    right: bool,
+}
+
+impl BorderMask {
+    const ALL: Self = Self {
+        top: true,
+        bottom: true,
+        left: true,
+        right: true,
+    };
+
+    fn is_empty(self) -> bool {
+        !self.top && !self.bottom && !self.left && !self.right
+    }
+}
+
+fn patch_border_mask(
+    x: u32,
+    y: u32,
+    patch_w: u32,
+    patch_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> BorderMask {
+    BorderMask {
+        top: y == 0,
+        bottom: y.saturating_add(patch_h) >= frame_h,
+        left: x == 0,
+        right: x.saturating_add(patch_w) >= frame_w,
+    }
+}
+
+fn suppress_outer_border_spike(
+    logits: &mut [f32],
+    width: usize,
+    height: usize,
+    borders: BorderMask,
+) {
+    if borders.is_empty() || width < 4 || height < 4 || logits.len() < width * height {
+        return;
+    }
+    let w = width;
+    let h = height;
+    let ix_min = usize::from(borders.left);
+    let ix_max = if borders.right { w - 2 } else { w - 1 };
+    let iy_min = usize::from(borders.top);
+    let iy_max = if borders.bottom { h - 2 } else { h - 1 };
+
+    let row_neighbor_max = |row: usize, x: usize, data: &[f32]| -> f32 {
+        let lo = (x - 1).max(ix_min);
+        let hi = (x + 1).min(ix_max);
+        let base = row * w;
+        let mut best = f32::NEG_INFINITY;
+        for nx in lo..=hi {
+            best = best.max(data[base + nx]);
+        }
+        best
+    };
+
+    let col_neighbor_max = |col: usize, y: usize, data: &[f32]| -> f32 {
+        let lo = (y - 1).max(iy_min);
+        let hi = (y + 1).min(iy_max);
+        let mut best = f32::NEG_INFINITY;
+        for ny in lo..=hi {
+            best = best.max(data[ny * w + col]);
+        }
+        best
+    };
+
+    if borders.top {
+        for x in 1..w - 1 {
+            let limit = row_neighbor_max(1, x, logits);
+            logits[x] = logits[x].min(limit);
+        }
+    }
+    if borders.bottom {
+        let row = (h - 1) * w;
+        for x in 1..w - 1 {
+            let limit = row_neighbor_max(h - 2, x, logits);
+            logits[row + x] = logits[row + x].min(limit);
+        }
+    }
+    if borders.left {
+        for y in 1..h - 1 {
+            let limit = col_neighbor_max(1, y, logits);
+            logits[y * w] = logits[y * w].min(limit);
+        }
+    }
+    if borders.right {
+        for y in 1..h - 1 {
+            let limit = col_neighbor_max(w - 2, y, logits);
+            logits[y * w + (w - 1)] = logits[y * w + (w - 1)].min(limit);
+        }
+    }
+
+    if borders.top && borders.left {
+        let limit = logits[w + 1].max(logits[w + 2]).max(logits[2 * w + 1]);
+        logits[0] = logits[0].min(limit);
+    } else if borders.top {
+        let limit = logits[w].max(logits[w + 1]);
+        logits[0] = logits[0].min(limit);
+    } else if borders.left {
+        let limit = logits[1].max(logits[w + 1]);
+        logits[0] = logits[0].min(limit);
+    }
+
+    if borders.top && borders.right {
+        let limit = logits[w + (w - 2)]
+            .max(logits[w + (w - 3)])
+            .max(logits[2 * w + (w - 2)]);
+        logits[w - 1] = logits[w - 1].min(limit);
+    } else if borders.top {
+        let limit = logits[w + (w - 1)].max(logits[w + (w - 2)]);
+        logits[w - 1] = logits[w - 1].min(limit);
+    } else if borders.right {
+        let limit = logits[w - 2].max(logits[w + (w - 2)]);
+        logits[w - 1] = logits[w - 1].min(limit);
+    }
+
+    let bl = (h - 1) * w;
+    if borders.bottom && borders.left {
+        let limit = logits[(h - 2) * w + 1]
+            .max(logits[(h - 2) * w + 2])
+            .max(logits[(h - 3) * w + 1]);
+        logits[bl] = logits[bl].min(limit);
+    } else if borders.bottom {
+        let limit = logits[(h - 2) * w].max(logits[(h - 2) * w + 1]);
+        logits[bl] = logits[bl].min(limit);
+    } else if borders.left {
+        let limit = logits[bl + 1].max(logits[(h - 2) * w + 1]);
+        logits[bl] = logits[bl].min(limit);
+    }
+
+    let br = bl + (w - 1);
+    if borders.bottom && borders.right {
+        let limit = logits[(h - 2) * w + (w - 2)]
+            .max(logits[(h - 2) * w + (w - 3)])
+            .max(logits[(h - 3) * w + (w - 2)]);
+        logits[br] = logits[br].min(limit);
+    } else if borders.bottom {
+        let limit = logits[(h - 2) * w + (w - 1)].max(logits[(h - 2) * w + (w - 2)]);
+        logits[br] = logits[br].min(limit);
+    } else if borders.right {
+        let limit = logits[bl + (w - 2)].max(logits[(h - 2) * w + (w - 2)]);
+        logits[br] = logits[br].min(limit);
+    }
+}
+
 fn resize_logits(logits: &[f32], width: u32, height: u32) -> Vec<f32> {
     if width == INPUT_SIZE as u32 && height == INPUT_SIZE as u32 {
         return logits.to_vec();
@@ -429,7 +582,13 @@ fn refine_edge_logits(
         let patch_width = patch_side.min(width - x);
         let patch_height = patch_side.min(height - y);
         let patch = img.crop_imm(*x, *y, patch_width, patch_height);
-        let logits = infer(session, preprocess(&patch)?)?;
+        let mut logits = infer(session, preprocess(&patch)?)?;
+        suppress_outer_border_spike(
+            &mut logits,
+            INPUT_SIZE,
+            INPUT_SIZE,
+            patch_border_mask(*x, *y, patch_width, patch_height, width, height),
+        );
         let small = resize_logits(&logits, patch_width, patch_height);
         let weights = tile_weight(patch_width as usize, patch_height as usize, overlap);
         let (pw, ph) = (patch_width as usize, patch_height as usize);
@@ -485,7 +644,8 @@ fn frame_logits(
     let tile = INPUT_SIZE as u32;
     if !tiled || (width <= tile && height <= tile) {
         let t_infer = std::time::Instant::now();
-        let logits = infer(session, preprocess(img)?)?;
+        let mut logits = infer(session, preprocess(img)?)?;
+        suppress_outer_border_spike(&mut logits, INPUT_SIZE, INPUT_SIZE, BorderMask::ALL);
         let mut combined = resize_logits(&logits, width, height);
         let infer_secs = t_infer.elapsed();
         let t_refine = std::time::Instant::now();
@@ -514,7 +674,13 @@ fn frame_logits(
         let patch_width = tile.min(width - x);
         let patch_height = tile.min(height - y);
         let patch = img.crop_imm(x, y, patch_width, patch_height);
-        let logits = infer(session, preprocess(&patch)?)?;
+        let mut logits = infer(session, preprocess(&patch)?)?;
+        suppress_outer_border_spike(
+            &mut logits,
+            INPUT_SIZE,
+            INPUT_SIZE,
+            patch_border_mask(x, y, patch_width, patch_height, width, height),
+        );
         let small = resize_logits(&logits, patch_width, patch_height);
         let weights = tile_weight(patch_width as usize, patch_height as usize, overlap);
         let (pw, ph) = (patch_width as usize, patch_height as usize);
@@ -1110,7 +1276,110 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_dml_failure, cpu_refine_note_once, DmlFailure};
+    use super::{
+        classify_dml_failure, cpu_refine_note_once, patch_border_mask, suppress_outer_border_spike,
+        BorderMask, DmlFailure,
+    };
+
+    #[test]
+    fn border_spike_suppresses_corner_and_edge_spikes_on_zero_background() {
+        let (w, h) = (10usize, 10usize);
+        let mut grid = vec![0.0f32; w * h];
+        grid[0] = 0.30;
+        grid[w - 1] = 0.25;
+        grid[(h - 1) * w] = 0.22;
+        grid[(h - 1) * w + (w - 1)] = 0.28;
+        grid[1] = 0.06;
+        grid[w] = 0.05;
+        for x in 2..w - 1 {
+            grid[x] = 0.08;
+            grid[(h - 1) * w + x] = 0.07;
+        }
+        for y in 2..h - 1 {
+            grid[y * w] = 0.06;
+            grid[y * w + (w - 1)] = 0.09;
+        }
+        grid[5 * w + 5] = 0.95;
+
+        suppress_outer_border_spike(&mut grid, w, h, BorderMask::ALL);
+
+        for x in 0..w {
+            assert_eq!(grid[x], 0.0, "top border x={x}");
+            assert_eq!(grid[(h - 1) * w + x], 0.0, "bottom border x={x}");
+        }
+        for y in 0..h {
+            assert_eq!(grid[y * w], 0.0, "left border y={y}");
+            assert_eq!(grid[y * w + (w - 1)], 0.0, "right border y={y}");
+        }
+        assert_eq!(grid[5 * w + 5], 0.95);
+    }
+
+    #[test]
+    fn border_spike_preserves_real_object_and_thin_diagonal_reaching_border() {
+        let (w, h) = (12usize, 12usize);
+        let mut grid = vec![0.0f32; w * h];
+        for k in 0..6 {
+            grid[k * w + k] = 1.0;
+        }
+        for y in 8..h {
+            for x in 8..w {
+                grid[y * w + x] = 0.9;
+            }
+        }
+        grid[w - 1] = 0.29;
+        grid[(h - 1) * w] = 0.20;
+        grid[6] = 0.08;
+
+        suppress_outer_border_spike(&mut grid, w, h, BorderMask::ALL);
+
+        assert_eq!(grid[0], 1.0, "1-px diagonal reaching (0,0) must stay intact");
+        assert_eq!(grid[w + 1], 1.0);
+        assert_eq!(grid[(h - 1) * w + (w - 1)], 0.9, "solid corner object must stay intact");
+        assert_eq!(grid[(h - 1) * w + 9], 0.9);
+        assert_eq!(grid[9 * w + (w - 1)], 0.9);
+        assert_eq!(grid[w - 1], 0.0, "isolated top-right corner spike must be suppressed");
+        assert_eq!(grid[(h - 1) * w], 0.0, "isolated bottom-left corner spike must be suppressed");
+        assert_eq!(grid[6], 0.0, "isolated top-edge spike must be suppressed");
+    }
+
+    #[test]
+    fn border_spike_leaves_internal_tiles_untouched_and_respects_partial_borders() {
+        let (w, h) = (8usize, 8usize);
+        let mut internal = vec![0.0f32; w * h];
+        internal[0] = 0.30;
+        internal[4] = 0.08;
+        internal[(h - 1) * w + (w - 1)] = 0.25;
+        let snapshot = internal.clone();
+
+        let inner_mask = patch_border_mask(768, 768, 1024, 1024, 3000, 3000);
+        assert!(inner_mask.is_empty());
+        suppress_outer_border_spike(&mut internal, w, h, inner_mask);
+        assert_eq!(internal, snapshot);
+
+        let mut top_only = snapshot.clone();
+        top_only[3 * w] = 0.19;
+        top_only[3 * w + (w - 1)] = 0.21;
+        let top_mask = patch_border_mask(768, 0, 1024, 1024, 3000, 3000);
+        assert_eq!(
+            top_mask,
+            BorderMask {
+                top: true,
+                bottom: false,
+                left: false,
+                right: false,
+            }
+        );
+        suppress_outer_border_spike(&mut top_only, w, h, top_mask);
+        assert_eq!(top_only[0], 0.0);
+        assert_eq!(top_only[4], 0.0);
+        assert_eq!(top_only[3 * w], 0.19, "internal left seam untouched");
+        assert_eq!(top_only[3 * w + (w - 1)], 0.21, "internal right seam untouched");
+        assert_eq!(
+            top_only[(h - 1) * w + (w - 1)],
+            0.25,
+            "internal bottom-right seam untouched"
+        );
+    }
 
     #[test]
     fn oom_signatures_are_classified_as_oom() {

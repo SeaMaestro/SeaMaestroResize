@@ -12737,10 +12737,10 @@ mod trim_tests {
         assert_eq!(out_svg.width(), 2362);
         // Exact 59 px transparent margin on left/right (outermost rect edge pixel may be anti-aliased by resvg at fractional 25*23.62 = 590.5).
         assert_eq!(out_svg.get_pixel(58, out_svg.height() / 2).0[3], 0);
-        assert!(out_svg.get_pixel(59, out_svg.height() / 2).0[3] >= trim::ALPHA_THRESHOLD_U8);
+        assert!(out_svg.get_pixel(59, out_svg.height() / 2).0[3] >= trim::ALPHA_WEAK_U8);
         assert_eq!(out_svg.get_pixel(70, out_svg.height() / 2).0[3], 255);
         assert_eq!(out_svg.get_pixel(out_svg.width() - 59, out_svg.height() / 2).0[3], 0);
-        assert!(out_svg.get_pixel(out_svg.width() - 60, out_svg.height() / 2).0[3] >= trim::ALPHA_THRESHOLD_U8);
+        assert!(out_svg.get_pixel(out_svg.width() - 60, out_svg.height() / 2).0[3] >= trim::ALPHA_WEAK_U8);
         assert_eq!(out_svg.get_pixel(out_svg.width() - 71, out_svg.height() / 2).0[3], 255);
         decoded_svg.release_permit();
     }
