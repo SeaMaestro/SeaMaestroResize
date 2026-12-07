@@ -445,6 +445,8 @@ fn scan_hysteresis_bbox<T: Copy>(
         return Ok(Some(BboxScan {
             bbox: (0, 0, last_x as u32, last_y as u32),
             soft_sides: [false; 4],
+            #[cfg(test)]
+            scratch_cap_bytes: 0,
         }));
     }
     let tr = classify(raw[last_x * stride + alpha_off]);
@@ -453,21 +455,32 @@ fn scan_hysteresis_bbox<T: Copy>(
         return Ok(Some(BboxScan {
             bbox: (0, 0, last_x as u32, last_y as u32),
             soft_sides: [false; 4],
+            #[cfg(test)]
+            scratch_cap_bytes: 0,
         }));
     }
 
     let src_bytes = (raw.len() as u64).saturating_mul(std::mem::size_of::<T>() as u64);
-    let scan_peak = src_bytes.saturating_add(hysteresis_scratch_bytes(w));
+    let scratch_budget = hysteresis_scratch_bytes(w);
+    let scan_peak = src_bytes.saturating_add(scratch_budget);
     if scan_peak > max_bytes {
         return Err(crate::mem_too_large_err(scan_peak, max_bytes));
     }
     reserve(scan_peak)?;
 
+    let max_runs = w.div_ceil(2);
+    let max_comps = w;
     let mut prev_runs: Vec<HystRun> = Vec::new();
     let mut cur_runs: Vec<HystRun> = Vec::new();
     let mut comps: Vec<HystComp> = Vec::new();
     let mut next_comps: Vec<HystComp> = Vec::new();
     let mut remap: Vec<u32> = Vec::new();
+    let oom = |_| crate::mem_too_large_err(scan_peak, max_bytes);
+    prev_runs.try_reserve_exact(max_runs).map_err(oom)?;
+    cur_runs.try_reserve_exact(max_runs).map_err(oom)?;
+    comps.try_reserve_exact(max_comps).map_err(oom)?;
+    next_comps.try_reserve_exact(max_comps).map_err(oom)?;
+    remap.try_reserve_exact(max_comps).map_err(oom)?;
 
     let mut strong_bbox: Option<(u32, u32, u32, u32)> = None;
     let mut weak_bbox: Option<(u32, u32, u32, u32)> = None;
@@ -620,6 +633,20 @@ fn scan_hysteresis_bbox<T: Copy>(
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
+    let scratch_cap_bytes = (prev_runs.capacity() as u64 + cur_runs.capacity() as u64)
+        .saturating_mul(std::mem::size_of::<HystRun>() as u64)
+        .saturating_add(
+            (comps.capacity() as u64 + next_comps.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<HystComp>() as u64),
+        )
+        .saturating_add((remap.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64));
+    #[cfg(any(debug_assertions, test))]
+    debug_assert!(
+        scratch_cap_bytes <= scratch_budget,
+        "hysteresis scratch exceeded budget: {scratch_cap_bytes} > {scratch_budget}"
+    );
+
     let Some(bbox) = strong_bbox.or(weak_bbox) else {
         return Ok(None);
     };
@@ -630,7 +657,12 @@ fn scan_hysteresis_bbox<T: Copy>(
     } else {
         [false; 4]
     };
-    Ok(Some(BboxScan { bbox, soft_sides }))
+    Ok(Some(BboxScan {
+        bbox,
+        soft_sides,
+        #[cfg(test)]
+        scratch_cap_bytes,
+    }))
 }
 
 fn scan_image_bbox(
@@ -1364,6 +1396,8 @@ fn detect_soft_bleed_sides<T: Copy>(
 struct BboxScan {
     bbox: (u32, u32, u32, u32),
     soft_sides: [bool; 4],
+    #[cfg(test)]
+    scratch_cap_bytes: u64,
 }
 
 fn scan_bbox_and_soft(
@@ -1681,7 +1715,9 @@ pub(crate) fn trim_and_fit_with_guard(
         });
     }
 
-    let Some(BboxScan { bbox, soft_sides }) = scan_bbox_and_soft(&img, max_bytes, &mut reserve)?
+    let Some(BboxScan {
+        bbox, soft_sides, ..
+    }) = scan_bbox_and_soft(&img, max_bytes, &mut reserve)?
     else {
         return Ok(TrimFitOutcome {
             img,
@@ -3013,5 +3049,110 @@ mod tests {
             assert!(out_fit.handled_resize);
             assert_eq!((out_fit.img.width(), out_fit.img.height()), (100, 10));
         }
+    }
+
+    #[test]
+    fn hysteresis_exact_reservation_prevents_vec_growth_past_budget_at_16385() {
+        let w = 16_385usize;
+        let h = 2usize;
+        let src_bytes = (w as u64) * (h as u64) * 4;
+        let scratch_budget = hysteresis_scratch_bytes(w);
+        let scan_peak = src_bytes + scratch_budget;
+        let fit_opts = TrimFitOptions {
+            margin: TrimMargin::Px(0),
+            dpi: 300,
+            pad_scale: None,
+            downscale_to_8bit: false,
+        };
+
+        // 1) Aligned alternating columns (every second pixel active in both rows -> 8193 disjoint components,
+        //    single Strong pixel at x=8192, y=0 => bbox = (8192, 0, 8192, 1)).
+        let mut aligned = RgbaImage::from_pixel(w as u32, h as u32, Rgba([0, 0, 0, 0]));
+        for x in (0..w as u32).step_by(2) {
+            aligned.put_pixel(x, 0, Rgba([180, 180, 180, 24]));
+            aligned.put_pixel(x, 1, Rgba([180, 180, 180, 24]));
+        }
+        aligned.put_pixel(8_192, 0, Rgba([255, 255, 255, 255]));
+        let aligned_img = DynamicImage::ImageRgba8(aligned);
+
+        // Tight max_bytes = scan_peak - 1 fails cleanly before allocating buffers.
+        let mut reserve_calls = 0usize;
+        assert!(scan_bbox_and_soft(&aligned_img, scan_peak - 1, &mut |_| {
+            reserve_calls += 1;
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(reserve_calls, 0);
+        assert!(trim_image_with_guard(
+            aligned_img.clone(),
+            TrimMargin::Px(0),
+            300,
+            scan_peak - 1,
+            |_| Ok(()),
+        )
+        .is_err());
+        assert!(trim_and_fit_with_guard(
+            aligned_img.clone(),
+            &crate::Size::Width(1),
+            fit_opts,
+            scan_peak - 1,
+            |_| Ok(()),
+        )
+        .is_err());
+
+        // Exact max_bytes = scan_peak succeeds with zero capacity overshoot (0 bytes above hysteresis_scratch_bytes).
+        let scan_aligned = scan_bbox_and_soft(&aligned_img, scan_peak, &mut |_| Ok(()))
+            .expect("scan succeeds at exact scan_peak")
+            .expect("bbox found");
+        assert_eq!(scan_aligned.bbox, (8_192, 0, 8_192, 1));
+        assert!(
+            scan_aligned.scratch_cap_bytes <= scratch_budget,
+            "actual 5-Vec capacity {} exceeded hysteresis_scratch_bytes({}) = {}",
+            scan_aligned.scratch_cap_bytes,
+            w,
+            scratch_budget
+        );
+        let out_trim = trim_image_with_guard(
+            aligned_img.clone(),
+            TrimMargin::Px(0),
+            300,
+            scan_peak,
+            |_| Ok(()),
+        )
+        .expect("trim_image_with_guard succeeds at exact scan_peak");
+        assert_eq!((out_trim.width(), out_trim.height()), (1, 2));
+
+        let out_fit = trim_and_fit_with_guard(
+            aligned_img,
+            &crate::Size::Width(1),
+            fit_opts,
+            scan_peak,
+            |_| Ok(()),
+        )
+        .expect("trim_and_fit_with_guard succeeds at exact scan_peak");
+        assert_eq!((out_fit.img.width(), out_fit.img.height()), (1, 2));
+
+        // 2) Staggered checkerboard (row 0 even, row 1 odd -> single 8-connected component across all 16_385 px).
+        let mut staggered = RgbaImage::from_pixel(w as u32, h as u32, Rgba([0, 0, 0, 0]));
+        for x in (0..w as u32).step_by(2) {
+            staggered.put_pixel(x, 0, Rgba([180, 180, 180, 24]));
+        }
+        for x in (1..w as u32).step_by(2) {
+            staggered.put_pixel(x, 1, Rgba([180, 180, 180, 24]));
+        }
+        staggered.put_pixel(8_192, 0, Rgba([255, 255, 255, 255]));
+        let staggered_img = DynamicImage::ImageRgba8(staggered);
+
+        let scan_stag = scan_bbox_and_soft(&staggered_img, scan_peak, &mut |_| Ok(()))
+            .expect("staggered scan succeeds at exact scan_peak")
+            .expect("bbox found");
+        assert_eq!(scan_stag.bbox, (0, 0, (w - 1) as u32, 1));
+        assert!(
+            scan_stag.scratch_cap_bytes <= scratch_budget,
+            "staggered 5-Vec capacity {} exceeded hysteresis_scratch_bytes({}) = {}",
+            scan_stag.scratch_cap_bytes,
+            w,
+            scratch_budget
+        );
     }
 }
