@@ -1,4 +1,4 @@
-[profile.release]
+﻿[profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
@@ -7,7 +7,7 @@ panic = "unwind"
 
 [package]
 name = "SeaMaestro"
-version = "2.5.8"
+version = "2.5.9"
 edition = "2021"
 rust-version = "1.82"
 
