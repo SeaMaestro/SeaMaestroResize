@@ -21,3 +21,17 @@ vector_tests/v3/*.pdf
 /bench/ImageMagick-*/
 /bench/*.7z
 /docs/habr-article.md
+
+# SeaMaestro Factory runtime & cache
+.factory/target_cache/
+.factory/runs/
+.factory/state.json
+.factory/telegram.json
+.factory/LAST_STATUS.md
+.factory/LIVE_STEP.txt
+.factory/PROGRESS.log
+.factory/DIALOG_LOG.md
+.factory/factory.log
+.factory/*.patch
+.factory/REMOTE_CMD_OUT.txt
+
