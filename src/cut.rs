@@ -371,18 +371,21 @@ fn resize_logits(logits: &[f32], width: u32, height: u32) -> Vec<f32> {
 
 fn post_alpha(values: Vec<f32>) -> Vec<f32> {
     let mut alpha = values;
-    let mut low = f32::INFINITY;
-    let mut high = f32::NEG_INFINITY;
-    for value in alpha.iter() {
-        low = low.min(*value);
-        high = high.max(*value);
-    }
     if std::env::var("SEAMAESTRO_CUT_ALPHA_PROBE").is_ok() {
+        let mut low = f32::INFINITY;
+        let mut high = f32::NEG_INFINITY;
+        for value in alpha.iter() {
+            low = low.min(*value);
+            high = high.max(*value);
+        }
         eprintln!("  alpha raw range: low={low:.6} high={high:.6}");
     }
-    let span = (high - low).max(1e-8);
     for value in alpha.iter_mut() {
-        *value = ((*value - low) / span).clamp(0.0, 1.0);
+        *value = if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        };
     }
     alpha
 }
@@ -535,11 +538,138 @@ fn refine_plan(coarse: &[f32], width: u32, height: u32, cap: usize) -> RefinePla
     RefinePlan::Capped
 }
 
+const GUARD_SOLID_DEEP_LOW: f32 = 0.85;
+const GUARD_SOLID_DEEP_HIGH: f32 = 0.90;
+const GUARD_SOLID_NEAR_LOW: f32 = 0.75;
+const GUARD_SOLID_NEAR_HIGH: f32 = 0.85;
+const GUARD_SOLID_FG_LOW: f32 = 0.15;
+const GUARD_SOLID_FG_HIGH: f32 = 0.35;
+const GUARD_BG_HIGH: f32 = 0.04;
+const GUARD_BG_LOW: f32 = 0.02;
+const BG_MICRO_NOISE_CMAX: f32 = 0.02;
+const BG_MICRO_NOISE_MAX_U8: u8 = 5;
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
+    let span = edge1 - edge0;
+    if span.abs() <= f32::EPSILON {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn bilinear_coord(index: usize, dst_len: usize, src_len: usize) -> (usize, usize, f32) {
+    let max_coord = (src_len - 1) as f32;
+    let g = ((index as f32 + 0.5) * src_len as f32 / dst_len as f32 - 0.5).clamp(0.0, max_coord);
+    let i0 = g.floor() as usize;
+    let i1 = (i0 + 1).min(src_len - 1);
+    (i0, i1, g - i0 as f32)
+}
+
+fn precompute_bilinear_axis(dst_len: usize, src_len: usize) -> Vec<(usize, usize, f32)> {
+    (0..dst_len)
+        .map(|index| bilinear_coord(index, dst_len, src_len))
+        .collect()
+}
+
+#[inline]
+fn bilinear_from_rows(
+    grid: &[f32],
+    row0: usize,
+    row1: usize,
+    x0: usize,
+    x1: usize,
+    fx: f32,
+    fy: f32,
+) -> f32 {
+    let v00 = grid[row0 + x0];
+    let v10 = grid[row0 + x1];
+    let v01 = grid[row1 + x0];
+    let v11 = grid[row1 + x1];
+    let top = v00 + (v10 - v00) * fx;
+    let bot = v01 + (v11 - v01) * fx;
+    top + (bot - top) * fy
+}
+
+#[cfg(test)]
+fn sample_grid_bilinear(
+    grid: &[f32],
+    grid_size: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> f32 {
+    debug_assert!(grid_size > 0 && width > 0 && height > 0 && grid.len() >= grid_size * grid_size);
+    let (x0, x1, fx) = bilinear_coord(x, width, grid_size);
+    let (y0, y1, fy) = bilinear_coord(y, height, grid_size);
+    bilinear_from_rows(grid, y0 * grid_size, y1 * grid_size, x0, x1, fx, fy)
+}
+
+#[inline]
+fn apply_smooth_guard(base: f32, blended: f32, cmin_deep: f32, cmin_near: f32, cmax: f32) -> f32 {
+    let deep_solid_w = smoothstep(GUARD_SOLID_DEEP_LOW, GUARD_SOLID_DEEP_HIGH, cmin_deep);
+    let near_solid_w = smoothstep(GUARD_SOLID_NEAR_LOW, GUARD_SOLID_NEAR_HIGH, cmin_near)
+        * smoothstep(GUARD_SOLID_FG_LOW, GUARD_SOLID_FG_HIGH, blended);
+    let solid_w = deep_solid_w.max(near_solid_w);
+    let bg_w = smoothstep(GUARD_BG_HIGH, GUARD_BG_LOW, cmax);
+    let solid_protected = blended + (blended.max(base) - blended) * solid_w;
+    solid_protected + (solid_protected.min(base) - solid_protected) * bg_w
+}
+
+fn suppress_bg_micro_noise(
+    alpha: &mut [f32],
+    coarse_max: &[f32],
+    grid_size: usize,
+    width: usize,
+    height: usize,
+) {
+    if width == 0 || height == 0 || grid_size == 0 || coarse_max.len() < grid_size * grid_size {
+        return;
+    }
+    let len = alpha.len().min(width * height);
+    let x_samples = precompute_bilinear_axis(width, grid_size);
+    for y in 0..height {
+        let row_start = y * width;
+        if row_start >= len {
+            break;
+        }
+        let row_end = (row_start + width).min(len);
+        let (y0, y1, fy) = bilinear_coord(y, height, grid_size);
+        let g_row0 = y0 * grid_size;
+        let g_row1 = y1 * grid_size;
+        for (x, slot) in alpha[row_start..row_end].iter_mut().enumerate() {
+            let clamped = if slot.is_nan() {
+                0.0
+            } else {
+                slot.clamp(0.0, 1.0)
+            };
+            if clamped > 0.0 && (clamped * 255.0).round() as u8 <= BG_MICRO_NOISE_MAX_U8 {
+                let (x0, x1, fx) = x_samples[x];
+                let cmax = bilinear_from_rows(coarse_max, g_row0, g_row1, x0, x1, fx, fy);
+                *slot = if cmax <= BG_MICRO_NOISE_CMAX {
+                    0.0
+                } else {
+                    clamped
+                };
+            } else {
+                *slot = clamped;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refine_edge_logits(
     session: &mut Session,
     img: &DynamicImage,
     coarse: &[f32],
+    coarse_max: &[f32],
     full: &mut [f32],
     width: u32,
     height: u32,
@@ -575,11 +705,12 @@ fn refine_edge_logits(
     let w = width as usize;
     let h = height as usize;
     let overlap = (TILE_OVERLAP * scale) as usize;
-    let guard_grid = coarse.len() == INPUT_SIZE * INPUT_SIZE;
-    let (coarse_min, coarse_max) = if guard_grid {
+    let guard_grid =
+        coarse.len() == INPUT_SIZE * INPUT_SIZE && coarse_max.len() == INPUT_SIZE * INPUT_SIZE;
+    let (coarse_min_deep, coarse_min_near) = if guard_grid {
         (
             grid_extreme(coarse, INPUT_SIZE, 2, true),
-            grid_extreme(coarse, INPUT_SIZE, 1, false),
+            grid_extreme(coarse, INPUT_SIZE, 1, true),
         )
     } else {
         (Vec::new(), Vec::new())
@@ -611,32 +742,51 @@ fn refine_edge_logits(
             }
         }
     }
-    for (index, slot) in full.iter_mut().enumerate() {
-        let total = weight_total[index];
-        if total <= 1e-6 {
-            continue;
+    if !guard_grid {
+        for (index, slot) in full.iter_mut().enumerate() {
+            let total = weight_total[index];
+            if total <= 1e-6 {
+                continue;
+            }
+            let refined = value[index] / total;
+            let blend = total.min(1.0);
+            *slot = *slot * (1.0 - blend) + refined * blend;
         }
-        let refined = value[index] / total;
-        let blend = total.min(1.0);
-        let blended = *slot * (1.0 - blend) + refined * blend;
-        if !guard_grid {
-            *slot = blended;
-            continue;
-        }
-        let column = index % w;
-        let row = index / w;
-        let cx = (column * INPUT_SIZE / w).min(INPUT_SIZE - 1);
-        let cy = (row * INPUT_SIZE / h).min(INPUT_SIZE - 1);
-        let cell = cy * INPUT_SIZE + cx;
-        if coarse_min[cell] >= 0.85 {
-            *slot = blended.max(*slot);
-        } else if coarse_max[cell] <= 0.02 {
-            continue;
-        } else {
-            *slot = blended;
+    } else {
+        let x_samples = precompute_bilinear_axis(w, INPUT_SIZE);
+        for row in 0..h {
+            let (y0, y1, fy) = bilinear_coord(row, h, INPUT_SIZE);
+            let g_row0 = y0 * INPUT_SIZE;
+            let g_row1 = y1 * INPUT_SIZE;
+            let row_offset = row * w;
+            for (column, &(x0, x1, fx)) in x_samples.iter().enumerate() {
+                let index = row_offset + column;
+                let total = weight_total[index];
+                if total <= 1e-6 {
+                    continue;
+                }
+                let base = full[index];
+                let refined = value[index] / total;
+                let blend = total.min(1.0);
+                let blended = base * (1.0 - blend) + refined * blend;
+                let cmin_deep =
+                    bilinear_from_rows(&coarse_min_deep, g_row0, g_row1, x0, x1, fx, fy);
+                let cmin_near =
+                    bilinear_from_rows(&coarse_min_near, g_row0, g_row1, x0, x1, fx, fy);
+                let cmax = bilinear_from_rows(coarse_max, g_row0, g_row1, x0, x1, fx, fy);
+                full[index] = apply_smooth_guard(base, blended, cmin_deep, cmin_near, cmax);
+            }
         }
     }
     Ok((picked.len(), scale))
+}
+
+struct FrameLogits {
+    logits: Vec<f32>,
+    coarse_max: Option<Vec<f32>>,
+    tiles: usize,
+    patch_px: u32,
+    overlap_px: u32,
 }
 
 fn frame_logits(
@@ -647,7 +797,7 @@ fn frame_logits(
     is_dml: bool,
     no_refine: bool,
     profile: bool,
-) -> Result<(Vec<f32>, usize, u32, u32)> {
+) -> Result<FrameLogits> {
     let width = img.width();
     let height = img.height();
     let tile = INPUT_SIZE as u32;
@@ -658,9 +808,20 @@ fn frame_logits(
         let mut combined = resize_logits(&logits, width, height);
         let infer_secs = t_infer.elapsed();
         let t_refine = std::time::Instant::now();
+        let coarse = post_alpha(logits);
+        let coarse_max = grid_extreme(&coarse, INPUT_SIZE, 1, false);
         let (refined, scale) = if (width > tile || height > tile) && !no_refine {
-            let coarse = post_alpha(logits);
-            refine_edge_logits(session, img, &coarse, &mut combined, width, height, cap, is_dml)?
+            refine_edge_logits(
+                session,
+                img,
+                &coarse,
+                &coarse_max,
+                &mut combined,
+                width,
+                height,
+                cap,
+                is_dml,
+            )?
         } else {
             (0, 1)
         };
@@ -671,7 +832,13 @@ fn frame_logits(
                 t_refine.elapsed().as_secs_f64()
             );
         }
-        return Ok((combined, 1 + refined, tile * scale, TILE_OVERLAP * scale));
+        return Ok(FrameLogits {
+            logits: combined,
+            coarse_max: Some(coarse_max),
+            tiles: 1 + refined,
+            patch_px: tile * scale,
+            overlap_px: TILE_OVERLAP * scale,
+        });
     }
     let (w, h) = (width as usize, height as usize);
     let overlap = TILE_OVERLAP as usize;
@@ -714,7 +881,13 @@ fn frame_logits(
             count
         );
     }
-    Ok((combined, count, tile, TILE_OVERLAP))
+    Ok(FrameLogits {
+        logits: combined,
+        coarse_max: None,
+        tiles: count,
+        patch_px: tile,
+        overlap_px: TILE_OVERLAP,
+    })
 }
 
 struct BlurScratch {
@@ -1116,9 +1289,18 @@ fn init_ort() -> Result<()> {
     )
 }
 
-fn finish_frame(logits: Vec<f32>, img: &DynamicImage, de_fringe: bool, raw_alpha: bool) -> RgbaImage {
+fn finish_frame(
+    logits: Vec<f32>,
+    coarse_max: Option<&[f32]>,
+    img: &DynamicImage,
+    de_fringe: bool,
+    raw_alpha: bool,
+) -> RgbaImage {
     let (width, height) = (img.width(), img.height());
-    let alpha = post_alpha(logits);
+    let mut alpha = post_alpha(logits);
+    if let Some(cmax) = coarse_max {
+        suppress_bg_micro_noise(&mut alpha, cmax, INPUT_SIZE, width as usize, height as usize);
+    }
     let rgb = img.to_rgb8();
     let mut rgba = RgbaImage::new(width, height);
     for (index, pixel) in rgba.pixels_mut().enumerate() {
@@ -1161,7 +1343,7 @@ fn finish_frame(logits: Vec<f32>, img: &DynamicImage, de_fringe: bool, raw_alpha
 }
 
 pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicImage> {
-    let logits = {
+    let (logits, coarse_max) = {
         let mut guard = match SESSION.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -1211,7 +1393,13 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
             let (session, _) = guard.as_mut().expect("session is initialized above");
             frame_logits(session, img, config.tile, cap, is_dml, config.no_refine, config.profile)
         };
-        let (logits, tiles, patch_px, overlap_px) = match first {
+        let FrameLogits {
+            logits,
+            coarse_max,
+            tiles,
+            patch_px,
+            overlap_px,
+        } = match first {
             Ok(result) => result,
             Err(err) if err.is::<DmlFatal>() && matches!(guard.as_ref(), Some((_, true))) => {
                 let oom = matches!(
@@ -1271,10 +1459,10 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
         if config.profile {
             eprintln!("  ⏱ cut model {:.2} s", t_model.elapsed().as_secs_f64());
         }
-        logits
+        (logits, coarse_max)
     };
     let t_de_fringe = std::time::Instant::now();
-    let rgba = finish_frame(logits, img, config.de_fringe, config.raw_alpha);
+    let rgba = finish_frame(logits, coarse_max.as_deref(), img, config.de_fringe, config.raw_alpha);
     if config.profile {
         eprintln!("  ⏱ cut de-fringe {:.2} s", t_de_fringe.elapsed().as_secs_f64());
     }
@@ -1286,8 +1474,9 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_dml_failure, cpu_refine_note_once, patch_border_mask, suppress_outer_border_spike,
-        BorderMask, DmlFailure,
+        apply_smooth_guard, classify_dml_failure, cpu_refine_note_once, patch_border_mask,
+        post_alpha, sample_grid_bilinear, smoothstep, suppress_bg_micro_noise,
+        suppress_outer_border_spike, BorderMask, DmlFailure,
     };
 
     #[test]
@@ -1490,6 +1679,148 @@ mod tests {
             classify_dml_failure("unexpected model output (expected float32 or float16)"),
             None
         );
+    }
+
+    #[test]
+    fn smoothstep_supports_ascending_descending_and_bounds() {
+        // Ascending edge (solid guard: 0.75 -> 0.0, 0.85 -> 1.0)
+        assert_eq!(smoothstep(0.75, 0.85, 0.70), 0.0);
+        assert_eq!(smoothstep(0.75, 0.85, 0.75), 0.0);
+        assert!((smoothstep(0.75, 0.85, 0.80) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(0.75, 0.85, 0.775) - 0.15625).abs() < 1e-5);
+        assert!((smoothstep(0.75, 0.85, 0.825) - 0.84375).abs() < 1e-5);
+        assert_eq!(smoothstep(0.75, 0.85, 0.85), 1.0);
+        assert_eq!(smoothstep(0.75, 0.85, 1.00), 1.0);
+
+        // Descending edge (bg guard: 0.04 -> 0.0, 0.02 -> 1.0)
+        assert_eq!(smoothstep(0.04, 0.02, 0.06), 0.0);
+        assert_eq!(smoothstep(0.04, 0.02, 0.04), 0.0);
+        assert!((smoothstep(0.04, 0.02, 0.03) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(0.04, 0.02, 0.035) - 0.15625).abs() < 1e-5);
+        assert!((smoothstep(0.04, 0.02, 0.025) - 0.84375).abs() < 1e-5);
+        assert_eq!(smoothstep(0.04, 0.02, 0.02), 1.0);
+        assert_eq!(smoothstep(0.04, 0.02, 0.00), 1.0);
+        assert_eq!(smoothstep(0.75, 0.85, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn smooth_guard_transitions_cleanly_between_solid_edge_and_background() {
+        // Deep solid interior (cmin_deep >= 0.90): 100% protected even if tile drops to 0.0
+        assert!((apply_smooth_guard(0.95, 0.00, 0.90, 0.95, 0.99) - 0.95).abs() < 1e-6);
+        assert!((apply_smooth_guard(0.95, 0.98, 0.95, 0.98, 1.00) - 0.98).abs() < 1e-6);
+
+        // Deep transition midpoint (cmin_deep = 0.875, blended = 0.0 -> deep_solid_w = 0.5)
+        assert!((apply_smooth_guard(0.90, 0.00, 0.875, 0.90, 0.95) - 0.45).abs() < 1e-6);
+
+        // Near-interior washout (cmin_deep < 0.85, cmin_near >= 0.85, blended >= 0.35): 100% protected
+        assert!((apply_smooth_guard(0.99, 0.48, 0.47, 0.88, 0.99) - 0.99).abs() < 1e-6);
+        // Near-interior transition midpoint (cmin_near = 0.80, blended = 0.55 -> near_solid_w = 0.5)
+        assert!((apply_smooth_guard(0.95, 0.55, 0.50, 0.80, 0.95) - 0.75).abs() < 1e-6);
+
+        // High-res tile trimming global overshoot (cmin_deep <= 0.85, cmin_near = 0.90, blended = 0.0):
+        // must stay 0.0 (no halo regression on large frames)
+        assert!((apply_smooth_guard(0.95, 0.00, 0.80, 0.90, 0.95) - 0.00).abs() < 1e-6);
+
+        // Edge band (cmin_near <= 0.75, cmax >= 0.04): full refined blend in both directions
+        assert!((apply_smooth_guard(0.40, 0.80, 0.40, 0.50, 0.60) - 0.80).abs() < 1e-6);
+        assert!((apply_smooth_guard(0.40, 0.10, 0.10, 0.20, 0.30) - 0.10).abs() < 1e-6);
+
+        // Background transition midpoint (cmax = 0.03 -> bg_w = 0.5)
+        assert!((apply_smooth_guard(0.01, 0.21, 0.00, 0.00, 0.03) - 0.11).abs() < 1e-6);
+
+        // Pure background (cmax <= 0.02): blocks tile fog (min with base) without lifting cleaner tiles
+        assert!((apply_smooth_guard(0.005, 0.25, 0.00, 0.00, 0.02) - 0.005).abs() < 1e-6);
+        assert!((apply_smooth_guard(0.000, 0.18, 0.00, 0.00, 0.00) - 0.000).abs() < 1e-6);
+        assert!((apply_smooth_guard(0.015, 0.00, 0.00, 0.00, 0.02) - 0.000).abs() < 1e-6);
+        assert!((apply_smooth_guard(0.015, 0.00, 0.00, 0.00, 0.03) - 0.000).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bilinear_guard_sampling_eliminates_nearest_neighbor_steps() {
+        // 1:1 grid sampling must return exact cell values
+        let grid_2x2 = [0.0f32, 0.4, 0.6, 1.0];
+        assert!((sample_grid_bilinear(&grid_2x2, 2, 0, 0, 2, 2) - 0.0).abs() < 1e-6);
+        assert!((sample_grid_bilinear(&grid_2x2, 2, 1, 0, 2, 2) - 0.4).abs() < 1e-6);
+        assert!((sample_grid_bilinear(&grid_2x2, 2, 0, 1, 2, 2) - 0.6).abs() < 1e-6);
+        assert!((sample_grid_bilinear(&grid_2x2, 2, 1, 1, 2, 2) - 1.0).abs() < 1e-6);
+
+        // 2x2 upscaled to 3x3: center pixel (1,1) maps to (0.5, 0.5) -> average 0.5
+        assert!((sample_grid_bilinear(&grid_2x2, 2, 1, 1, 3, 3) - 0.5).abs() < 1e-6);
+
+        // Horizontal step 0 -> 1 upscaled to 4 columns produces smooth ramp 0, 0.25, 0.75, 1.0
+        let ramp_grid = [0.0f32, 1.0, 0.0, 1.0];
+        let row: Vec<f32> = (0..4)
+            .map(|x| sample_grid_bilinear(&ramp_grid, 2, x, 0, 4, 2))
+            .collect();
+        assert!((row[0] - 0.00).abs() < 1e-6);
+        assert!((row[1] - 0.25).abs() < 1e-6);
+        assert!((row[2] - 0.75).abs() < 1e-6);
+        assert!((row[3] - 1.00).abs() < 1e-6);
+    }
+
+    #[test]
+    fn post_alpha_clamps_directly_without_stretching_low_noise() {
+        let out = post_alpha(vec![-0.25, 0.0, 0.002, 0.5, 1.0, 1.35, f32::NAN]);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert!((out[2] - 0.002).abs() < 1e-6);
+        assert!((out[3] - 0.5).abs() < 1e-6);
+        assert_eq!(out[4], 1.0);
+        assert_eq!(out[5], 1.0);
+        assert_eq!(out[6], 0.0);
+
+        // Empty-frame background noise must stay tiny instead of stretching to 1.0
+        let empty_frame = post_alpha(vec![0.0, 0.001, 0.003]);
+        assert_eq!(empty_frame[0], 0.0);
+        assert!((empty_frame[1] - 0.001).abs() < 1e-6);
+        assert!((empty_frame[2] - 0.003).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bg_micro_noise_suppression_cleans_pure_bg_and_preserves_semitones() {
+        // 2x2 frame matching 2x2 coarse_max grid:
+        // (0,0): cmax=0.00 (pure bg), (1,0): cmax=0.02 (boundary of pure bg)
+        // (0,1): cmax=0.05 (edge/hair), (1,1): cmax=0.01 (pure bg)
+        let cmax = [0.00f32, 0.02, 0.05, 0.01];
+        let mut alpha = vec![
+            3.0 / 255.0,  // pure bg, quantizes to 3 <= 5 -> must zero
+            5.4 / 255.0,  // pure bg boundary, quantizes to 5 <= 5 -> must zero
+            4.0 / 255.0,  // cmax=0.05 > 0.02 (hair/fur edge) -> must preserve
+            6.0 / 255.0,  // pure bg, quantizes to 6 > 5 -> must preserve semitone
+        ];
+        suppress_bg_micro_noise(&mut alpha, &cmax, 2, 2, 2);
+        assert_eq!(alpha[0], 0.0, "3/255 dust in pure bg must be zeroed");
+        assert_eq!(
+            alpha[1], 0.0,
+            "5.4/255 (rounds to u8=5) at cmax=0.02 must be zeroed"
+        );
+        assert!(
+            (alpha[2] - 4.0 / 255.0).abs() < 1e-6,
+            "4/255 outside pure bg (cmax=0.05) must be preserved for hair/fur"
+        );
+        assert!(
+            (alpha[3] - 6.0 / 255.0).abs() < 1e-6,
+            "6/255 semitone (> 5/255) must be preserved"
+        );
+
+        // Boundary around quantization cutoff 5.5/255: 5.0/255 and 5.49/255 -> 0, 5.6/255 -> preserved
+        let mut cutoff = vec![5.0 / 255.0, 5.49 / 255.0, 5.6 / 255.0, 0.0];
+        suppress_bg_micro_noise(&mut cutoff, &[0.0; 4], 2, 2, 2);
+        assert_eq!(cutoff[0], 0.0, "exact 5/255 must be zeroed");
+        assert_eq!(cutoff[1], 0.0, "5.49/255 rounds to 5 and must be zeroed");
+        assert!(
+            (cutoff[2] - 5.6 / 255.0).abs() < 1e-6,
+            "5.6/255 rounds to 6 and must be preserved"
+        );
+        assert_eq!(cutoff[3], 0.0);
+
+        // Clamping guarantee inside suppress_bg_micro_noise
+        let mut out_of_bounds = vec![-0.1, 1.4, f32::NAN, 0.5];
+        suppress_bg_micro_noise(&mut out_of_bounds, &[0.0; 4], 2, 2, 2);
+        assert_eq!(out_of_bounds[0], 0.0);
+        assert_eq!(out_of_bounds[1], 1.0);
+        assert_eq!(out_of_bounds[2], 0.0);
+        assert!((out_of_bounds[3] - 0.5).abs() < 1e-6);
     }
 }
 

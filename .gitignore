@@ -35,3 +35,5 @@ vector_tests/v3/*.pdf
 .factory/*.patch
 .factory/REMOTE_CMD_OUT.txt
 
+.factory/backup_v258/
+watch.cmd
