@@ -105,7 +105,12 @@ fn create_session(use_dml: bool, threads: usize) -> Result<Session> {
         builder = builder.with_intra_threads(threads).map_err(ort_err)?;
     }
     if use_dml {
+        // DirectML requires disabling ORT's memory pattern planner and parallel execution mode.
         builder = builder
+            .with_memory_pattern(false)
+            .map_err(ort_err)?
+            .with_parallel_execution(false)
+            .map_err(ort_err)?
             .with_execution_providers([ep::DirectML::default().build()])
             .map_err(ort_err)?;
     }
@@ -549,6 +554,19 @@ const GUARD_BG_LOW: f32 = 0.02;
 const BG_MICRO_NOISE_CMAX: f32 = 0.02;
 const BG_MICRO_NOISE_MAX_U8: u8 = 5;
 
+const BG_HAZE_SOLID_CORE_U8: u8 = 200;
+const BG_HAZE_DIST_CAP: u8 = 16;
+const BG_HAZE_FLAT_MAX_ALPHA_U8: u8 = 199;
+const BG_HAZE_FLAT_MIN_DIST: u8 = 2;
+const BG_HAZE_FLAT_SEED_GRAD: u8 = 2;
+const BG_HAZE_FLAT_MAX_GRAD: u8 = 3;
+const BG_HAZE_FLAT_COLOR_TOL: u8 = 4;
+const BG_HAZE_LOW_MAX_ALPHA_U8: u8 = 45;
+const BG_HAZE_LOW_MIN_DIST: u8 = 6;
+const BG_HAZE_LOW_SEED_GRAD: u8 = 4;
+const BG_HAZE_LOW_MAX_GRAD: u8 = 4;
+const BG_HAZE_LOW_COLOR_TOL: u8 = 6;
+
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if x.is_nan() {
@@ -662,6 +680,303 @@ fn suppress_bg_micro_noise(
             }
         }
     }
+}
+
+#[inline]
+fn alpha_to_u8(value: f32) -> u8 {
+    if value.is_nan() {
+        0
+    } else {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
+/// Exact 2-pass Chebyshev (L-infinity) distance transform to pixels with `alpha >= solid_u8`,
+/// capped at `cap`. Uses 1 byte per pixel.
+fn solid_chebyshev_distance(
+    alpha: &[f32],
+    width: usize,
+    height: usize,
+    solid_u8: u8,
+    cap: u8,
+) -> Vec<u8> {
+    let pixels = width * height;
+    let mut dist = vec![cap; pixels];
+    for (slot, &a) in dist.iter_mut().zip(alpha.iter().take(pixels)) {
+        if alpha_to_u8(a) >= solid_u8 {
+            *slot = 0;
+        }
+    }
+    // Forward pass (top-to-bottom): downward/diagonal steps + bidirectional row propagation.
+    for y in 0..height {
+        let row = y * width;
+        if y > 0 {
+            let prev = (y - 1) * width;
+            for x in 0..width {
+                let mut best = dist[row + x];
+                best = best.min(dist[prev + x].saturating_add(1));
+                if x > 0 {
+                    best = best.min(dist[prev + x - 1].saturating_add(1));
+                    best = best.min(dist[row + x - 1].saturating_add(1));
+                }
+                if x + 1 < width {
+                    best = best.min(dist[prev + x + 1].saturating_add(1));
+                }
+                dist[row + x] = best.min(cap);
+            }
+        } else {
+            for x in 1..width {
+                let cand = dist[row + x - 1].saturating_add(1).min(cap);
+                if cand < dist[row + x] {
+                    dist[row + x] = cand;
+                }
+            }
+        }
+        for x in (0..width.saturating_sub(1)).rev() {
+            let cand = dist[row + x + 1].saturating_add(1).min(cap);
+            if cand < dist[row + x] {
+                dist[row + x] = cand;
+            }
+        }
+    }
+    // Backward pass (bottom-to-top): upward/diagonal steps + bidirectional row propagation.
+    for y in (0..height).rev() {
+        let row = y * width;
+        if y + 1 < height {
+            let next = (y + 1) * width;
+            for x in (0..width).rev() {
+                let mut best = dist[row + x];
+                best = best.min(dist[next + x].saturating_add(1));
+                if x + 1 < width {
+                    best = best.min(dist[next + x + 1].saturating_add(1));
+                    best = best.min(dist[row + x + 1].saturating_add(1));
+                }
+                if x > 0 {
+                    best = best.min(dist[next + x - 1].saturating_add(1));
+                }
+                dist[row + x] = best.min(cap);
+            }
+        } else {
+            for x in (0..width.saturating_sub(1)).rev() {
+                let cand = dist[row + x + 1].saturating_add(1).min(cap);
+                if cand < dist[row + x] {
+                    dist[row + x] = cand;
+                }
+            }
+        }
+        for x in 1..width {
+            let cand = dist[row + x - 1].saturating_add(1).min(cap);
+            if cand < dist[row + x] {
+                dist[row + x] = cand;
+            }
+        }
+    }
+    dist
+}
+
+#[inline]
+fn pixel_rgb(raw_rgb: &[u8], idx: usize) -> [u8; 3] {
+    let o = idx * 3;
+    [raw_rgb[o], raw_rgb[o + 1], raw_rgb[o + 2]]
+}
+
+#[inline]
+fn rgb_within(a: [u8; 3], b: [u8; 3], tol: u8) -> bool {
+    a[0].abs_diff(b[0]) <= tol && a[1].abs_diff(b[1]) <= tol && a[2].abs_diff(b[2]) <= tol
+}
+
+#[inline]
+fn rgb_range3(raw_rgb: &[u8], width: usize, height: usize, x: usize, y: usize) -> u8 {
+    let y0 = y.saturating_sub(1);
+    let y1 = (y + 1).min(height - 1);
+    let x0 = x.saturating_sub(1);
+    let x1 = (x + 1).min(width - 1);
+    let mut r_min = 255u8;
+    let mut g_min = 255u8;
+    let mut b_min = 255u8;
+    let mut r_max = 0u8;
+    let mut g_max = 0u8;
+    let mut b_max = 0u8;
+    for ny in y0..=y1 {
+        let row = ny * width;
+        for nx in x0..=x1 {
+            let o = (row + nx) * 3;
+            let r = raw_rgb[o];
+            let g = raw_rgb[o + 1];
+            let b = raw_rgb[o + 2];
+            r_min = r_min.min(r);
+            g_min = g_min.min(g);
+            b_min = b_min.min(b);
+            r_max = r_max.max(r);
+            g_max = g_max.max(g);
+            b_max = b_max.max(b);
+        }
+    }
+    (r_max - r_min).max(g_max - g_min).max(b_max - b_min)
+}
+
+#[derive(Clone, Copy)]
+struct HazeFloodParams {
+    max_alpha_u8: u8,
+    min_solid_dist: u8,
+    seed_max_grad: u8,
+    max_grad: u8,
+    color_tol: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flood_suppress_bg_haze_pass(
+    alpha: &mut [f32],
+    raw_rgb: &[u8],
+    dist: &[u8],
+    width: usize,
+    height: usize,
+    params: HazeFloodParams,
+    visited: &mut [u8],
+    stack: &mut Vec<usize>,
+) {
+    visited.fill(0);
+    let is_candidate = |alpha: &[f32], visited: &[u8], idx: usize| -> bool {
+        if visited[idx] != 0 || dist[idx] < params.min_solid_dist {
+            return false;
+        }
+        let a = alpha_to_u8(alpha[idx]);
+        a >= 1 && a <= params.max_alpha_u8
+    };
+
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let idx = row + x;
+            if alpha_to_u8(alpha[idx]) != 0 {
+                continue;
+            }
+            // Fast pre-check: skip 3x3 gradient computation unless a 4-neighbor is an unvisited haze candidate.
+            let has_neighbor = (x > 0 && is_candidate(alpha, visited, idx - 1))
+                || (x + 1 < width && is_candidate(alpha, visited, idx + 1))
+                || (y > 0 && is_candidate(alpha, visited, idx - width))
+                || (y + 1 < height && is_candidate(alpha, visited, idx + width));
+            if !has_neighbor {
+                continue;
+            }
+            if rgb_range3(raw_rgb, width, height, x, y) > params.seed_max_grad {
+                continue;
+            }
+            let seed_rgb = pixel_rgb(raw_rgb, idx);
+            stack.clear();
+            let neighbors = [
+                (x > 0).then(|| (x - 1, y)),
+                (x + 1 < width).then(|| (x + 1, y)),
+                (y > 0).then(|| (x, y - 1)),
+                (y + 1 < height).then(|| (x, y + 1)),
+            ];
+            for (nx, ny) in neighbors.into_iter().flatten() {
+                let nidx = ny * width + nx;
+                if is_candidate(alpha, visited, nidx)
+                    && rgb_within(pixel_rgb(raw_rgb, nidx), seed_rgb, params.color_tol)
+                    && rgb_range3(raw_rgb, width, height, nx, ny) <= params.max_grad
+                {
+                    visited[nidx] = 1;
+                    stack.push(nidx);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                alpha[cur] = 0.0;
+                let cx = cur % width;
+                let cy = cur / width;
+                let next_neighbors = [
+                    (cx > 0).then(|| (cx - 1, cy)),
+                    (cx + 1 < width).then(|| (cx + 1, cy)),
+                    (cy > 0).then(|| (cx, cy - 1)),
+                    (cy + 1 < height).then(|| (cx, cy + 1)),
+                ];
+                for (nx, ny) in next_neighbors.into_iter().flatten() {
+                    let nidx = ny * width + nx;
+                    if is_candidate(alpha, visited, nidx)
+                        && rgb_within(pixel_rgb(raw_rgb, nidx), seed_rgb, params.color_tol)
+                        && rgb_range3(raw_rgb, width, height, nx, ny) <= params.max_grad
+                    {
+                        visited[nidx] = 1;
+                        stack.push(nidx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hardware-independent spatial-color background haze suppressor.
+///
+/// Must run strictly before `apply_de_fringe` so de-fringe does not bleed foreground colors
+/// into flat background fog produced by FP16 GPU drift.
+///
+/// Propagates from confirmed zero-alpha background pixels through spatially connected,
+/// low-RGB-gradient, background-color-matched regions kept away from the solid core (`alpha >= 200`):
+/// - Pass 1 removes uniform flat-backdrop fog (`alpha <= 199`, `dist >= 2`, `grad3 <= 3`, `|dRGB| <= 4`).
+/// - Pass 2 removes gentler low-gradient background haze (`alpha in 1..=45`, `dist >= 6`, `grad3 <= 4`, `|dRGB| <= 6`).
+fn suppress_bg_haze(alpha: &mut [f32], rgb: &image::RgbImage) {
+    let (width, height) = (rgb.width() as usize, rgb.height() as usize);
+    let pixels = width.saturating_mul(height);
+    if width < 3 || height < 3 || alpha.len() < pixels {
+        return;
+    }
+    let mut has_zero = false;
+    let mut has_semi = false;
+    for &a in alpha.iter().take(pixels) {
+        let u = alpha_to_u8(a);
+        if u == 0 {
+            has_zero = true;
+        } else if u < BG_HAZE_SOLID_CORE_U8 {
+            has_semi = true;
+        }
+        if has_zero && has_semi {
+            break;
+        }
+    }
+    if !has_zero || !has_semi {
+        return;
+    }
+
+    let raw_rgb = rgb.as_raw();
+    let dist = solid_chebyshev_distance(alpha, width, height, BG_HAZE_SOLID_CORE_U8, BG_HAZE_DIST_CAP);
+    let mut visited = vec![0u8; pixels];
+    let mut stack: Vec<usize> = Vec::new();
+
+    // Pass 1: flat uniform backdrop fog (eliminates strong FP16 DirectML fog on studio backdrops).
+    flood_suppress_bg_haze_pass(
+        alpha,
+        raw_rgb,
+        &dist,
+        width,
+        height,
+        HazeFloodParams {
+            max_alpha_u8: BG_HAZE_FLAT_MAX_ALPHA_U8,
+            min_solid_dist: BG_HAZE_FLAT_MIN_DIST,
+            seed_max_grad: BG_HAZE_FLAT_SEED_GRAD,
+            max_grad: BG_HAZE_FLAT_MAX_GRAD,
+            color_tol: BG_HAZE_FLAT_COLOR_TOL,
+        },
+        &mut visited,
+        &mut stack,
+    );
+
+    // Pass 2: low-gradient background haze (alpha in 1..=45) safely away from solid edges and fur/hair.
+    flood_suppress_bg_haze_pass(
+        alpha,
+        raw_rgb,
+        &dist,
+        width,
+        height,
+        HazeFloodParams {
+            max_alpha_u8: BG_HAZE_LOW_MAX_ALPHA_U8,
+            min_solid_dist: BG_HAZE_LOW_MIN_DIST,
+            seed_max_grad: BG_HAZE_LOW_SEED_GRAD,
+            max_grad: BG_HAZE_LOW_MAX_GRAD,
+            color_tol: BG_HAZE_LOW_COLOR_TOL,
+        },
+        &mut visited,
+        &mut stack,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1302,6 +1617,7 @@ fn finish_frame(
         suppress_bg_micro_noise(&mut alpha, cmax, INPUT_SIZE, width as usize, height as usize);
     }
     let rgb = img.to_rgb8();
+    suppress_bg_haze(&mut alpha, &rgb);
     let mut rgba = RgbaImage::new(width, height);
     for (index, pixel) in rgba.pixels_mut().enumerate() {
         let x = (index as u32) % width;
@@ -1474,9 +1790,10 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_smooth_guard, classify_dml_failure, cpu_refine_note_once, patch_border_mask,
-        post_alpha, sample_grid_bilinear, smoothstep, suppress_bg_micro_noise,
-        suppress_outer_border_spike, BorderMask, DmlFailure,
+        apply_smooth_guard, classify_dml_failure, cpu_refine_note_once, finish_frame,
+        patch_border_mask, post_alpha, sample_grid_bilinear, smoothstep, solid_chebyshev_distance,
+        suppress_bg_haze, suppress_bg_micro_noise, suppress_outer_border_spike, BorderMask,
+        DmlFailure,
     };
 
     #[test]
@@ -1821,6 +2138,183 @@ mod tests {
         assert_eq!(out_of_bounds[1], 1.0);
         assert_eq!(out_of_bounds[2], 0.0);
         assert!((out_of_bounds[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn solid_chebyshev_distance_matches_brute_force() {
+        let (w, h) = (17usize, 13usize);
+        let seeds = [(2usize, 3usize), (14, 1), (9, 10), (0, 12)];
+        let mut alpha = vec![0.0f32; w * h];
+        for &(sx, sy) in &seeds {
+            alpha[sy * w + sx] = 200.0 / 255.0;
+        }
+        // Below solid threshold (199/255) must NOT act as distance=0 seed
+        alpha[6 * w + 6] = 199.0 / 255.0;
+
+        let cap = 16u8;
+        let dist = solid_chebyshev_distance(&alpha, w, h, 200, cap);
+        for y in 0..h {
+            for x in 0..w {
+                let expected = seeds
+                    .iter()
+                    .map(|&(sx, sy)| x.abs_diff(sx).max(y.abs_diff(sy)))
+                    .min()
+                    .unwrap()
+                    .min(cap as usize) as u8;
+                assert_eq!(dist[y * w + x], expected, "mismatch at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn bg_haze_suppresses_connected_flat_fog_and_low_gradient_haze() {
+        // 24x24 flat white background [255, 255, 255] with a colored solid square [180, 140, 120]
+        // at x=2..6, y=2..6.
+        let (w, h) = (24u32, 24u32);
+        let mut rgb = image::RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
+        let mut alpha = vec![0.0f32; (w * h) as usize];
+
+        for y in 2..6 {
+            for x in 2..6 {
+                rgb.put_pixel(x, y, image::Rgb([180, 140, 120]));
+                alpha[(y * w + x) as usize] = 1.0;
+            }
+        }
+        // DirectML-style strong flat fog (alpha = 120/255) on white background adjacent to square
+        // starting at x=8..14, y=2..6 (dist >= 2 from solid x=5).
+        for y in 2..6 {
+            for x in 8..14 {
+                alpha[(y * w + x) as usize] = 120.0 / 255.0;
+            }
+        }
+        // Pass 2 low-gradient haze (alpha = 30/255) on a smooth background gradient
+        // 255 -> 254 -> 252 -> 250 (every 3x3 window has range <= 4; interior 250 differs
+        // from the 255 background seed by 5, exceeding Pass 1 tol=4 so Pass 2 tol=6 clears it).
+        for y in 14..22 {
+            for x in 14..22 {
+                let d_edge = (x - 14).min(21 - x).min(y - 14).min(21 - y);
+                let v = match d_edge {
+                    0 => 254u8,
+                    1 => 252u8,
+                    _ => 250u8,
+                };
+                rgb.put_pixel(x, y, image::Rgb([v, v, v]));
+                alpha[(y * w + x) as usize] = 30.0 / 255.0;
+            }
+        }
+
+        suppress_bg_haze(&mut alpha, &rgb);
+
+        // Solid core must stay 1.0
+        for y in 2..6 {
+            for x in 2..6 {
+                assert_eq!(alpha[(y * w + x) as usize], 1.0, "solid core ({x},{y}) altered");
+            }
+        }
+        // Flat fog at dist >= 2 must be completely zeroed
+        for y in 2..6 {
+            for x in 8..14 {
+                assert_eq!(alpha[(y * w + x) as usize], 0.0, "flat fog ({x},{y}) not suppressed");
+            }
+        }
+        // Low-gradient haze (alpha=30/255) far from solid must be suppressed by Pass 2
+        for y in 15..19 {
+            for x in 15..19 {
+                assert_eq!(
+                    alpha[(y * w + x) as usize],
+                    0.0,
+                    "low-gradient haze ({x},{y}) not suppressed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bg_haze_preserves_solid_boundary_textured_hair_and_contrasting_fur() {
+        // 24x24 uniform gray background [120, 120, 120]
+        let (w, h) = (24u32, 24u32);
+        let mut rgb = image::RgbImage::from_pixel(w, h, image::Rgb([120, 120, 120]));
+        let mut alpha = vec![0.0f32; (w * h) as usize];
+
+        // 1) Solid core at x=2..5, y=2..5 and 1-px anti-aliased boundary at x=5, y=2..5 (dist == 1)
+        for y in 2..5 {
+            for x in 2..5 {
+                rgb.put_pixel(x, y, image::Rgb([120, 120, 120]));
+                alpha[(y * w + x) as usize] = 1.0;
+            }
+            alpha[(y * w + 5) as usize] = 80.0 / 255.0;
+        }
+        // 2) Thin textured hair/fur strand extending into background at y=10, x=8..18 (high RGB gradient)
+        for x in 8..18 {
+            rgb.put_pixel(x, 10, image::Rgb([40, 30, 25]));
+            alpha[(10 * w + x) as usize] = 28.0 / 255.0;
+        }
+        // 3) Low-gradient dark shadow fur patch (flat dark RGB [10, 10, 10], different from bg [120, 120, 120])
+        for y in 15..21 {
+            for x in 14..20 {
+                rgb.put_pixel(x, y, image::Rgb([10, 10, 10]));
+                alpha[(y * w + x) as usize] = 35.0 / 255.0;
+            }
+        }
+
+        suppress_bg_haze(&mut alpha, &rgb);
+
+        // 1-px boundary at dist == 1 must be preserved even if color matches background
+        for y in 2..5 {
+            assert!(
+                (alpha[(y * w + 5) as usize] - 80.0 / 255.0).abs() < 1e-6,
+                "1-px boundary at y={y} must be preserved"
+            );
+        }
+        // Textured hair strand must be 100% preserved
+        for x in 8..18 {
+            assert!(
+                (alpha[(10 * w + x) as usize] - 28.0 / 255.0).abs() < 1e-6,
+                "hair pixel x={x} must be preserved"
+            );
+        }
+        // Contrasting dark fur/shadow patch must be 100% preserved
+        for y in 15..21 {
+            for x in 14..20 {
+                assert!(
+                    (alpha[(y * w + x) as usize] - 35.0 / 255.0).abs() < 1e-6,
+                    "contrasting fur ({x},{y}) must be preserved"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finish_frame_cleans_haze_before_de_fringe_preventing_color_bleed() {
+        let (w, h) = (32u32, 32u32);
+        let mut rgb = image::RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
+        let mut logits = vec![0.0f32; (w * h) as usize];
+
+        // Colored foreground block [220, 180, 160] on left
+        for y in 8..24 {
+            for x in 4..12 {
+                rgb.put_pixel(x, y, image::Rgb([220, 180, 160]));
+                logits[(y * w + x) as usize] = 1.0;
+            }
+        }
+        // Flat white background haze (alpha = 40/255) next to foreground at x=15..24, y=10..22
+        for y in 10..22 {
+            for x in 15..24 {
+                logits[(y * w + x) as usize] = 40.0 / 255.0;
+            }
+        }
+
+        let dyn_img = image::DynamicImage::ImageRgb8(rgb);
+        let rgba = finish_frame(logits, None, &dyn_img, true, true);
+
+        for y in 10..22 {
+            for x in 15..24 {
+                let p = rgba.get_pixel(x, y).0;
+                assert_eq!(p[3], 0, "haze alpha at ({x},{y}) must be zeroed before de-fringe");
+            }
+        }
+        // Solid foreground core remains opaque
+        assert_eq!(rgba.get_pixel(8, 16).0[3], 255);
     }
 }
 
