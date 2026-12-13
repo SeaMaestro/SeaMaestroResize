@@ -37,3 +37,12 @@ vector_tests/v3/*.pdf
 
 .factory/backup_v258/
 watch.cmd
+
+# Local project memory and factory utilities
+/PROJECT_STATE.md
+/MEMORY.md
+/SEAMAESTRO_OWNER_POLICY_20261213.md
+__pycache__/
+/export_factory_audit.py
+/export_factory_review.py
+/watch_live_monitor_sanitized.ps1
