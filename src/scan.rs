@@ -153,30 +153,54 @@ fn box_blur_chan_into(
     tmp: &mut [u8],
     out: &mut [u8],
 ) {
-    for c in 0..ncolor {
-        tmp.par_chunks_mut(w * ncolor).enumerate().for_each(|(y, row)| {
-            for x in 0..w {
-                let x0 = x.saturating_sub(r);
-                let x1 = (x + r).min(w - 1);
+    let row_len = w * ncolor;
+    // Horizontal pass: per-row integer running sum (exact, same truncating division as before).
+    tmp[..row_len * h]
+        .par_chunks_mut(row_len)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let line = &src[y * w * stride..y * w * stride + w * stride];
+            for c in 0..ncolor {
                 let mut acc = 0u32;
-                for xx in x0..=x1 {
-                    acc += src[y * w * stride + xx * stride + c] as u32;
+                for xx in 0..=r.min(w - 1) {
+                    acc += line[xx * stride + c] as u32;
                 }
-                row[x * ncolor + c] = (acc / (x1 - x0 + 1) as u32) as u8;
+                for x in 0..w {
+                    let x0 = x.saturating_sub(r);
+                    let x1 = (x + r).min(w - 1);
+                    row[x * ncolor + c] = (acc / (x1 - x0 + 1) as u32) as u8;
+                    if x + r + 1 < w {
+                        acc += line[(x + r + 1) * stride + c] as u32;
+                    }
+                    if x >= r {
+                        acc -= line[(x - r) * stride + c] as u32;
+                    }
+                }
             }
         });
-        for y in 0..h {
-            let y0 = y.saturating_sub(r);
-            let y1 = (y + r).min(h - 1);
-            for x in 0..w {
-                let mut acc = 0u32;
+    // Vertical pass: row-wise (cache friendly) window sum, parallel over output rows.
+    let tmp_ro: &[u8] = &tmp[..row_len * h];
+    out[..row_len * h]
+        .par_chunks_mut(row_len)
+        .enumerate()
+        .for_each_init(
+            || vec![0u32; row_len],
+            |acc, (y, orow)| {
+                let y0 = y.saturating_sub(r);
+                let y1 = (y + r).min(h - 1);
+                acc.iter_mut().for_each(|a| *a = 0);
                 for yy in y0..=y1 {
-                    acc += tmp[(yy * w + x) * ncolor + c] as u32;
+                    let trow = &tmp_ro[yy * row_len..(yy + 1) * row_len];
+                    for (a, &v) in acc.iter_mut().zip(trow) {
+                        *a += v as u32;
+                    }
                 }
-                out[(y * w + x) * ncolor + c] = (acc / (y1 - y0 + 1) as u32) as u8;
-            }
-        }
-    }
+                let n = (y1 - y0 + 1) as u32;
+                for (o, &a) in orow.iter_mut().zip(acc.iter()) {
+                    *o = (a / n) as u8;
+                }
+            },
+        );
 }
 
 /// Allocating wrapper, kept for the one caller outside the hot path: the background plane at the top of
@@ -207,12 +231,12 @@ fn chroma_denoise(buf: &mut [u8], w: usize, h: usize, ch: usize, r: usize) {
     let _permit = crate::decode::MemPermit { budget, need };
 
     let mut luma_map = vec![0u8; w * h];
-    for y in 0..h {
+    luma_map.par_chunks_mut(w).enumerate().for_each(|(y, lrow)| {
         let row = &buf[y * stride..(y + 1) * stride];
-        for x in 0..w {
-            luma_map[y * w + x] = luma(row, x, ch, 3) as u8;
+        for (x, l) in lrow.iter_mut().enumerate() {
+            *l = luma(row, x, ch, 3) as u8;
         }
-    }
+    });
 
     let mut scratch = vec![0u8; w * h * 3];
     let mut bl = vec![0u8; w * h];

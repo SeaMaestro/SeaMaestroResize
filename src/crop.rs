@@ -3056,7 +3056,14 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
     }
     let _permit = crate::decode::MemPermit { budget, need };
 
-    let src_rgb = img.to_rgb8();
+    let src_owned;
+    let src_rgb: &image::RgbImage = match img {
+        image::DynamicImage::ImageRgb8(inner) => inner,
+        other => {
+            src_owned = other.to_rgb8();
+            &src_owned
+        }
+    };
     let (sw, sh) = (src_rgb.width() as i32, src_rgb.height() as i32);
     let src = src_rgb.as_raw();
     let stride3 = 3 * (sw as usize);

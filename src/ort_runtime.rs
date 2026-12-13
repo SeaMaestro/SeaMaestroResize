@@ -58,13 +58,16 @@ fn base_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(local).join("SeaMaestro"))
 }
 
-pub(crate) fn dir_key() -> String {
-    let mut key = String::new();
-    for (_, bytes) in files() {
-        let (crc, len) = fingerprint(bytes);
-        key.push_str(&format!("{:08x}{:08x}", crc, len));
-    }
-    key
+pub(crate) fn dir_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = String::new();
+        for (_, bytes) in files() {
+            let (crc, len) = fingerprint(bytes);
+            key.push_str(&format!("{:08x}{:08x}", crc, len));
+        }
+        key
+    })
 }
 
 pub(crate) fn runtime_dir() -> Result<PathBuf> {
@@ -166,15 +169,103 @@ fn cleanup_other_versions(dir: &Path, keep: &str) {
     }
 }
 
+const MARKER_NAME: &str = ".verified";
+
+fn force_verify() -> bool {
+    std::env::var("SEAMAESTRO_RUNTIME_VERIFY")
+        .map(|v| !v.trim().is_empty() && v.trim() != "0")
+        .unwrap_or(false)
+}
+
+/// Marker content: the key plus length and mtime (ns) of every unpacked file. It is written only after
+/// a full byte-for-byte verification, so a matching marker lets later runs skip reading tens of MB.
+fn marker_content(dir: &Path) -> Option<String> {
+    let mut out = format!("{}\n", dir_key());
+    for (name, bytes) in files() {
+        let meta = fs::metadata(dir.join(name)).ok()?;
+        if meta.len() != bytes.len() as u64 {
+            return None;
+        }
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        out.push_str(&format!("{} {} {}\n", name, meta.len(), mtime));
+    }
+    Some(out)
+}
+
+fn marker_ok(dir: &Path) -> bool {
+    match (marker_content(dir), fs::read_to_string(dir.join(MARKER_NAME))) {
+        (Some(expected), Ok(found)) => expected == found,
+        _ => false,
+    }
+}
+
+fn write_marker(dir: &Path) {
+    if let Some(content) = marker_content(dir) {
+        let _ = fs::write(dir.join(MARKER_NAME), content);
+    }
+}
+
+extern "system" {
+    fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+    fn WaitForSingleObject(handle: *mut core::ffi::c_void, millis: u32) -> u32;
+    fn ReleaseMutex(handle: *mut core::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+}
+
+/// Named kernel mutex serialising extraction between concurrent processes (released on drop).
+struct ExtractLock(*mut core::ffi::c_void);
+
+impl ExtractLock {
+    fn acquire(key: &str) -> Option<Self> {
+        let name: Vec<u16> = format!("Local\\SeaMaestroOrt_{key}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        // WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both mean we own it now.
+        let r = unsafe { WaitForSingleObject(handle, 120_000) };
+        if r == 0 || r == 0x80 {
+            Some(Self(handle))
+        } else {
+            unsafe { CloseHandle(handle) };
+            None
+        }
+    }
+}
+
+impl Drop for ExtractLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
 pub(crate) fn ensure_runtime() -> Result<PathBuf> {
     let dir = runtime_dir()?;
-    let force_verify = std::env::var("SEAMAESTRO_RUNTIME_VERIFY")
-        .map(|v| !v.trim().is_empty() && v.trim() != "0")
-        .unwrap_or(false);
+    let force = force_verify();
+    if !force && marker_ok(&dir) {
+        return Ok(dir.join(ONNX_NAME));
+    }
 
-    let ready = if force_verify { false } else { present_verified(&dir) };
-    if !ready {
+    // Slow path: serialise with other processes, then re-check under the lock.
+    let _lock = ExtractLock::acquire(dir_key());
+    if !force && marker_ok(&dir) {
+        return Ok(dir.join(ONNX_NAME));
+    }
+    let mut fresh = false;
+    if !present_verified(&dir) {
         extract_all(&dir)?;
+        fresh = true;
         if !matches_embedded(&dir) {
             bail!(
                 "{}",
@@ -184,7 +275,10 @@ pub(crate) fn ensure_runtime() -> Result<PathBuf> {
             );
         }
     }
-    cleanup_other_versions(&dir, &dir_key());
+    write_marker(&dir);
+    if fresh {
+        cleanup_other_versions(&dir, dir_key());
+    }
     Ok(dir.join(ONNX_NAME))
 }
 
@@ -298,10 +392,44 @@ mod tests {
     }
 
     #[test]
+    fn marker_cache_skips_full_read_and_detects_damage() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tmp = std::env::temp_dir().join(format!("sm_ort_marker_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        std::env::set_var("SEAMAESTRO_RUNTIME_DIR", &tmp);
+        std::env::remove_var("SEAMAESTRO_RUNTIME_VERIFY");
+
+        let onnx = ensure_runtime().expect("extract runtime");
+        let dir = onnx.parent().unwrap().to_path_buf();
+        assert!(dir.join(MARKER_NAME).is_file(), "marker must be written");
+        assert!(marker_ok(&dir));
+
+        // Same-length corruption keeps size but changes mtime/content: marker still matches only if
+        // size+mtime are intact, so a rewrite (new mtime) must invalidate it and trigger repair.
+        let mut bad = ONNX_DLL.to_vec();
+        bad[0] ^= 0xff;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&onnx, &bad).unwrap();
+        assert!(!marker_ok(&dir), "changed mtime must invalidate the marker");
+        ensure_runtime().expect("repair");
+        assert!(on_disk_matches(&onnx, ONNX_DLL));
+        assert!(marker_ok(&dir));
+
+        // VERIFY=1 does a full compare even when the marker is valid.
+        std::env::set_var("SEAMAESTRO_RUNTIME_VERIFY", "1");
+        assert!(force_verify());
+        ensure_runtime().expect("verify");
+        std::env::remove_var("SEAMAESTRO_RUNTIME_VERIFY");
+
+        std::env::remove_var("SEAMAESTRO_RUNTIME_DIR");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn only_our_own_key_directories_are_cleaned_up() {
         let k = dir_key().len();
         assert_eq!(k, 48);
-        assert!(is_key_dir_name(&dir_key(), k), "our own key must be recognised");
+        assert!(is_key_dir_name(dir_key(), k), "our own key must be recognised");
         assert!(!is_key_dir_name("Documents", k), "a user directory is never ours");
         assert!(!is_key_dir_name("2f0eb0d0aa3c", k), "a shorter hex name is not ours");
         assert!(!is_key_dir_name(&"z".repeat(k), k), "a non-hex name is not ours");

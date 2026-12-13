@@ -1206,15 +1206,45 @@ fn frame_logits(
 }
 
 struct BlurScratch {
-    sat: Vec<f64>,
+    tmp: Vec<f32>,
+    fg: Vec<f32>,
+    bg: Vec<f32>,
 }
 
 impl BlurScratch {
     fn new() -> Self {
-        Self { sat: Vec::new() }
+        Self {
+            tmp: Vec::new(),
+            fg: Vec::new(),
+            bg: Vec::new(),
+        }
     }
 }
 
+const EL_CHUNK: usize = 1 << 15;
+
+/// Horizontal clipped-window mean of one row (running sum in f64: exact to far below 1 LSB).
+fn blur_row_h(src: &[f32], dst: &mut [f32], r: usize) {
+    let w = src.len();
+    let mut sum = 0f64;
+    for v in &src[..(r + 1).min(w)] {
+        sum += *v as f64;
+    }
+    for x in 0..w {
+        let x0 = x.saturating_sub(r);
+        let x1 = (x + r + 1).min(w);
+        dst[x] = (sum / (x1 - x0) as f64) as f32;
+        if x + r + 1 < w {
+            sum += src[x + r + 1] as f64;
+        }
+        if x >= r {
+            sum -= src[x - r] as f64;
+        }
+    }
+}
+
+/// Separable clipped box blur (same result as the former f64 summed-area table): a row-wise running
+/// sum horizontally, then a cache-friendly row-wise running sum vertically, both parallel via rayon.
 fn box_blur_into(
     src: &[f32],
     width: usize,
@@ -1223,43 +1253,63 @@ fn box_blur_into(
     scratch: &mut BlurScratch,
     out: &mut [f32],
 ) {
+    use rayon::prelude::*;
     let pixels = width * height;
     if radius <= 1 {
         out[..pixels].copy_from_slice(&src[..pixels]);
         return;
     }
     let r = radius / 2;
-    let stride = width + 1;
-    let need = stride * (height + 1);
-    if scratch.sat.len() < need {
-        scratch.sat.resize(need, 0f64);
+    if scratch.tmp.len() < pixels {
+        scratch.tmp.resize(pixels, 0.0);
     }
-    let sat = &mut scratch.sat[..need];
-    for value in sat.iter_mut().take(stride) {
-        *value = 0f64;
-    }
-    for row in 1..=height {
-        sat[row * stride] = 0f64;
-    }
-    for y in 0..height {
-        let mut row_sum = 0f64;
-        for x in 0..width {
-            row_sum += src[y * width + x] as f64;
-            sat[(y + 1) * stride + x + 1] = sat[y * stride + x + 1] + row_sum;
-        }
-    }
-    for y in 0..height {
-        let y0 = y.saturating_sub(r);
-        let y1 = (y + r + 1).min(height);
-        for x in 0..width {
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r + 1).min(width);
-            let sum = sat[y1 * stride + x1] - sat[y0 * stride + x1] - sat[y1 * stride + x0]
-                + sat[y0 * stride + x0];
-            let area = ((y1 - y0) * (x1 - x0)) as f64;
-            out[y * width + x] = (sum / area) as f32;
-        }
-    }
+    let tmp = &mut scratch.tmp[..pixels];
+    tmp.par_chunks_mut(width)
+        .zip(src[..pixels].par_chunks(width))
+        .for_each(|(dst, s)| blur_row_h(s, dst, r));
+    let tmp: &[f32] = tmp;
+    let threads = rayon::current_num_threads().max(1);
+    let strip = height.div_ceil(threads * 2).max(2 * r + 1).max(16);
+    out[..pixels]
+        .par_chunks_mut(strip * width)
+        .enumerate()
+        .for_each_init(
+            || vec![0f64; width],
+            |acc, (si, orows)| {
+                let y_start = si * strip;
+                let rows = orows.len() / width;
+                acc.iter_mut().for_each(|a| *a = 0.0);
+                let w0 = y_start.saturating_sub(r);
+                let w1 = (y_start + r + 1).min(height);
+                for yy in w0..w1 {
+                    for (a, v) in acc.iter_mut().zip(&tmp[yy * width..(yy + 1) * width]) {
+                        *a += *v as f64;
+                    }
+                }
+                for k in 0..rows {
+                    let y = y_start + k;
+                    let y0 = y.saturating_sub(r);
+                    let y1 = (y + r + 1).min(height);
+                    let inv = 1.0 / (y1 - y0) as f64;
+                    for (o, a) in orows[k * width..(k + 1) * width].iter_mut().zip(acc.iter()) {
+                        *o = (*a * inv) as f32;
+                    }
+                    if y + r + 1 < height {
+                        for (a, v) in acc
+                            .iter_mut()
+                            .zip(&tmp[(y + r + 1) * width..(y + r + 2) * width])
+                        {
+                            *a += *v as f64;
+                        }
+                    }
+                    if y >= r {
+                        for (a, v) in acc.iter_mut().zip(&tmp[(y - r) * width..(y - r + 1) * width]) {
+                            *a -= *v as f64;
+                        }
+                    }
+                }
+            },
+        );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1274,16 +1324,27 @@ fn fb_estimate(
     radius: usize,
     scratch: &mut BlurScratch,
 ) -> (Vec<f32>, Vec<f32>) {
+    use rayon::prelude::*;
     let pixels = width * height;
     let mut refined = vec![0f32; pixels];
     let mut background_scaled = vec![0f32; pixels];
-    for index in 0..pixels {
-        let a = alpha[index];
-        refined[index] = foreground[index] * a;
-        background_scaled[index] = background[index] * (1.0 - a);
-    }
-    let mut blurred_foreground = vec![0f32; pixels];
-    let mut blurred_background = vec![0f32; pixels];
+    refined
+        .par_chunks_mut(EL_CHUNK)
+        .zip(background_scaled.par_chunks_mut(EL_CHUNK))
+        .enumerate()
+        .for_each(|(ci, (rf, bs))| {
+            let o = ci * EL_CHUNK;
+            for i in 0..rf.len() {
+                let a = alpha[o + i];
+                rf[i] = foreground[o + i] * a;
+                bs[i] = background[o + i] * (1.0 - a);
+            }
+        });
+    // Reusable work buffers: no per-call full-frame allocation for the two blur outputs.
+    let mut blurred_foreground = std::mem::take(&mut scratch.fg);
+    let mut blurred_background = std::mem::take(&mut scratch.bg);
+    blurred_foreground.resize(pixels, 0.0);
+    blurred_background.resize(pixels, 0.0);
     box_blur_into(&refined, width, height, radius, scratch, &mut blurred_foreground);
     box_blur_into(
         &background_scaled,
@@ -1293,14 +1354,26 @@ fn fb_estimate(
         scratch,
         &mut blurred_background,
     );
-    for index in 0..pixels {
-        let a = alpha[index];
-        let ba = blurred_alpha[index];
-        let f_star = blurred_foreground[index] / (ba + 1e-5);
-        let b_star = blurred_background[index] / ((1.0 - ba) + 1e-5);
-        background_scaled[index] = b_star;
-        refined[index] = f_star + a * (image[index] - a * f_star - (1.0 - a) * b_star);
+    {
+        let (bf, bb) = (&blurred_foreground, &blurred_background);
+        refined
+            .par_chunks_mut(EL_CHUNK)
+            .zip(background_scaled.par_chunks_mut(EL_CHUNK))
+            .enumerate()
+            .for_each(|(ci, (rf, bs))| {
+                let o = ci * EL_CHUNK;
+                for i in 0..rf.len() {
+                    let a = alpha[o + i];
+                    let ba = blurred_alpha[o + i];
+                    let f_star = bf[o + i] / (ba + 1e-5);
+                    let b_star = bb[o + i] / ((1.0 - ba) + 1e-5);
+                    bs[i] = b_star;
+                    rf[i] = f_star + a * (image[o + i] - a * f_star - (1.0 - a) * b_star);
+                }
+            });
     }
+    scratch.fg = blurred_foreground;
+    scratch.bg = blurred_background;
     (refined, background_scaled)
 }
 
@@ -1406,12 +1479,7 @@ fn apply_de_fringe(rgba: &mut RgbaImage, radius: usize) {
     let pixels = width * height;
     let mut alpha = vec![0f32; pixels];
     let mut channels = [vec![0f32; pixels], vec![0f32; pixels], vec![0f32; pixels]];
-    for (index, pixel) in rgba.pixels().enumerate() {
-        alpha[index] = pixel.0[3] as f32 / 255.0;
-        for (channel, value) in pixel.0.iter().take(3).enumerate() {
-            channels[channel][index] = *value as f32 / 255.0;
-        }
-    }
+    load_planes(rgba.as_raw(), &mut alpha, &mut channels);
     let mut blur_scratch = BlurScratch::new();
     let mut blurred_alpha = vec![0f32; pixels];
     let mut blurred_alpha_second = vec![0f32; pixels];
@@ -1428,14 +1496,47 @@ fn apply_de_fringe(rgba: &mut RgbaImage, radius: usize) {
         radius,
         &mut channel_scratch,
     );
-    for (index, pixel) in rgba.pixels_mut().enumerate() {
-        for (channel, value) in pixel.0.iter_mut().take(3).enumerate() {
-            let original = *value as f32 / 255.0;
-            let refined = refined_channels[channel][index];
-            let blended = original * (1.0 - DE_FRINGE_BLEND) + refined * DE_FRINGE_BLEND;
-            *value = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
+    store_planes(&mut rgba.as_mut()[..pixels * 4], &refined_channels, 0);
+}
+
+/// Split interleaved RGBA8 into an alpha plane and three colour planes in [0, 1] (parallel).
+fn load_planes(raw: &[u8], alpha: &mut [f32], channels: &mut [Vec<f32>; 3]) {
+    use rayon::prelude::*;
+    let [c0, c1, c2] = channels;
+    alpha
+        .par_chunks_mut(EL_CHUNK)
+        .zip(c0.par_chunks_mut(EL_CHUNK))
+        .zip(c1.par_chunks_mut(EL_CHUNK))
+        .zip(c2.par_chunks_mut(EL_CHUNK))
+        .enumerate()
+        .for_each(|(ci, (((a, p0), p1), p2))| {
+            let o = ci * EL_CHUNK * 4;
+            for i in 0..a.len() {
+                let px = &raw[o + i * 4..o + i * 4 + 4];
+                p0[i] = px[0] as f32 / 255.0;
+                p1[i] = px[1] as f32 / 255.0;
+                p2[i] = px[2] as f32 / 255.0;
+                a[i] = px[3] as f32 / 255.0;
+            }
+        });
+}
+
+/// Blend refined planes into `dst` (RGBA8 rows) starting at plane pixel `plane_offset` (parallel).
+fn store_planes(dst: &mut [u8], refined: &[Vec<f32>], plane_offset: usize) {
+    use rayon::prelude::*;
+    dst.par_chunks_mut(EL_CHUNK * 4)
+        .enumerate()
+        .for_each(|(ci, chunk)| {
+            let base = plane_offset + ci * EL_CHUNK;
+            for (i, px) in chunk.chunks_exact_mut(4).enumerate() {
+                for channel in 0..3 {
+                    let original = px[channel] as f32 / 255.0;
+                    let r = refined[channel][base + i];
+                    let blended = original * (1.0 - DE_FRINGE_BLEND) + r * DE_FRINGE_BLEND;
+                    px[channel] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        });
 }
 
 fn de_fringe_strip_height(width: usize, height: usize, radius: usize) -> usize {
@@ -1470,16 +1571,7 @@ fn apply_de_fringe_strips(rgba: &mut RgbaImage, radius: usize, strip_h: usize) {
             vec![0f32; width * rows],
             vec![0f32; width * rows],
         ];
-        for row in 0..rows {
-            for column in 0..width {
-                let pixel = rgba.get_pixel(column as u32, (b0 + row) as u32).0;
-                let index = row * width + column;
-                alpha[index] = pixel[3] as f32 / 255.0;
-                for channel in 0..3 {
-                    channels[channel][index] = pixel[channel] as f32 / 255.0;
-                }
-            }
-        }
+        load_planes(&rgba.as_raw()[b0 * width * 4..b1 * width * 4], &mut alpha, &mut channels);
         let mut blurred_alpha = vec![0f32; width * rows];
         let mut blurred_alpha_second = vec![0f32; width * rows];
         box_blur_into(&alpha, width, rows, radius, &mut blur_scratch, &mut blurred_alpha);
@@ -1501,19 +1593,11 @@ fn apply_de_fringe_strips(rgba: &mut RgbaImage, radius: usize, strip_h: usize) {
             radius,
             &mut channel_scratch,
         );
-        for row in y0..y1 {
-            let source_row = row - b0;
-            for column in 0..width {
-                let pixel = rgba.get_pixel_mut(column as u32, row as u32);
-                for (channel, plane) in refined_channels.iter().enumerate().take(3) {
-                    let index = source_row * width + column;
-                    let original = pixel.0[channel] as f32 / 255.0;
-                    let refined = plane[index];
-                    let blended = original * (1.0 - DE_FRINGE_BLEND) + refined * DE_FRINGE_BLEND;
-                    pixel.0[channel] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-            }
-        }
+        store_planes(
+            &mut rgba.as_mut()[y0 * width * 4..y1 * width * 4],
+            &refined_channels,
+            (y0 - b0) * width,
+        );
         y0 = y1;
     }
 }
@@ -1616,15 +1700,35 @@ fn finish_frame(
     if let Some(cmax) = coarse_max {
         suppress_bg_micro_noise(&mut alpha, cmax, INPUT_SIZE, width as usize, height as usize);
     }
-    let rgb = img.to_rgb8();
-    suppress_bg_haze(&mut alpha, &rgb);
+    let rgb_owned;
+    let rgb: &image::RgbImage = match img {
+        DynamicImage::ImageRgb8(inner) => inner,
+        other => {
+            rgb_owned = other.to_rgb8();
+            &rgb_owned
+        }
+    };
+    suppress_bg_haze(&mut alpha, rgb);
     let mut rgba = RgbaImage::new(width, height);
-    for (index, pixel) in rgba.pixels_mut().enumerate() {
-        let x = (index as u32) % width;
-        let y = (index as u32) / width;
-        let source = rgb.get_pixel(x, y).0;
-        let a = (alpha[index].clamp(0.0, 1.0) * 255.0).round() as u8;
-        *pixel = image::Rgba([source[0], source[1], source[2], a]);
+    {
+        use rayon::prelude::*;
+        let w = width as usize;
+        let src: &[u8] = rgb.as_raw();
+        let alpha_ref = &alpha;
+        let rows_per = (height as usize).div_ceil(rayon::current_num_threads() * 4).max(1);
+        let out: &mut [u8] = &mut rgba;
+        out.par_chunks_mut(w * 4 * rows_per)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let first = ci * rows_per * w;
+                for (i, px) in chunk.chunks_exact_mut(4).enumerate() {
+                    let index = first + i;
+                    px[0] = src[index * 3];
+                    px[1] = src[index * 3 + 1];
+                    px[2] = src[index * 3 + 2];
+                    px[3] = (alpha_ref[index].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            });
     }
     if de_fringe {
         let max_side = width.max(height);
@@ -1650,9 +1754,17 @@ fn finish_frame(
     let levels = if raw_alpha { None } else { ALPHA_LEVELS };
     if let Some((black, white)) = levels {
         let span = (white - black).max(1e-8);
-        for (index, pixel) in rgba.pixels_mut().enumerate() {
-            let value = ((alpha[index] - black) / span).clamp(0.0, 1.0);
-            pixel.0[3] = (value * 255.0).round() as u8;
+        {
+            use rayon::prelude::*;
+            let out: &mut [u8] = &mut rgba;
+            out.par_chunks_mut(EL_CHUNK * 4)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    for (i, px) in chunk.chunks_exact_mut(4).enumerate() {
+                        let value = ((alpha[ci * EL_CHUNK + i] - black) / span).clamp(0.0, 1.0);
+                        px[3] = (value * 255.0).round() as u8;
+                    }
+                });
         }
     }
     rgba

@@ -5,8 +5,8 @@ cd /d "%~dp0"
 set TAG=%~1
 if "%TAG%"=="" set TAG=c3_cut_mode
 
-set GATE=C:\Users\vlady\Desktop\VarTest\_g0_harness\sm_gate_v5.ps1
-set REFSRC=C:\Users\vlady\Desktop\VarTest\_g0_manifest\seals_20260912\manifests\sm_manifest_ref_fix4_fragment_20260919.csv
+set GATE=C:\SeaMaestroBench\VarTest\_g0_harness\sm_gate_v5.ps1
+set REFSRC=C:\SeaMaestroBench\VarTest\_g0_manifest\seals_20260912\manifests\sm_manifest_ref_fix4_fragment_20260919.csv
 
 if not exist "%GATE%" (
   echo gate script not found: %GATE%
