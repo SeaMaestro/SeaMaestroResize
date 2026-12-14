@@ -8,13 +8,20 @@ use crate::ImageFormat;
 use crate::metadata::{encode_tiff, minimal_dpi_exif, normalize_exif, webp_embed_metadata};
 use crate::pdf::single_page_pdf;
 
+/// JPEG marker length is u16 (max 65535) including the 2-byte length field -> max 65533 payload bytes
+/// (`mozjpeg-sys` `jcmarker.c:620`). With the 6-byte `Exif\0\0` header, a single APP1 holds up to 65527 TIFF bytes.
+const MAX_JPEG_APP1_PAYLOAD: usize = 65533;
+const JPEG_EXIF_HEADER: &[u8; 6] = b"Exif\0\0";
+const MAX_JPEG_EXIF_BLOB: usize = MAX_JPEG_APP1_PAYLOAD - JPEG_EXIF_HEADER.len();
+
 fn write_jpeg_exif(comp: &mut mozjpeg::compress::CompressStarted<Vec<u8>>, blob: &[u8]) {
-    let mut data = Vec::with_capacity(blob.len() + 6);
-    data.extend_from_slice(b"Exif\0\0");
-    data.extend_from_slice(blob);
-    for chunk in data.chunks(65527) {
-        comp.write_marker(mozjpeg::Marker::APP(1), chunk);
+    if blob.is_empty() || blob.len() > MAX_JPEG_EXIF_BLOB {
+        return;
     }
+    let mut data = Vec::with_capacity(blob.len() + JPEG_EXIF_HEADER.len());
+    data.extend_from_slice(JPEG_EXIF_HEADER);
+    data.extend_from_slice(blob);
+    comp.write_marker(mozjpeg::Marker::APP(1), &data);
 }
 
 fn png_embed_exif(png: Vec<u8>, exif: &[u8]) -> Vec<u8> {
@@ -93,7 +100,9 @@ pub(crate) fn encode_to_vec(img: &image::DynamicImage, config: &Config, icc: Opt
         None
     };
     let had_exif = exif.is_some_and(|blob| !blob.is_empty());
-    let exif = exif.and_then(|blob| normalize_exif(blob.to_vec(), img.width(), img.height(), print_dpi));
+    let exif = exif
+        .and_then(|blob| normalize_exif(blob.to_vec(), img.width(), img.height(), print_dpi))
+        .filter(|blob| config.format != ImageFormat::Jpeg || blob.len() <= MAX_JPEG_EXIF_BLOB);
     let carries_exif = matches!(
         config.format,
         ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Avif | ImageFormat::Png | ImageFormat::Jxl
@@ -306,7 +315,7 @@ fn encode_jpeg_to_vec(img: &image::DynamicImage, quality: u8, progressive: bool,
 
 fn encode_jpeg_gray(gray: &image::GrayImage, quality: u8, progressive: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
-    run_mozjpeg(mozjpeg::ColorSpace::JCS_GRAYSCALE, w, h, gray.as_raw(), 1, quality, progressive, None, icc, exif)
+    run_mozjpeg(mozjpeg::ColorSpace::JCS_GRAYSCALE, w, h, gray.as_raw(), 1, quality, progressive, None, gray_compatible_icc(icc), exif)
 }
 
 fn webp_encode(enc: webp::Encoder<'_>, quality: f32, lossless: bool) -> Result<webp::WebPMemory> {
@@ -512,6 +521,14 @@ fn png_preset_for(width: u32, height: u32) -> u8 {
 fn encode_png_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut buf);
+    let icc = if matches!(
+        img.color(),
+        image::ColorType::L8 | image::ColorType::L16 | image::ColorType::La8 | image::ColorType::La16
+    ) {
+        gray_compatible_icc(icc)
+    } else {
+        icc
+    };
     if let Some(profile) = icc {
         if !profile.is_empty() {
             image::ImageEncoder::set_icc_profile(&mut encoder, profile.to_vec())?;
@@ -549,9 +566,13 @@ fn rgb_compatible_icc(icc: Option<&[u8]>) -> Option<&[u8]> {
     icc.filter(|p| p.len() >= 128 && &p[16..20] == b"RGB ")
 }
 
+fn gray_compatible_icc(icc: Option<&[u8]>) -> Option<&[u8]> {
+    icc.filter(|p| p.len() >= 128 && &p[16..20] == b"GRAY")
+}
+
 fn encode_tiff_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, dpi: Option<u32>) -> Result<Vec<u8>> {
     if let Some(gray) = img.as_luma8() {
-        return encode_tiff(gray.width(), gray.height(), gray.as_raw(), 1, icc, dpi);
+        return encode_tiff(gray.width(), gray.height(), gray.as_raw(), 1, gray_compatible_icc(icc), dpi);
     }
     if img.as_luma_alpha8().is_some() {
         let rgba = img.to_rgba8();
@@ -722,7 +743,7 @@ fn encode_jxl_raw(raw: &[u8], w: u32, h: u32, channels: u32, quality: u8, lossle
 
 fn encode_jxl_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
     if let Some(gray) = img.as_luma8() {
-        return encode_jxl_raw(gray.as_raw(), gray.width(), gray.height(), 1, quality, lossless, icc, exif);
+        return encode_jxl_raw(gray.as_raw(), gray.width(), gray.height(), 1, quality, lossless, gray_compatible_icc(icc), exif);
     }
     if let Some(rgb) = img.as_rgb8() {
         return encode_jxl_raw(rgb.as_raw(), rgb.width(), rgb.height(), 3, quality, lossless, icc, exif);
@@ -1377,6 +1398,169 @@ mod dpi_tests {
             let avif = super::encode_to_vec(&img, &c, None, None).expect("avif");
             let (_, _, exif) = crate::decode::decode_avif(&avif, true).expect("avif decode");
             assert!(exif.is_none());
+        }
+    }
+
+    fn tiff_with_tail_value(total_len: usize) -> Vec<u8> {
+        let tail = b"TAIL_OK\0";
+        let tail_off = (total_len - tail.len()) as u32;
+        let mut b = Vec::with_capacity(total_len);
+        b.extend_from_slice(b"II\x2a\x00");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        // Make (0x010F) pointing at the tail value.
+        b.extend_from_slice(&0x010Fu16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+        b.extend_from_slice(&tail_off.to_le_bytes());
+        // Orientation (0x0112) = 1.
+        b.extend_from_slice(&0x0112u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 0, 0]);
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.resize(tail_off as usize, 0);
+        b.extend_from_slice(tail);
+        assert_eq!(b.len(), total_len);
+        b
+    }
+
+    fn jpeg_app1_segments(jpeg: &[u8]) -> Vec<(usize, bool)> {
+        let mut out = Vec::new();
+        let mut i = 2usize;
+        while i + 4 <= jpeg.len() && jpeg[i] == 0xFF {
+            let m = jpeg[i + 1];
+            if m == 0xFF {
+                i += 1;
+                continue;
+            }
+            if m == 0xDA || m == 0xD9 {
+                break;
+            }
+            if m == 0x01 || (0xD0..=0xD7).contains(&m) {
+                i += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+            if len < 2 || i + 2 + len > jpeg.len() {
+                break;
+            }
+            if m == 0xE1 {
+                let payload = &jpeg[i + 4..i + 2 + len];
+                out.push((payload.len(), payload.starts_with(b"Exif\0\0")));
+            }
+            i += 2 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn jpeg_exif_writes_single_app1_up_to_65527_bytes_and_drops_oversized() {
+        let img = sample_rgb();
+        let mut c = config_default();
+        c.format = crate::ImageFormat::Jpeg;
+        c.keep_exif = true;
+
+        for size in [65521usize, 65522, 65527] {
+            let blob = tiff_with_tail_value(size);
+            let jpeg = super::encode_to_vec(&img, &c, None, Some(&blob)).expect("jpeg");
+            assert_eq!(
+                jpeg_app1_segments(&jpeg),
+                vec![(size + 6, true)],
+                "TIFF blob of {size} bytes must fit in a single APP1 segment"
+            );
+            let parsed = exif::Reader::new()
+                .read_from_container(&mut std::io::Cursor::new(&jpeg))
+                .expect("independent exif reader must parse tail-referenced TIFF");
+            let make = parsed
+                .get_field(exif::Tag::Make, exif::In::PRIMARY)
+                .expect("Make tag must survive");
+            assert!(
+                make.display_value().to_string().contains("TAIL_OK"),
+                "tail Make value must survive intact"
+            );
+            let extracted = crate::decode::extract_exif(&jpeg).expect("decode::extract_exif");
+            assert_eq!(extracted.len(), size);
+        }
+
+        // Oversized (> 65527) blob cannot fit a standard JPEG APP1 and must not emit split markers.
+        let oversized = tiff_with_tail_value(65528);
+        let jpeg_over = super::encode_to_vec(&img, &c, None, Some(&oversized)).expect("jpeg");
+        assert!(
+            jpeg_app1_segments(&jpeg_over).is_empty(),
+            "oversized EXIF must be dropped cleanly instead of emitting malformed split APP1 markers"
+        );
+        assert!(image::load_from_memory(&jpeg_over).is_ok());
+
+        // Print-expanded EXIF: fits when <= 65527 after DPI append, cleanly dropped when > 65527
+        // while JFIF APP0 still carries the requested print DPI.
+        let mut pc = print_config(crate::ImageFormat::Jpeg);
+        pc.keep_exif = true;
+        let fits_after_dpi = tiff_with_tail_value(65400);
+        let jpeg_fit = super::encode_to_vec(&img, &pc, None, Some(&fits_after_dpi)).expect("jpeg");
+        let segs_fit = jpeg_app1_segments(&jpeg_fit);
+        assert_eq!(segs_fit.len(), 1);
+        assert!(segs_fit[0].0 <= 65533 && segs_fit[0].1);
+        let parsed_fit = exif::Reader::new()
+            .read_from_container(&mut std::io::Cursor::new(&jpeg_fit))
+            .expect("print-expanded EXIF within 65527 must remain readable");
+        assert_eq!(exif_dpi(parsed_fit.buf()), Some((300, 300, 2)));
+
+        let overflows_after_dpi = tiff_with_tail_value(65510);
+        let jpeg_drop =
+            super::encode_to_vec(&img, &pc, None, Some(&overflows_after_dpi)).expect("jpeg");
+        assert!(
+            jpeg_app1_segments(&jpeg_drop).is_empty(),
+            "print-expanded EXIF exceeding 65527 must not emit split APP1 markers"
+        );
+        assert!(
+            jpeg_drop.windows(12).any(|w| w.starts_with(b"JFIF\0") && w[7] == 1 && u16::from_be_bytes([w[8], w[9]]) == 300),
+            "JFIF APP0 print DPI must remain intact even when oversized EXIF is dropped"
+        );
+    }
+
+    #[test]
+    fn grayscale_outputs_drop_incompatible_rgb_icc_and_encode_jxl_cleanly() {
+        // Obtain a real, libjxl-valid sRGB ICC profile in memory (no external fixture dependency).
+        let rgb = sample_rgb();
+        let mut jxl_cfg = config_default();
+        jxl_cfg.format = crate::ImageFormat::Jxl;
+        let seed_jxl = super::encode_to_vec(&rgb, &jxl_cfg, None, None).expect("seed jxl");
+        let (_, rgb_icc, _) = crate::decode::JxlPrepared::prepare(&seed_jxl)
+            .expect("prepare seed jxl")
+            .decode(false)
+            .expect("decode seed jxl");
+        let rgb_icc = rgb_icc.expect("libjxl provides sRGB ICC profile");
+        assert_eq!(&rgb_icc[16..20], b"RGB ");
+
+        let luma = image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
+            16,
+            16,
+            image::Luma([120]),
+        ));
+        for format in [
+            crate::ImageFormat::Jxl,
+            crate::ImageFormat::Png,
+            crate::ImageFormat::Tiff,
+            crate::ImageFormat::Jpeg,
+        ] {
+            let mut c = config_default();
+            c.format = format;
+            c.grayscale = true;
+            let bytes = super::encode_to_vec(&luma, &c, Some(&rgb_icc), None)
+                .unwrap_or_else(|e| panic!("grayscale {format:?} with RGB ICC must succeed: {e}"));
+            assert!(!bytes.is_empty());
+            if format == crate::ImageFormat::Jxl {
+                let (dec, _, _) = crate::decode::JxlPrepared::prepare(&bytes)
+                    .expect("prepare gray jxl")
+                    .decode(false)
+                    .expect("decode gray jxl");
+                assert_eq!(dec.color(), image::ColorType::L8);
+            } else {
+                let dec = image::load_from_memory(&bytes)
+                    .unwrap_or_else(|e| panic!("grayscale {format:?} output must decode: {e}"));
+                assert_eq!((dec.width(), dec.height()), (16, 16));
+            }
         }
     }
 

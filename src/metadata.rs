@@ -386,6 +386,310 @@ pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32, dpi: Option<u32>
     Some(blob)
 }
 
+const JPEG_MAX_SAMP_FACTOR: u8 = 4;
+const JPEG_MAX_INTERLEAVED_MCU_BLOCKS: u16 = 10;
+
+fn is_any_jpeg_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0 | 0xC1
+            | 0xC2
+            | 0xC3
+            | 0xC5
+            | 0xC6
+            | 0xC7
+            | 0xC9
+            | 0xCA
+            | 0xCB
+            | 0xCD
+            | 0xCE
+            | 0xCF
+    )
+}
+
+fn bitset_insert(bits: &mut [u64; 4], id: u8) -> bool {
+    let slot = &mut bits[(id >> 6) as usize];
+    let mask = 1u64 << (id & 63);
+    let newly_inserted = (*slot & mask) == 0;
+    *slot |= mask;
+    newly_inserted
+}
+
+/// Returns `Some(h * v)` (in `1..=16`) when a JPEG SOF sampling-factor byte encodes
+/// valid horizontal and vertical sampling factors (`1..=4` per ITU-T T.81 Table B.2).
+fn jpeg_sampling_blocks(hv: u8) -> Option<u8> {
+    let h = hv >> 4;
+    let v = hv & 0x0F;
+    if (1..=JPEG_MAX_SAMP_FACTOR).contains(&h) && (1..=JPEG_MAX_SAMP_FACTOR).contains(&v) {
+        Some(h * v)
+    } else {
+        None
+    }
+}
+
+pub(crate) struct JpegSofHeader {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) components: usize,
+}
+
+/// Parses and validates a JPEG SOF segment body (`&raw[j + 3..j + 1 + len]`, excluding
+/// marker and 2-byte length) per ITU-T T.81 Table B.2, enforcing non-zero dimensions,
+/// exact component-dependent length, sampling factors `1..=4`, valid quantization table
+/// selector (`0..=3`), and unique component IDs. When `comp_blocks` is provided, records
+/// `h * v` (`1..=16`) per component ID for interleaved SOS MCU-block checks.
+pub(crate) fn parse_jpeg_sof_body(
+    marker: u8,
+    body: &[u8],
+    mut comp_blocks: Option<&mut [u8; 256]>,
+) -> Option<JpegSofHeader> {
+    if body.len() < 9 {
+        return None;
+    }
+    let precision = body[0];
+    let height = u16::from_be_bytes([body[1], body[2]]) as u32;
+    let width = u16::from_be_bytes([body[3], body[4]]) as u32;
+    let nf = body[5] as usize;
+    if precision == 0
+        || (marker == 0xC0 && precision != 8)
+        || height == 0
+        || width == 0
+        || nf == 0
+        || body.len() != 6 + 3 * nf
+    {
+        return None;
+    }
+    let mut seen = [0u64; 4];
+    for c in 0..nf {
+        let off = 6 + 3 * c;
+        let cid = body[off];
+        let hv = body[off + 1];
+        let tq = body[off + 2];
+        let blocks = jpeg_sampling_blocks(hv)?;
+        if tq > 3 || !bitset_insert(&mut seen, cid) {
+            return None;
+        }
+        if let Some(table) = comp_blocks.as_deref_mut() {
+            table[cid as usize] = blocks;
+        }
+    }
+    Some(JpegSofHeader {
+        width,
+        height,
+        components: nf,
+    })
+}
+
+fn walk_jpeg_stream(
+    raw: &[u8],
+    require_sof0: bool,
+    mut out: Option<&mut Vec<u8>>,
+) -> bool {
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return false;
+    }
+    if let Some(buf) = out.as_deref_mut() {
+        buf.push(0xFF);
+        buf.push(0xD8);
+    }
+
+    let mut i = 2usize;
+    let mut sof_marker: Option<u8> = None;
+    let mut sof_components: usize = 0;
+    let mut sof_comp_blocks = [0u8; 256];
+    let mut seen_dqt = false;
+    let mut seen_sos = false;
+
+    while i < raw.len() {
+        if raw[i] != 0xFF {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < raw.len() && raw[j] == 0xFF {
+            j += 1;
+        }
+        if j >= raw.len() {
+            return false;
+        }
+        let marker = raw[j];
+        match marker {
+            0x00 | 0xD8 | 0xD0..=0xD7 => return false,
+            0xD9 => {
+                if sof_marker.is_none() || !seen_sos {
+                    return false;
+                }
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(0xFF);
+                    buf.push(0xD9);
+                    if buf.capacity() > buf.len() + 64 * 1024 {
+                        buf.shrink_to_fit();
+                    }
+                }
+                return true;
+            }
+            0x01 => {
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(0xFF);
+                    buf.push(marker);
+                }
+                i = j + 1;
+            }
+            0xDA => {
+                let Some(sof) = sof_marker else {
+                    return false;
+                };
+                if matches!(sof, 0xC0..=0xC2) && !seen_dqt {
+                    return false;
+                }
+                if j + 4 > raw.len() {
+                    return false;
+                }
+                let len = u16::from_be_bytes([raw[j + 1], raw[j + 2]]) as usize;
+                let ns = raw[j + 3] as usize;
+                if ns == 0
+                    || ns > 4
+                    || ns > sof_components
+                    || len != 6 + 2 * ns
+                    || j + 1 + len > raw.len()
+                {
+                    return false;
+                }
+                let mut scan_comp_ids = [0u64; 4];
+                let mut mcu_blocks: u16 = 0;
+                for c in 0..ns {
+                    let cs = raw[j + 4 + 2 * c];
+                    let comp_blocks = sof_comp_blocks[cs as usize];
+                    if comp_blocks == 0 || !bitset_insert(&mut scan_comp_ids, cs) {
+                        return false;
+                    }
+                    mcu_blocks += comp_blocks as u16;
+                }
+                if ns > 1 && mcu_blocks > JPEG_MAX_INTERLEAVED_MCU_BLOCKS {
+                    return false;
+                }
+                let scan_start = j + 1 + len;
+                let ss = raw[scan_start - 3];
+                let se = raw[scan_start - 2];
+                let ahal = raw[scan_start - 1];
+                if sof == 0xC0 {
+                    if ss != 0 || se != 63 || ahal != 0 {
+                        return false;
+                    }
+                } else if sof == 0xC2 && (ss > 63 || se > 63 || ss > se) {
+                    return false;
+                }
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(0xFF);
+                    buf.push(0xDA);
+                    buf.extend_from_slice(&raw[j + 1..scan_start]);
+                }
+
+                let mut pos = scan_start;
+                let mut has_scan_data = false;
+                let mut next_marker_pos = None;
+                while pos < raw.len() {
+                    if raw[pos] != 0xFF {
+                        has_scan_data = true;
+                        pos += 1;
+                        continue;
+                    }
+                    let mut k = pos + 1;
+                    while k < raw.len() && raw[k] == 0xFF {
+                        k += 1;
+                    }
+                    if k >= raw.len() {
+                        return false;
+                    }
+                    let m = raw[k];
+                    if m == 0x00 {
+                        has_scan_data = true;
+                        pos = k + 1;
+                        continue;
+                    }
+                    if (0xD0..=0xD7).contains(&m) {
+                        pos = k + 1;
+                        continue;
+                    }
+                    next_marker_pos = Some(pos);
+                    break;
+                }
+                let Some(end_pos) = next_marker_pos else {
+                    return false;
+                };
+                if !has_scan_data {
+                    return false;
+                }
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.extend_from_slice(&raw[scan_start..end_pos]);
+                }
+                seen_sos = true;
+                i = end_pos;
+            }
+            _ => {
+                if j + 3 > raw.len() {
+                    return false;
+                }
+                let len = u16::from_be_bytes([raw[j + 1], raw[j + 2]]) as usize;
+                if len < 2 || j + 1 + len > raw.len() {
+                    return false;
+                }
+                let seg_end = j + 1 + len;
+                if is_any_jpeg_sof_marker(marker) {
+                    if (require_sof0 && marker != 0xC0) || sof_marker.is_some() || seen_sos {
+                        return false;
+                    }
+                    let Some(sof) = parse_jpeg_sof_body(
+                        marker,
+                        &raw[j + 3..seg_end],
+                        Some(&mut sof_comp_blocks),
+                    ) else {
+                        return false;
+                    };
+                    sof_marker = Some(marker);
+                    sof_components = sof.components;
+                } else if marker == 0xDB {
+                    if len < 67 {
+                        return false;
+                    }
+                    seen_dqt = true;
+                } else if marker == 0xDD && len != 4 {
+                    return false;
+                }
+                if let Some(buf) = out
+                    .as_deref_mut()
+                    .filter(|_| !matches!(marker, 0xE1 | 0xED | 0xFE))
+                {
+                    buf.push(0xFF);
+                    buf.push(marker);
+                    buf.extend_from_slice(&raw[j + 1..seg_end]);
+                }
+                i = seg_end;
+            }
+        }
+    }
+    false
+}
+
+/// Validates that `raw` contains a structurally complete JPEG bitstream from SOI through
+/// SOF (SOF0-only when `require_sof0` is true) and SOS to EOI without allocating.
+pub(crate) fn is_complete_jpeg_stream(raw: &[u8], require_sof0: bool) -> bool {
+    walk_jpeg_stream(raw, require_sof0, None)
+}
+
+/// Strips EXIF/XMP (APP1 `0xE1`), IPTC/Photoshop (APP13 `0xED`), and comments (COM `0xFE`)
+/// from a JPEG bitstream without re-encoding pixels. Preserves SOI, APP0, APP2/ICC, APP14/Adobe,
+/// DQT, DHT, DRI, SOF, and all SOS scan payloads through EOI (`0xD9`).
+/// Returns `None` if the segment structure is malformed or truncated so callers can safely
+/// fall back to the standard decode/encode or raster pipeline.
+pub(crate) fn strip_jpeg_metadata(raw: &[u8], require_sof0: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    if walk_jpeg_stream(raw, require_sof0, Some(&mut out)) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{minimal_dpi_exif, normalize_exif};
@@ -518,5 +822,215 @@ mod tests {
         assert_eq!(crate::util::read32(&out, 50, true), Some(72));
         assert_eq!(crate::util::read32(&out, 58, true), Some(72));
         assert_eq!(crate::util::read16(&out, 42, true), Some(3));
+    }
+
+    #[test]
+    fn jpeg_stream_validation_rejects_malformed_sof_sos_ordering_and_empty_scans() {
+        use super::{is_complete_jpeg_stream, strip_jpeg_metadata};
+
+        // Exact synthetic stream with fill byte + bogus SOS length 00 02 + empty scan.
+        let bad_sos_len: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
+            0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9,
+        ];
+        assert!(!is_complete_jpeg_stream(bad_sos_len, true));
+        assert!(!is_complete_jpeg_stream(bad_sos_len, false));
+        assert!(strip_jpeg_metadata(bad_sos_len, true).is_none());
+        assert!(strip_jpeg_metadata(bad_sos_len, false).is_none());
+
+        // Minimal valid DQT segment (67 bytes: 2 len + 1 Pq/Tq + 64 table entries).
+        let mut dqt = vec![0xFF, 0xDB, 0x00, 0x43, 0x00];
+        dqt.extend_from_slice(&[16u8; 64]);
+        let valid_sof0_1c: &[u8] = &[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        ];
+        let valid_sos_1c: &[u8] = &[
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        ];
+
+        // 1. Valid DQT + SOF0 + SOS header, but EMPTY scan payload before EOI -> rejected.
+        let mut empty_scan = vec![0xFF, 0xD8];
+        empty_scan.extend_from_slice(&dqt);
+        empty_scan.extend_from_slice(valid_sof0_1c);
+        empty_scan.extend_from_slice(valid_sos_1c);
+        empty_scan.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(!is_complete_jpeg_stream(&empty_scan, true));
+        assert!(strip_jpeg_metadata(&empty_scan, false).is_none());
+
+        // 2. Valid DQT + SOF0 + SOS header, only RST0 marker and zero entropy data -> rejected.
+        let mut rst_only = vec![0xFF, 0xD8];
+        rst_only.extend_from_slice(&dqt);
+        rst_only.extend_from_slice(valid_sof0_1c);
+        rst_only.extend_from_slice(valid_sos_1c);
+        rst_only.extend_from_slice(&[0xFF, 0xD0, 0xFF, 0xD9]);
+        assert!(!is_complete_jpeg_stream(&rst_only, true));
+
+        // 3. SOS appearing BEFORE SOF0 -> rejected.
+        let mut sos_before_sof = vec![0xFF, 0xD8];
+        sos_before_sof.extend_from_slice(&dqt);
+        sos_before_sof.extend_from_slice(valid_sos_1c);
+        sos_before_sof.push(0x3F);
+        sos_before_sof.extend_from_slice(valid_sof0_1c);
+        sos_before_sof.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(!is_complete_jpeg_stream(&sos_before_sof, true));
+        assert!(!is_complete_jpeg_stream(&sos_before_sof, false));
+
+        // 4. SOF0 with wrong component-dependent length (len=12 for Nf=1 != 11) -> rejected.
+        let mut bad_sof_len = vec![0xFF, 0xD8];
+        bad_sof_len.extend_from_slice(&dqt);
+        bad_sof_len.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0C, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0x00,
+        ]);
+        bad_sof_len.extend_from_slice(valid_sos_1c);
+        bad_sof_len.extend_from_slice(&[0x3F, 0xFF, 0xD9]);
+        assert!(!is_complete_jpeg_stream(&bad_sof_len, true));
+        assert!(!is_complete_jpeg_stream(&bad_sof_len, false));
+
+        // 5. SOS referencing component ID not defined in SOF0 -> rejected.
+        let mut bad_sos_cid = vec![0xFF, 0xD8];
+        bad_sos_cid.extend_from_slice(&dqt);
+        bad_sos_cid.extend_from_slice(valid_sof0_1c);
+        bad_sos_cid.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x02, 0x00, 0x00, 0x3F, 0x00, 0x3F, 0xFF, 0xD9,
+        ]);
+        assert!(!is_complete_jpeg_stream(&bad_sos_cid, true));
+
+        // 6. Missing DQT before SOF0 SOS -> rejected.
+        let mut no_dqt = vec![0xFF, 0xD8];
+        no_dqt.extend_from_slice(valid_sof0_1c);
+        no_dqt.extend_from_slice(valid_sos_1c);
+        no_dqt.extend_from_slice(&[0x3F, 0xFF, 0xD9]);
+        assert!(!is_complete_jpeg_stream(&no_dqt, true));
+
+        // 7. Valid real baseline JPEG (with an inserted 0xFF fill byte before SOF0) -> accepted.
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(12, 10, |x, y| {
+            image::Rgb([(x * 19) as u8, (y * 21) as u8, 80])
+        }));
+        let mut base = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut base), image::ImageFormat::Jpeg)
+            .unwrap();
+        let sof_pos = base.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        let mut with_fill = Vec::with_capacity(base.len() + 1);
+        with_fill.extend_from_slice(&base[..sof_pos]);
+        with_fill.push(0xFF);
+        with_fill.extend_from_slice(&base[sof_pos..]);
+        assert!(is_complete_jpeg_stream(&with_fill, true));
+        assert!(strip_jpeg_metadata(&with_fill, true).is_some());
+
+        // 8. Valid real multi-scan progressive JPEG (SOF2) -> rejected for require_sof0=true,
+        // accepted for require_sof0=false.
+        let mut pcfg = crate::config_default();
+        pcfg.format = crate::ImageFormat::Jpeg;
+        pcfg.progressive = true;
+        let prog = crate::encode::encode_to_vec(&img, &pcfg, None, None).unwrap();
+        assert!(!is_complete_jpeg_stream(&prog, true));
+        assert!(is_complete_jpeg_stream(&prog, false));
+        assert!(strip_jpeg_metadata(&prog, false).is_some());
+    }
+
+    #[test]
+    fn jpeg_stream_validation_enforces_sampling_factors_and_interleaved_mcu_limit() {
+        use super::{is_complete_jpeg_stream, strip_jpeg_metadata};
+
+        // 16x16 baseline JPEG (SOF0 sampling bytes 0x11, 0x11, 0x11; interleaved 3-comp SOS).
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 16, |x, y| {
+            image::Rgb([(x * 15) as u8, (y * 15) as u8, 120])
+        }));
+        let mut base = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut base), image::ImageFormat::Jpeg)
+            .unwrap();
+        let sof_pos = base
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("baseline SOF0");
+        // Insert legal 0xFF fill byte immediately before SOF0.
+        let mut fill_base = Vec::with_capacity(base.len() + 1);
+        fill_base.extend_from_slice(&base[..sof_pos]);
+        fill_base.push(0xFF);
+        fill_base.extend_from_slice(&base[sof_pos..]);
+        // In fill_base, SOF0 marker byte 0xC0 is at sof_pos + 2; first component sampling byte is +10.
+        let samp_idx = sof_pos + 2 + 10;
+        assert_eq!(fill_base[samp_idx], 0x11, "expected first component sampling byte 0x11");
+        assert!(is_complete_jpeg_stream(&fill_base, true));
+        assert!(strip_jpeg_metadata(&fill_base, true).is_some());
+
+        // Sampling factor > 4 (0x51, 0x15) or 0 (0x02, 0x20) must be rejected everywhere.
+        for bad_hv in [0x51u8, 0x15, 0x02, 0x20] {
+            let mut mutated = fill_base.clone();
+            mutated[samp_idx] = bad_hv;
+            assert!(
+                !is_complete_jpeg_stream(&mutated, true),
+                "SOF0 sampling byte 0x{bad_hv:02X} must be rejected (require_sof0=true)"
+            );
+            assert!(
+                !is_complete_jpeg_stream(&mutated, false),
+                "SOF0 sampling byte 0x{bad_hv:02X} must be rejected (require_sof0=false)"
+            );
+            assert!(strip_jpeg_metadata(&mutated, true).is_none());
+            assert!(strip_jpeg_metadata(&mutated, false).is_none());
+        }
+
+        // 0x33 + 0x11 + 0x11 = 11 blocks in an interleaved 3-component scan (> 10 max) -> rejected.
+        let mut bad_mcu = fill_base.clone();
+        bad_mcu[samp_idx] = 0x33;
+        assert!(!is_complete_jpeg_stream(&bad_mcu, true));
+        assert!(!is_complete_jpeg_stream(&bad_mcu, false));
+        assert!(strip_jpeg_metadata(&bad_mcu, true).is_none());
+        assert!(strip_jpeg_metadata(&bad_mcu, false).is_none());
+
+        // 0x42 + 0x11 + 0x11 = 10 blocks in an interleaved 3-component scan (exact ITU-T T.81 max) -> accepted.
+        let mut max_mcu = fill_base.clone();
+        max_mcu[samp_idx] = 0x42;
+        assert!(is_complete_jpeg_stream(&max_mcu, true));
+        assert!(strip_jpeg_metadata(&max_mcu, true).is_some());
+
+        // Valid noninterleaved 3-scan baseline stream with 3x3 + 1x1 + 1x1 (each SOS has Ns=1 -> 1 block/MCU).
+        let mut dqt = vec![0xFF, 0xDB, 0x00, 0x43, 0x00];
+        dqt.extend_from_slice(&[16u8; 64]);
+        let mut noninterleaved = vec![0xFF, 0xD8];
+        noninterleaved.extend_from_slice(&dqt);
+        noninterleaved.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03,
+            0x01, 0x33, 0x00,
+            0x02, 0x11, 0x00,
+            0x03, 0x11, 0x00,
+        ]);
+        for cid in [1u8, 2, 3] {
+            noninterleaved.extend_from_slice(&[
+                0xFF, 0xDA, 0x00, 0x08, 0x01, cid, 0x00, 0x00, 0x3F, 0x00, 0x7F,
+            ]);
+        }
+        noninterleaved.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(is_complete_jpeg_stream(&noninterleaved, true));
+        assert!(is_complete_jpeg_stream(&noninterleaved, false));
+        assert!(strip_jpeg_metadata(&noninterleaved, true).is_some());
+
+        // Valid noninterleaved 1-component scan with 4x4 (0x44, 16 blocks if interleaved, legal for Ns=1).
+        let mut noninterleaved_4x4 = vec![0xFF, 0xD8];
+        noninterleaved_4x4.extend_from_slice(&dqt);
+        noninterleaved_4x4.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x44, 0x00,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7F,
+            0xFF, 0xD9,
+        ]);
+        assert!(is_complete_jpeg_stream(&noninterleaved_4x4, true));
+        assert!(strip_jpeg_metadata(&noninterleaved_4x4, false).is_some());
+
+        // Progressive SOF2 with valid interleaved DC scan -> accepted for require_sof0=false;
+        // mutating its first component sampling byte to 0x33 (11 blocks in DC scan) -> rejected.
+        let mut pcfg = crate::config_default();
+        pcfg.format = crate::ImageFormat::Jpeg;
+        pcfg.progressive = true;
+        let prog = crate::encode::encode_to_vec(&img, &pcfg, None, None).unwrap();
+        let sof2_pos = prog
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC2])
+            .expect("progressive SOF2");
+        assert!(is_complete_jpeg_stream(&prog, false));
+        let mut prog_bad_mcu = prog.clone();
+        assert_eq!(prog_bad_mcu[sof2_pos + 11], 0x22);
+        prog_bad_mcu[sof2_pos + 11] = 0x33;
+        assert!(!is_complete_jpeg_stream(&prog_bad_mcu, false));
+        assert!(strip_jpeg_metadata(&prog_bad_mcu, false).is_none());
     }
 }

@@ -366,7 +366,7 @@ use unicode_width::UnicodeWidthStr;
 use indicatif::{ProgressBar, ProgressStyle};
 use encode::{encode_to_vec, set_avif_threads};
 use decode::{
-    decode_image, is_heif, is_raw_bytes, looks_like_svg, mem_budget, parse_svg,
+    decode_image, is_avif, is_heif, is_raw_bytes, looks_like_svg, mem_budget, parse_svg,
     probe_dims, raster_need, JxlPrepared, MemBudget, MemPermit, PermitUpgrade,
 };
 use rename::try_apply_single;
@@ -4985,7 +4985,13 @@ fn preflight_with_orient(
 }
 
 fn preflight(raw: &[u8], config: &Config, is_svg: bool, native: (u32, u32)) -> Preflight {
-    let orient = if is_svg { None } else { exif_orientation(raw) };
+    // HEIF (libheif) and AVIF (decode_avif) apply container/EXIF orientation during decode and
+    // already report oriented probe dimensions, so preflight must not swap axes a second time.
+    let orient = if is_svg || is_heif(raw) || is_avif(raw) {
+        None
+    } else {
+        exif_orientation(raw)
+    };
     preflight_with_orient(is_jpeg_bytes(raw), config, is_svg, native, orient)
 }
 
@@ -5129,7 +5135,7 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
         (1, 16)
     } else if (raw.len() >= 8 && &raw[4..8] == b"JXL ") || raw.starts_with(&[0xFF, 0x0A]) {
         (8, 256)
-    } else if is_heif(raw) || (raw.len() >= 12 && (&raw[4..12] == b"ftypavif" || &raw[4..12] == b"ftypavis")) {
+    } else if is_heif(raw) || is_avif(raw) {
         (4, 128)
     } else if is_raw_bytes(raw) {
         (6, 128)
@@ -5368,52 +5374,6 @@ fn jpeg_sof_info(raw: &[u8]) -> Option<(u32, u32, bool)> {
         return None;
     }
     let mut i = 2usize;
-    while i + 4 <= raw.len() {
-        if raw[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let marker = raw[i + 1];
-        match marker {
-            0xC0 => {
-                if i + 10 > raw.len() { return None; }
-                let precision = raw[i + 4];
-                let height = ((raw[i + 5] as u32) << 8) | raw[i + 6] as u32;
-                let width = ((raw[i + 7] as u32) << 8) | raw[i + 8] as u32;
-                let components = raw[i + 9];
-                if precision != 8 || (components != 1 && components != 3) {
-                    return None;
-                }
-                return Some((width, height, components == 1));
-            }
-            0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF => return None,
-            0x01 | 0xD0..=0xD9 => i += 2,
-            _ => {
-                let len = ((raw[i + 2] as usize) << 8) | raw[i + 3] as usize;
-                i += 2 + len;
-            }
-        }
-    }
-    None
-}
-
-/// Strips EXIF/XMP (APP1 `0xE1`), IPTC/Photoshop (APP13 `0xED`), and comments (COM `0xFE`)
-/// from a JPEG bitstream without re-encoding pixels. Preserves SOI, APP0, APP2/ICC, APP14/Adobe,
-/// DQT, DHT, DRI, SOF0, and everything from SOS (`0xDA`) through EOI (`0xD9`).
-/// Returns `None` if the segment structure is malformed or truncated so the caller can safely
-/// fall back to the standard decode/encode pipeline.
-fn strip_jpeg_metadata(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    out.push(0xFF);
-    out.push(0xD8);
-
-    let mut i = 2usize;
-    let mut seen_sof0 = false;
-    let mut seen_sos = false;
-
     while i < raw.len() {
         if raw[i] != 0xFF {
             return None;
@@ -5427,24 +5387,7 @@ fn strip_jpeg_metadata(raw: &[u8]) -> Option<Vec<u8>> {
         }
         let marker = raw[j];
         match marker {
-            0x00 => return None,
-            0xD9 => {
-                if !seen_sof0 || !seen_sos {
-                    return None;
-                }
-                out.push(0xFF);
-                out.push(0xD9);
-                if out.capacity() > out.len() + 64 * 1024 {
-                    out.shrink_to_fit();
-                }
-                return Some(out);
-            }
-            0xD8 | 0x01 | 0xD0..=0xD7 => {
-                out.push(0xFF);
-                out.push(marker);
-                i = j + 1;
-            }
-            0xDA => {
+            0xC0 => {
                 if j + 3 > raw.len() {
                     return None;
                 }
@@ -5452,38 +5395,19 @@ fn strip_jpeg_metadata(raw: &[u8]) -> Option<Vec<u8>> {
                 if len < 2 || j + 1 + len > raw.len() {
                     return None;
                 }
-                let scan_start = j + 1 + len;
-                out.push(0xFF);
-                out.push(0xDA);
-                out.extend_from_slice(&raw[j + 1..scan_start]);
-
-                let mut pos = scan_start;
-                let mut next_marker_pos = None;
-                while pos < raw.len() {
-                    if raw[pos] != 0xFF {
-                        pos += 1;
-                        continue;
-                    }
-                    let mut k = pos + 1;
-                    while k < raw.len() && raw[k] == 0xFF {
-                        k += 1;
-                    }
-                    if k >= raw.len() {
-                        return None;
-                    }
-                    let m = raw[k];
-                    if m == 0x00 || (0xD0..=0xD7).contains(&m) {
-                        pos = k + 1;
-                        continue;
-                    }
-                    next_marker_pos = Some(pos);
-                    break;
+                let sof = crate::metadata::parse_jpeg_sof_body(
+                    0xC0,
+                    &raw[j + 3..j + 1 + len],
+                    None,
+                )?;
+                if sof.components != 1 && sof.components != 3 {
+                    return None;
                 }
-                let end_pos = next_marker_pos?;
-                out.extend_from_slice(&raw[scan_start..end_pos]);
-                seen_sos = true;
-                i = end_pos;
+                return Some((sof.width, sof.height, sof.components == 1));
             }
+            0x00 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE
+            | 0xCF | 0xD0..=0xD9 | 0xDA => return None,
+            0x01 => i = j + 1,
             _ => {
                 if j + 3 > raw.len() {
                     return None;
@@ -5492,20 +5416,15 @@ fn strip_jpeg_metadata(raw: &[u8]) -> Option<Vec<u8>> {
                 if len < 2 || j + 1 + len > raw.len() {
                     return None;
                 }
-                let seg_end = j + 1 + len;
-                if marker == 0xC0 {
-                    seen_sof0 = true;
-                }
-                if !matches!(marker, 0xE1 | 0xED | 0xFE) {
-                    out.push(0xFF);
-                    out.push(marker);
-                    out.extend_from_slice(&raw[j + 1..seg_end]);
-                }
-                i = seg_end;
+                i = j + 1 + len;
             }
         }
     }
     None
+}
+
+fn strip_jpeg_metadata(raw: &[u8]) -> Option<Vec<u8>> {
+    crate::metadata::strip_jpeg_metadata(raw, true)
 }
 
 fn passthrough_jpeg_pdf(raw: &[u8], config: &Config) -> Option<crate::pdf::PdfPage> {
@@ -5520,6 +5439,9 @@ fn passthrough_jpeg_pdf(raw: &[u8], config: &Config) -> Option<crate::pdf::PdfPa
     }
     let (width, height, gray) = jpeg_sof_info(raw)?;
     let data = if config.keep_exif {
+        if !crate::metadata::is_complete_jpeg_stream(raw, true) {
+            return None;
+        }
         raw.to_vec()
     } else {
         strip_jpeg_metadata(raw)?
@@ -5869,7 +5791,7 @@ fn run_pipeline(
     let t_decode = std::time::Instant::now();
     let decoded = smart_decode(raw, config, path, svg, svg_render, &pf, jxl)?;
     let decode_secs = t_decode.elapsed();
-    let orient = !is_svg && !is_heif(raw);
+    let orient = !is_svg && !is_heif(raw) && !is_avif(raw);
     let raw_orient = if orient { exif_orientation(raw) } else { None };
 
     let actual = (decoded.img.width(), decoded.img.height());
@@ -6051,7 +5973,7 @@ fn run_pipeline_owned_with_evict(
         let jxl = JxlPrepared::prepare(raw_ref);
         let decoded = smart_decode(raw_ref, config, Some(path), svg.as_ref(), svg_render, &pf, jxl)?;
         let is_svg_now = svg.is_some();
-        let orient = !is_svg_now && !is_heif(raw_ref);
+        let orient = !is_svg_now && !is_heif(raw_ref) && !is_avif(raw_ref);
         let raw_orient = if orient { exif_orientation(raw_ref) } else { None };
         let was_jpeg = is_jpeg_bytes(raw_ref);
         (decoded, orient, raw_orient, was_jpeg, is_svg_now)
@@ -15136,4 +15058,619 @@ mod sprint_b_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod audit2_regressions {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sm_audit2_{}_{}_{}",
+            tag,
+            std::process::id(),
+            fastrand::u32(..)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for c in bytes.chunks(3) {
+            let b0 = c[0] as u32;
+            let b1 = if c.len() > 1 { c[1] as u32 } else { 0 };
+            let b2 = if c.len() > 2 { c[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            s.push(T[((n >> 18) & 63) as usize] as char);
+            s.push(T[((n >> 12) & 63) as usize] as char);
+            s.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+            s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        }
+        s
+    }
+
+    fn make_exif_with_make_and_orient(make: &[u8], orient: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Make (0x010F) at offset 38
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes());
+        // Orientation (0x0112)
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orient.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        // Next IFD
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(make);
+        tiff
+    }
+
+    #[test]
+    fn passthrough_jpeg_pdf_rejects_truncated_stream_with_keep_exif_and_in_merge() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(24, 16, |x, y| {
+            image::Rgb([(x * 9) as u8, (y * 11) as u8, 70])
+        }));
+        let mut base = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut base), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(jpeg_sof_info(&base), Some((24, 16, false)));
+
+        // Inject valid EXIF (Orientation=1) so keep_exif path is genuinely exercised.
+        let exif = make_exif_with_make_and_orient(b"KEEPME\0", 1);
+        let mut complete = Vec::with_capacity(base.len() + 10 + exif.len());
+        complete.extend_from_slice(&base[..2]);
+        let app1_len = (2 + 6 + exif.len()) as u16;
+        complete.extend_from_slice(&[0xFF, 0xE1]);
+        complete.extend_from_slice(&app1_len.to_be_bytes());
+        complete.extend_from_slice(b"Exif\0\0");
+        complete.extend_from_slice(&exif);
+        complete.extend_from_slice(&base[2..]);
+
+        // Truncate right after SOF0 (readable baseline header, missing SOS/EOI) and mid-scan (missing EOI).
+        let sos_pos = complete
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("SOS marker");
+        let trunc_before_sos = &complete[..sos_pos];
+        let trunc_mid_scan = &complete[..complete.len() - 6];
+        assert!(jpeg_sof_info(trunc_before_sos).is_some());
+        assert!(jpeg_sof_info(trunc_mid_scan).is_some());
+
+        // Malformed synthetic JPEG: fill byte before SOF0 + bogus SOS length 00 02 + empty scan.
+        let bad_sos_stream: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
+            0x11, 0x00, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9,
+        ];
+        // Valid DQT + valid SOF0 + valid SOS header, but zero entropy-coded scan bytes before EOI.
+        let mut empty_scan_stream = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        empty_scan_stream.extend_from_slice(&[16u8; 64]);
+        empty_scan_stream.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+            0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xD9,
+        ]);
+
+        // Valid baseline JPEG with a legal 0xFF fill byte before SOF0 must still pass through.
+        let sof_pos = complete.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        let mut complete_with_fill = Vec::with_capacity(complete.len() + 1);
+        complete_with_fill.extend_from_slice(&complete[..sof_pos]);
+        complete_with_fill.push(0xFF);
+        complete_with_fill.extend_from_slice(&complete[sof_pos..]);
+
+        for (lossless, quality) in [(true, 85), (false, 100)] {
+            for keep_exif in [false, true] {
+                let mut cfg = config_default();
+                cfg.merge = true;
+                cfg.format = ImageFormat::Pdf;
+                cfg.lossless = lossless;
+                cfg.quality = quality;
+                cfg.keep_exif = keep_exif;
+
+                assert!(
+                    passthrough_jpeg_pdf(&complete, &cfg).is_some(),
+                    "complete upright baseline JPEG must pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(&complete_with_fill, &cfg).is_some(),
+                    "valid JPEG with 0xFF fill byte before SOF0 must pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(trunc_before_sos, &cfg).is_none(),
+                    "JPEG truncated before SOS must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(trunc_mid_scan, &cfg).is_none(),
+                    "JPEG truncated mid-scan must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(bad_sos_stream, &cfg).is_none(),
+                    "malformed SOS length 00 02 must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(&empty_scan_stream, &cfg).is_none(),
+                    "empty entropy scan must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+            }
+        }
+
+        // Genuine multi-input merge path (`merge_groups_to_pdfs`) with valid + truncated + malformed
+        // JPEGs under `--merge --lossless --exif` and `--merge --quality 100 --exif`:
+        // valid pages merge via DCT passthrough while invalid inputs fail cleanly instead of
+        // embedding corrupt DCT streams into the PDF.
+        let dir = temp_dir("trunc_merge");
+        let in_dir = dir.join("album");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let p_ok1 = in_dir.join("01_ok.jpg");
+        let p_trunc = in_dir.join("02_trunc.jpg");
+        let p_bad_sos = in_dir.join("03_bad_sos.jpg");
+        let p_empty_scan = in_dir.join("04_empty_scan.jpg");
+        let p_ok2 = in_dir.join("05_ok2.jpg");
+        fs::write(&p_ok1, &complete).unwrap();
+        fs::write(&p_trunc, trunc_before_sos).unwrap();
+        fs::write(&p_bad_sos, bad_sos_stream).unwrap();
+        fs::write(&p_empty_scan, &empty_scan_stream).unwrap();
+        fs::write(&p_ok2, &complete_with_fill).unwrap();
+
+        let entries: Vec<InputEntry> = [p_ok1, p_trunc, p_bad_sos, p_empty_scan, p_ok2]
+            .into_iter()
+            .map(|file| InputEntry {
+                file,
+                root: in_dir.clone(),
+                direct_file: false,
+            })
+            .collect();
+
+        for (tag, lossless, quality) in [("lossless", true, 85), ("q100", false, 100)] {
+            let mut cfg = config_default();
+            cfg.merge = true;
+            cfg.format = ImageFormat::Pdf;
+            cfg.lossless = lossless;
+            cfg.quality = quality;
+            cfg.keep_exif = true;
+
+            let out_file = out_dir.join(format!("merged_{tag}.pdf"));
+            let planned = vec![PlannedMergeGroup {
+                out_file: out_file.clone(),
+                out_name: format!("merged_{tag}.pdf"),
+                ordered: entries.iter().collect(),
+            }];
+            let progress = AtomicUsize::new(0);
+            let stat_in = AtomicU64::new(0);
+            let stat_out = AtomicU64::new(0);
+            let mut error_list = Vec::new();
+
+            let had_err = merge_groups_to_pdfs(
+                &planned,
+                &cfg,
+                &None,
+                &progress,
+                &stat_in,
+                &stat_out,
+                entries.len(),
+                &mut error_list,
+            );
+            assert!(had_err, "malformed inputs in merge ({tag}) must report errors");
+            assert_eq!(progress.load(Ordering::Relaxed), 5);
+            assert_eq!(
+                error_list.len(),
+                3,
+                "expected exactly 3 invalid JPEG errors in merge ({tag}), got {error_list:?}"
+            );
+            let pdf_bytes = fs::read(&out_file).expect("merged PDF must exist for valid pages");
+            assert!(pdf_bytes.starts_with(b"%PDF-"));
+            assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+            let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+            assert!(
+                pdf_text.contains("/Count 2"),
+                "merged PDF ({tag}) must contain only the 2 valid pages"
+            );
+            assert!(
+                pdf_text.contains("/DCTDecode"),
+                "valid upright JPEGs in merge ({tag}) must retain fast /DCTDecode passthrough"
+            );
+            assert!(
+                pdf_bytes.windows(b"KEEPME\0".len()).any(|w| w == b"KEEPME\0"),
+                "valid passed-through pages with --exif ({tag}) must retain EXIF"
+            );
+            assert!(
+                !pdf_bytes.windows(bad_sos_stream.len()).any(|w| w == bad_sos_stream),
+                "malformed SOS stream must never be embedded in merged PDF ({tag})"
+            );
+        }
+
+        // Zero-height SOF0 and wrong SOF0 component-dependent length must be rejected by jpeg_sof_info.
+        let mut zero_h = base.clone();
+        let sof0 = zero_h.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        zero_h[sof0 + 5] = 0;
+        zero_h[sof0 + 6] = 0;
+        assert!(jpeg_sof_info(&zero_h).is_none());
+
+        let mut bad_sof_len = base.clone();
+        bad_sof_len[sof0 + 3] = 16; // Nf=3 requires 17, not 16
+        assert!(jpeg_sof_info(&bad_sof_len).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passthrough_jpeg_pdf_and_merge_reject_invalid_sampling_factors_and_oversized_mcu() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 16, |x, y| {
+            image::Rgb([(x * 15) as u8, (y * 15) as u8, 90])
+        }));
+        let mut raw_base = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut raw_base), image::ImageFormat::Jpeg)
+            .unwrap();
+        let exif = make_exif_with_make_and_orient(b"SAMP_OK\0", 1);
+        let mut valid_base = Vec::with_capacity(raw_base.len() + 10 + exif.len());
+        valid_base.extend_from_slice(&raw_base[..2]);
+        let app1_len = (2 + 6 + exif.len()) as u16;
+        valid_base.extend_from_slice(&[0xFF, 0xE1]);
+        valid_base.extend_from_slice(&app1_len.to_be_bytes());
+        valid_base.extend_from_slice(b"Exif\0\0");
+        valid_base.extend_from_slice(&exif);
+        valid_base.extend_from_slice(&raw_base[2..]);
+        let sof0 = valid_base
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("baseline SOF0");
+        // Insert 0xFF fill byte immediately before SOF0 (mirrors the Reviewer reproduction).
+        let mut valid_with_fill = Vec::with_capacity(valid_base.len() + 1);
+        valid_with_fill.extend_from_slice(&valid_base[..sof0]);
+        valid_with_fill.push(0xFF);
+        valid_with_fill.extend_from_slice(&valid_base[sof0..]);
+        let samp_idx = sof0 + 2 + 10;
+        assert_eq!(valid_with_fill[samp_idx], 0x11, "expected baseline first component sampling byte 0x11");
+
+        let mut bad_51 = valid_with_fill.clone();
+        bad_51[samp_idx] = 0x51; // H=5 > 4
+        let mut bad_15 = valid_with_fill.clone();
+        bad_15[samp_idx] = 0x15; // V=5 > 4
+        let mut bad_33 = valid_with_fill.clone();
+        bad_33[samp_idx] = 0x33; // 3*3 + 1*1 + 1*1 = 11 blocks in interleaved scan (> 10)
+
+        assert!(jpeg_sof_info(&valid_with_fill).is_some());
+        assert!(jpeg_sof_info(&bad_51).is_none());
+        assert!(jpeg_sof_info(&bad_15).is_none());
+        // 0x33 is legal in SOF0 for noninterleaved scans, so rejection happens at interleaved SOS.
+        assert!(jpeg_sof_info(&bad_33).is_some());
+
+        // Valid noninterleaved 3-scan baseline stream with 0x33/0x11/0x11 must remain accepted.
+        let mut dqt = vec![0xFF, 0xDB, 0x00, 0x43, 0x00];
+        dqt.extend_from_slice(&[16u8; 64]);
+        let mut valid_noninterleaved = vec![0xFF, 0xD8];
+        valid_noninterleaved.extend_from_slice(&dqt);
+        valid_noninterleaved.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03,
+            0x01, 0x33, 0x00,
+            0x02, 0x11, 0x00,
+            0x03, 0x11, 0x00,
+        ]);
+        for cid in [1u8, 2, 3] {
+            valid_noninterleaved.extend_from_slice(&[
+                0xFF, 0xDA, 0x00, 0x08, 0x01, cid, 0x00, 0x00, 0x3F, 0x00, 0x7F,
+            ]);
+        }
+        valid_noninterleaved.extend_from_slice(&[0xFF, 0xD9]);
+
+        for (lossless, quality) in [(true, 85), (false, 100)] {
+            for keep_exif in [false, true] {
+                let mut cfg = config_default();
+                cfg.merge = true;
+                cfg.format = ImageFormat::Pdf;
+                cfg.lossless = lossless;
+                cfg.quality = quality;
+                cfg.keep_exif = keep_exif;
+
+                assert!(passthrough_jpeg_pdf(&valid_with_fill, &cfg).is_some());
+                assert!(passthrough_jpeg_pdf(&valid_noninterleaved, &cfg).is_some());
+                assert!(
+                    passthrough_jpeg_pdf(&bad_51, &cfg).is_none(),
+                    "0x51 sampling factor must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(&bad_15, &cfg).is_none(),
+                    "0x15 sampling factor must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+                assert!(
+                    passthrough_jpeg_pdf(&bad_33, &cfg).is_none(),
+                    "0x33 interleaved 11-block MCU must not pass through (lossless={lossless} keep_exif={keep_exif})"
+                );
+            }
+        }
+
+        // Genuine multi-input merge with 2 valid + 3 invalid sampling/MCU JPEGs under
+        // --merge --lossless --exif and --merge --quality 100 --exif.
+        let dir = temp_dir("sampling_merge");
+        let in_dir = dir.join("album");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let p_ok1 = in_dir.join("01_ok.jpg");
+        let p_51 = in_dir.join("02_bad_51.jpg");
+        let p_15 = in_dir.join("03_bad_15.jpg");
+        let p_33 = in_dir.join("04_bad_33.jpg");
+        let p_ok2 = in_dir.join("05_ok_fill.jpg");
+        fs::write(&p_ok1, &valid_base).unwrap();
+        fs::write(&p_51, &bad_51).unwrap();
+        fs::write(&p_15, &bad_15).unwrap();
+        fs::write(&p_33, &bad_33).unwrap();
+        fs::write(&p_ok2, &valid_with_fill).unwrap();
+
+        let entries: Vec<InputEntry> = [p_ok1, p_51, p_15, p_33, p_ok2]
+            .into_iter()
+            .map(|file| InputEntry {
+                file,
+                root: in_dir.clone(),
+                direct_file: false,
+            })
+            .collect();
+
+        for (tag, lossless, quality) in [("lossless", true, 85), ("q100", false, 100)] {
+            let mut cfg = config_default();
+            cfg.merge = true;
+            cfg.format = ImageFormat::Pdf;
+            cfg.lossless = lossless;
+            cfg.quality = quality;
+            cfg.keep_exif = true;
+
+            let out_file = out_dir.join(format!("merged_{tag}.pdf"));
+            let planned = vec![PlannedMergeGroup {
+                out_file: out_file.clone(),
+                out_name: format!("merged_{tag}.pdf"),
+                ordered: entries.iter().collect(),
+            }];
+            let progress = AtomicUsize::new(0);
+            let stat_in = AtomicU64::new(0);
+            let stat_out = AtomicU64::new(0);
+            let mut error_list = Vec::new();
+
+            let had_err = merge_groups_to_pdfs(
+                &planned,
+                &cfg,
+                &None,
+                &progress,
+                &stat_in,
+                &stat_out,
+                entries.len(),
+                &mut error_list,
+            );
+            assert!(had_err, "invalid sampling/MCU inputs ({tag}) must report errors");
+            assert_eq!(progress.load(Ordering::Relaxed), 5);
+            assert_eq!(
+                error_list.len(),
+                3,
+                "expected exactly 3 invalid sampling/MCU errors ({tag}), got {error_list:?}"
+            );
+            let pdf_bytes = fs::read(&out_file).expect("merged PDF must exist for valid pages");
+            assert!(pdf_bytes.starts_with(b"%PDF-"));
+            assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+            let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+            assert!(pdf_text.contains("/Count 2"));
+            assert!(pdf_text.contains("/DCTDecode"));
+            assert!(pdf_bytes.windows(b"SAMP_OK\0".len()).any(|w| w == b"SAMP_OK\0"));
+            assert!(!pdf_bytes.windows(bad_51.len()).any(|w| w == bad_51.as_slice()));
+            assert!(!pdf_bytes.windows(bad_15.len()).any(|w| w == bad_15.as_slice()));
+            assert!(!pdf_bytes.windows(bad_33.len()).any(|w| w == bad_33.as_slice()));
+        }
+
+        // SVG embedded JPEG with invalid sampling factors / oversized interleaved MCU must not
+        // pass through as /DCTDecode in vector PDF (falls back to raster / returns None).
+        // Use valid_base (no extra fill byte) so usvg retains the ImageKind::JPEG node and
+        // hands it to svg_pdf::emit_image -> metadata::strip_jpeg_metadata(..., false).
+        let svg_ok = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image width="16" height="16" href="data:image/jpeg;base64,{}"/></svg>"#,
+            base64_encode(&valid_base)
+        );
+        let parsed_ok = crate::decode::parse_svg(svg_ok.as_bytes(), None).expect("valid SVG parses");
+        let vpage_ok = crate::svg_pdf::build_vector_page(&parsed_ok.tree, 16, 16, false)
+            .expect("valid embedded JPEG must emit vector page");
+        assert_eq!(vpage_ok.images.len(), 1);
+        assert!(vpage_ok.images[0].dct);
+
+        let base_samp_idx = sof0 + 1 + 10;
+        assert_eq!(valid_base[base_samp_idx], 0x11);
+        for bad_hv in [0x51u8, 0x15, 0x33] {
+            let mut bad_svg_jpg = valid_base.clone();
+            bad_svg_jpg[base_samp_idx] = bad_hv;
+            let b64 = base64_encode(&bad_svg_jpg);
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image width="16" height="16" href="data:image/jpeg;base64,{b64}"/></svg>"#
+            );
+            let parsed = crate::decode::parse_svg(svg.as_bytes(), None).expect("SVG parses");
+            assert!(
+                parsed.tree.root().has_children(),
+                "usvg must retain the embedded JPEG node so svg_pdf::emit_image is exercised (0x{bad_hv:02X})"
+            );
+            assert!(
+                crate::svg_pdf::build_vector_page(&parsed.tree, 16, 16, false).is_none(),
+                "SVG with invalid embedded JPEG sampling/MCU 0x{bad_hv:02X} must reject vector DCT passthrough"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_embedded_jpeg_exif_is_stripped_across_single_staged_and_merge_paths() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            12,
+            image::Rgb([40, 120, 200]),
+        ));
+        let sentinel = b"SECRET_SVG_EXIF_SENTINEL\0";
+        let tiff = make_exif_with_make_and_orient(sentinel, 1);
+        let mut jcfg = config_default();
+        jcfg.format = ImageFormat::Jpeg;
+        jcfg.keep_exif = true;
+        let emb_jpg = encode_to_vec(&img, &jcfg, None, Some(&tiff)).unwrap();
+        assert!(emb_jpg.windows(sentinel.len()).any(|w| w == sentinel));
+
+        let b64 = base64_encode(&emb_jpg);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><image width="16" height="12" href="data:image/jpeg;base64,{b64}"/></svg>"#
+        );
+
+        let dir = temp_dir("svg_exif_strip");
+        let svg_path = dir.join("embedded.svg");
+        fs::write(&svg_path, svg.as_bytes()).unwrap();
+
+        // 1. Single-file process_image (both default and --exif)
+        for keep_exif in [false, true] {
+            let mut cfg = config_default();
+            cfg.format = ImageFormat::Pdf;
+            cfg.keep_exif = keep_exif;
+            let out_pdf = dir.join(format!("single_{keep_exif}.pdf"));
+            let (published, _) = process_image(&svg_path, &cfg, &out_pdf, None).unwrap();
+            let pdf_bytes = fs::read(&published).unwrap();
+            assert!(
+                String::from_utf8_lossy(&pdf_bytes).contains("/DCTDecode"),
+                "vector SVG with embedded JPEG must keep /DCTDecode"
+            );
+            assert!(
+                !pdf_bytes.windows(sentinel.len()).any(|w| w == sentinel),
+                "single vector PDF must strip embedded JPEG EXIF (keep_exif={keep_exif})"
+            );
+        }
+
+        // 2. Staged (--max) process_image_staged
+        let mut staged_cfg = config_default();
+        staged_cfg.format = ImageFormat::Pdf;
+        staged_cfg.max_bytes = Some(1_000_000);
+        let staged_out = dir.join("staged.pdf");
+        let staged_final = dir.join("staged_final.pdf");
+        let entry =
+            process_image_staged(&svg_path, &staged_final, &staged_out, &staged_cfg, None).unwrap();
+        assert!(entry.is_vector_pdf);
+        let staged_bytes = fs::read(&entry.staged_path).unwrap();
+        assert!(!staged_bytes.windows(sentinel.len()).any(|w| w == sentinel));
+
+        // 3. Merge process_one_to_pdf_path
+        let mut merge_cfg = config_default();
+        merge_cfg.merge = true;
+        merge_cfg.format = ImageFormat::Pdf;
+        let (page, _) = process_one_to_pdf_path(&svg_path, &merge_cfg).unwrap();
+        let merge_pdf = crate::pdf::page_pdf(page).unwrap();
+        assert!(String::from_utf8_lossy(&merge_pdf).contains("/DCTDecode"));
+        assert!(!merge_pdf.windows(sentinel.len()).any(|w| w == sentinel));
+
+        // 4. Grayscale (--bw) SVG stays vector and strips EXIF
+        let mut bw_cfg = config_default();
+        bw_cfg.format = ImageFormat::Pdf;
+        bw_cfg.grayscale = true;
+        let (bw_page, _) = process_one_to_pdf_path(&svg_path, &bw_cfg).unwrap();
+        let bw_pdf = crate::pdf::page_pdf(bw_page).unwrap();
+        assert!(!bw_pdf.windows(sentinel.len()).any(|w| w == sentinel));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn avif_with_mif1_brand_orients_once_through_full_pipeline_and_normalizes_exif() {
+        if !crate::encode::avx2_available() {
+            return;
+        }
+        let orient6_exif = make_exif_with_make_and_orient(b"AvifCam\0", 6);
+        let mut raw_rgb = image::RgbImage::from_pixel(32, 16, image::Rgb([15, 25, 220]));
+        for y in 0..8 {
+            for x in 0..8 {
+                raw_rgb.put_pixel(x, y, image::Rgb([230, 20, 20]));
+            }
+        }
+        let avif_bytes = unsafe {
+            use libavif_sys::*;
+            let enc = avifEncoderCreate();
+            (*enc).codecChoice = avifCodecChoice_AVIF_CODEC_CHOICE_SVT;
+            (*enc).speed = 8;
+            (*enc).quality = 90;
+            let aimg = avifImageCreate(32, 16, 8, avifPixelFormat_AVIF_PIXEL_FORMAT_YUV420);
+            (*aimg).yuvRange = avifRange_AVIF_RANGE_FULL;
+            assert_eq!(
+                avifImageSetMetadataExif(aimg, orient6_exif.as_ptr(), orient6_exif.len()),
+                avifResult_AVIF_RESULT_OK
+            );
+            let mut rgb = std::mem::zeroed::<avifRGBImage>();
+            avifRGBImageSetDefaults(&mut rgb, aimg);
+            rgb.format = avifRGBFormat_AVIF_RGB_FORMAT_RGB;
+            rgb.depth = 8;
+            rgb.pixels = raw_rgb.as_raw().as_ptr().cast_mut();
+            rgb.rowBytes = 32 * 3;
+            assert_eq!(avifImageRGBToYUV(aimg, &rgb), avifResult_AVIF_RESULT_OK);
+            assert_eq!(
+                avifEncoderAddImage(enc, aimg, 1, avifAddImageFlag_AVIF_ADD_IMAGE_FLAG_SINGLE as u32),
+                avifResult_AVIF_RESULT_OK
+            );
+            let mut out = std::mem::zeroed::<avifRWData>();
+            assert_eq!(avifEncoderFinish(enc, &mut out), avifResult_AVIF_RESULT_OK);
+            let bytes = std::slice::from_raw_parts(out.data, out.size).to_vec();
+            avifRWDataFree(&mut out);
+            avifImageDestroy(aimg);
+            avifEncoderDestroy(enc);
+            bytes
+        };
+
+        assert!(is_avif(&avif_bytes));
+        assert!(is_heif(&avif_bytes));
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.keep_exif = true;
+        let (decoded, _) = run_pipeline(&avif_bytes, &cfg, None, None, None, None).unwrap();
+        assert_eq!(
+            (decoded.img.width(), decoded.img.height()),
+            (16, 32),
+            "AVIF with mif1 compatible brand must orient once to 16x32"
+        );
+        let px_tr = decoded.img.to_rgb8().get_pixel(12, 4).0;
+        assert!(px_tr[0] > 180 && px_tr[2] < 80, "red quadrant must land top-right, got {px_tr:?}");
+
+        let png = encode_to_vec(&decoded.img, &cfg, decoded.icc.as_deref(), decoded.exif.as_deref()).unwrap();
+        let parsed = exif::Reader::new()
+            .read_from_container(&mut std::io::Cursor::new(&png))
+            .expect("output PNG EXIF must be readable");
+        assert_eq!(
+            parsed
+                .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0)),
+            Some(1),
+            "output EXIF Orientation must be normalized to 1 after auto-rotation"
+        );
+    }
+
+    #[test]
+    fn audit2_flag_compatibility_contract_preserved() {
+        // --cut + --max rejected
+        let mut c = config_default();
+        c.cut = true;
+        c.max_bytes = Some(17_000_000);
+        assert!(validate_max_config(&c).is_err());
+
+        // --merge --max 17MB --scan accepted
+        let mut c = config_default();
+        c.merge = true;
+        c.format = ImageFormat::Pdf;
+        c.scan = true;
+        c.max_bytes = Some(17_000_000);
+        assert!(validate_max_config(&c).is_ok());
+
+        // --merge --max 17MB --lossless rejected
+        c.lossless = true;
+        assert!(validate_max_config(&c).is_err());
+
+        // --size w20cm + --max rejected
+        let mut c = config_default();
+        c.print_w_cm = Some(20.0);
+        c.max_bytes = Some(17_000_000);
+        assert!(validate_max_config(&c).is_err());
+    }
+}
+
 

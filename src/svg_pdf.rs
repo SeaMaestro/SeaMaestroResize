@@ -666,18 +666,26 @@ pub(crate) fn to_unicode_cmap(map: &BTreeMap<u16, String>) -> Vec<u8> {
     s.push_str("/CMapName /Adobe-Identity-UCS def\n");
     s.push_str("/CMapType 2 def\n");
     s.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
-    s.push_str(&format!("{} beginbfchar\n", map.len()));
-    for (cid, text) in map {
-        let mut hex = String::new();
-        for u in text.encode_utf16() {
-            hex.push_str(&format!("{:04X}", u));
+    // ISO 32000-1 §9.10.3 / Adobe TN #5014: at most 100 entries per beginbfchar..endbfchar block.
+    let entries: Vec<(u16, &str)> = map.iter().map(|(cid, text)| (*cid, text.as_str())).collect();
+    if entries.is_empty() {
+        s.push_str("0 beginbfchar\nendbfchar\n");
+    } else {
+        for chunk in entries.chunks(100) {
+            s.push_str(&format!("{} beginbfchar\n", chunk.len()));
+            for (cid, text) in chunk {
+                let mut hex = String::new();
+                for u in text.encode_utf16() {
+                    hex.push_str(&format!("{:04X}", u));
+                }
+                if hex.is_empty() {
+                    hex.push_str("FFFD");
+                }
+                s.push_str(&format!("<{:04X}> <{}>\n", cid, hex));
+            }
+            s.push_str("endbfchar\n");
         }
-        if hex.is_empty() {
-            hex.push_str("FFFD");
-        }
-        s.push_str(&format!("<{:04X}> <{}>\n", cid, hex));
     }
-    s.push_str("endbfchar\n");
     s.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
     s.into_bytes()
 }
@@ -1146,11 +1154,15 @@ fn emit_image(
         match img.kind() {
             usvg::ImageKind::JPEG(raw) => {
                 let icc = jpeg_icc(raw.as_slice());
-                match classify_jpeg(raw.as_slice()) {
-                    Some(JpegClass::Gray) => (ImageColorSpace::Gray, true, raw.as_ref().clone(), None, false, icc),
-                    Some(JpegClass::Rgb) => (ImageColorSpace::Rgb, true, raw.as_ref().clone(), None, false, icc),
-                    Some(JpegClass::CmykInverted) => (ImageColorSpace::Cmyk, true, raw.as_ref().clone(), None, true, icc),
-                    Some(JpegClass::CmykNonInverted) => (ImageColorSpace::Cmyk, true, raw.as_ref().clone(), None, false, icc),
+                let class = classify_jpeg(raw.as_slice());
+                let Some(stripped) = crate::metadata::strip_jpeg_metadata(raw.as_slice(), false) else {
+                    return false;
+                };
+                match class {
+                    Some(JpegClass::Gray) => (ImageColorSpace::Gray, true, stripped, None, false, icc),
+                    Some(JpegClass::Rgb) => (ImageColorSpace::Rgb, true, stripped, None, false, icc),
+                    Some(JpegClass::CmykInverted) => (ImageColorSpace::Cmyk, true, stripped, None, true, icc),
+                    Some(JpegClass::CmykNonInverted) => (ImageColorSpace::Cmyk, true, stripped, None, false, icc),
                     _ => return false,
                 }
             },
@@ -1560,5 +1572,163 @@ mod tests {
         assert!(decode_image_rgba(png, None).is_some(), "rgba path must keep working");
         assert!(decode_image_gray(png).is_some(), "gray path must keep working");
         assert!(decode_image_gray_raw(png).is_some(), "gray raw path must keep working");
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for c in bytes.chunks(3) {
+            let b0 = c[0] as u32;
+            let b1 = if c.len() > 1 { c[1] as u32 } else { 0 };
+            let b2 = if c.len() > 2 { c[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            s.push(T[((n >> 18) & 63) as usize] as char);
+            s.push(T[((n >> 12) & 63) as usize] as char);
+            s.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+            s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        }
+        s
+    }
+
+    fn inject_after_soi(jpeg: &[u8], segments: &[u8]) -> Vec<u8> {
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let mut out = Vec::with_capacity(jpeg.len() + segments.len());
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(segments);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn make_metadata_segments(exif_sentinel: &[u8], com_sentinel: &[u8], icc_payload: Option<&[u8]>) -> Vec<u8> {
+        let mut segs = Vec::new();
+        // APP1 Exif
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(exif_sentinel.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(exif_sentinel);
+        let app1_len = (2 + 6 + tiff.len()) as u16;
+        segs.extend_from_slice(&[0xFF, 0xE1]);
+        segs.extend_from_slice(&app1_len.to_be_bytes());
+        segs.extend_from_slice(b"Exif\0\0");
+        segs.extend_from_slice(&tiff);
+        // COM
+        let com_len = (2 + com_sentinel.len()) as u16;
+        segs.extend_from_slice(&[0xFF, 0xFE]);
+        segs.extend_from_slice(&com_len.to_be_bytes());
+        segs.extend_from_slice(com_sentinel);
+        // Optional valid 1-based APP2 ICC_PROFILE
+        if let Some(icc) = icc_payload {
+            let app2_len = (2 + 14 + icc.len()) as u16;
+            segs.extend_from_slice(&[0xFF, 0xE2]);
+            segs.extend_from_slice(&app2_len.to_be_bytes());
+            segs.extend_from_slice(b"ICC_PROFILE\0");
+            segs.extend_from_slice(&[1, 1]);
+            segs.extend_from_slice(icc);
+        }
+        segs
+    }
+
+    #[test]
+    fn vector_pdf_strips_embedded_jpeg_exif_preserves_progressive_and_icc() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(16, 12, |x, y| {
+            image::Rgb([(x * 11) as u8, (y * 13) as u8, 90])
+        }));
+        let exif_sentinel = b"PRIVATE_GPS_SENTINEL\0";
+        let com_sentinel = b"PRIVATE_COM_SENTINEL";
+        let mut fake_icc = vec![0u8; 128];
+        fake_icc[16..20].copy_from_slice(b"RGB ");
+        fake_icc[36..40].copy_from_slice(b"acsp");
+
+        // 1. Baseline SOF0 JPEG with EXIF + COM + APP2 ICC.
+        let mut baseline = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut baseline), image::ImageFormat::Jpeg)
+            .unwrap();
+        let baseline_tagged = inject_after_soi(
+            &baseline,
+            &make_metadata_segments(exif_sentinel, com_sentinel, Some(&fake_icc)),
+        );
+
+        // 2. Progressive SOF2 JPEG with EXIF + COM.
+        let mut pcfg = crate::config_default();
+        pcfg.format = crate::ImageFormat::Jpeg;
+        pcfg.progressive = true;
+        let progressive = crate::encode::encode_to_vec(&img, &pcfg, None, None).unwrap();
+        assert!(
+            progressive.windows(2).any(|w| w == [0xFF, 0xC2]),
+            "fixture must be a progressive SOF2 JPEG"
+        );
+        let progressive_tagged = inject_after_soi(
+            &progressive,
+            &make_metadata_segments(exif_sentinel, com_sentinel, None),
+        );
+
+        for (label, jpeg, expect_icc) in [
+            ("baseline", &baseline_tagged, true),
+            ("progressive", &progressive_tagged, false),
+        ] {
+            let b64 = base64_encode(jpeg);
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><image width="16" height="12" href="data:image/jpeg;base64,{b64}"/></svg>"#
+            );
+            let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+            let vp = build_vector_page(&tree, 16, 12, false)
+                .unwrap_or_else(|| panic!("{label} JPEG in SVG must stay vector"));
+            assert_eq!(vp.images.len(), 1);
+            assert!(vp.images[0].dct, "{label} JPEG must remain DCTDecode");
+            assert_eq!(vp.images[0].icc.is_some(), expect_icc, "{label} ICC presence");
+            assert!(
+                !vp.images[0].data.windows(exif_sentinel.len()).any(|w| w == exif_sentinel),
+                "{label} EXIF sentinel must be stripped from DCT stream"
+            );
+            assert!(
+                !vp.images[0].data.windows(com_sentinel.len()).any(|w| w == com_sentinel),
+                "{label} COM sentinel must be stripped from DCT stream"
+            );
+            assert!(
+                crate::decode::extract_exif(&vp.images[0].data).is_none(),
+                "{label} stripped DCT stream must have no EXIF APP1"
+            );
+            let decoded = image::load_from_memory(&vp.images[0].data)
+                .unwrap_or_else(|e| panic!("{label} stripped DCT stream must decode cleanly: {e}"));
+            assert_eq!((decoded.width(), decoded.height()), (16, 12));
+
+            let pdf = crate::pdf::page_pdf(crate::pdf::PdfPage::Vector(vp)).unwrap();
+            assert!(!pdf.windows(exif_sentinel.len()).any(|w| w == exif_sentinel));
+            assert!(!pdf.windows(com_sentinel.len()).any(|w| w == com_sentinel));
+            if expect_icc {
+                assert!(String::from_utf8_lossy(&pdf).contains("/ICCBased"));
+            }
+        }
+
+        // 3. Truncated embedded JPEG must trigger clean raster fallback (None).
+        let truncated = &baseline_tagged[..baseline_tagged.len() - 6];
+        let b64 = base64_encode(truncated);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><image width="16" height="12" href="data:image/jpeg;base64,{b64}"/></svg>"#
+        );
+        let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+        assert!(
+            build_vector_page(&tree, 16, 12, false).is_none(),
+            "truncated embedded JPEG must fall back to raster instead of embedding broken DCT bytes"
+        );
+    }
+
+    #[test]
+    fn to_unicode_cmap_chunks_bfchar_blocks_to_at_most_100_entries() {
+        let mut map = BTreeMap::new();
+        for cid in 1u16..=150 {
+            map.insert(cid, "A".to_string());
+        }
+        let cmap = String::from_utf8(to_unicode_cmap(&map)).unwrap();
+        assert!(cmap.contains("100 beginbfchar\n"), "first block must have 100 entries");
+        assert!(cmap.contains("50 beginbfchar\n"), "second block must have 50 entries");
+        assert_eq!(cmap.matches("beginbfchar").count(), 2);
+        assert_eq!(cmap.matches("endbfchar").count(), 2);
     }
 }

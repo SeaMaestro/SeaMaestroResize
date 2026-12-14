@@ -603,25 +603,40 @@ fn probe_jxl_dims(raw: &[u8]) -> Option<(u32, u32)> {
         }
         JxlDecoderCloseInput(dec);
         let mut info = std::mem::zeroed::<JxlBasicInfo>();
+        let mut got_info = false;
+        let mut last_status = i32::MIN;
+        let mut stalled = 0u32;
         loop {
             let status = JxlDecoderProcessInput(dec);
-            if status == JxlDecoderStatus_JXL_DEC_ERROR {
+            if status == JxlDecoderStatus_JXL_DEC_ERROR
+                || status == JxlDecoderStatus_JXL_DEC_NEED_MORE_INPUT
+            {
                 JxlDecoderDestroy(dec);
                 return None;
             }
-            if status & JxlDecoderStatus_JXL_DEC_BASIC_INFO != 0
-                && JxlDecoderGetBasicInfo(dec, &mut info) == JxlDecoderStatus_JXL_DEC_SUCCESS
-            {
+            if status == JxlDecoderStatus_JXL_DEC_BASIC_INFO {
+                if JxlDecoderGetBasicInfo(dec, &mut info) == JxlDecoderStatus_JXL_DEC_SUCCESS {
+                    got_info = true;
+                }
                 break;
             }
             if status == JxlDecoderStatus_JXL_DEC_SUCCESS {
                 break;
             }
+            if status == last_status {
+                stalled += 1;
+                if stalled > 64 {
+                    break;
+                }
+            } else {
+                last_status = status;
+                stalled = 0;
+            }
         }
         let w = info.xsize;
         let h = info.ysize;
         JxlDecoderDestroy(dec);
-        if w == 0 || h == 0 {
+        if !got_info || w == 0 || h == 0 {
             return None;
         }
         Some((w, h))
@@ -744,7 +759,10 @@ pub(crate) fn jxl_exif(raw: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let off = u32::from_be_bytes([acc[0], acc[1], acc[2], acc[3]]) as usize;
-        acc.get(4 + off..).map(|b| b.to_vec())
+        4usize
+            .checked_add(off)
+            .and_then(|start| acc.get(start..))
+            .map(|b| b.to_vec())
     }
 }
 
@@ -824,19 +842,34 @@ impl<'a> JxlPrepared<'a> {
             JxlDecoderCloseInput(dec);
 
             let mut info = std::mem::zeroed::<JxlBasicInfo>();
+            let mut got_info = false;
+            let mut last_status = i32::MIN;
+            let mut stalled = 0u32;
             loop {
                 let status = JxlDecoderProcessInput(dec);
-                if status == JxlDecoderStatus_JXL_DEC_ERROR {
+                if status == JxlDecoderStatus_JXL_DEC_ERROR
+                    || status == JxlDecoderStatus_JXL_DEC_NEED_MORE_INPUT
+                {
                     JxlDecoderDestroy(dec);
                     return None;
                 }
-                if status & JxlDecoderStatus_JXL_DEC_BASIC_INFO != 0
-                    && JxlDecoderGetBasicInfo(dec, &mut info) == JxlDecoderStatus_JXL_DEC_SUCCESS
-                {
+                if status == JxlDecoderStatus_JXL_DEC_BASIC_INFO {
+                    if JxlDecoderGetBasicInfo(dec, &mut info) == JxlDecoderStatus_JXL_DEC_SUCCESS {
+                        got_info = true;
+                    }
                     break;
                 }
                 if status == JxlDecoderStatus_JXL_DEC_SUCCESS {
                     break;
+                }
+                if status == last_status {
+                    stalled += 1;
+                    if stalled > 64 {
+                        break;
+                    }
+                } else {
+                    last_status = status;
+                    stalled = 0;
                 }
             }
 
@@ -844,7 +877,7 @@ impl<'a> JxlPrepared<'a> {
             let h = info.ysize;
             JxlDecoderDestroy(dec);
 
-            if w == 0 || h == 0 || w > 32768 || h > 32768 {
+            if !got_info || w == 0 || h == 0 || w > 32768 || h > 32768 {
                 return None;
             }
 
@@ -853,7 +886,7 @@ impl<'a> JxlPrepared<'a> {
                 w,
                 h,
                 grayscale: info.num_color_channels == 1,
-                alpha: info.num_extra_channels > 0,
+                alpha: info.alpha_bits > 0,
             })
         }
     }
@@ -910,11 +943,14 @@ impl<'a> JxlPrepared<'a> {
             let mut pixels: Vec<u8> = Vec::new();
             let mut icc: Option<Vec<u8>> = None;
 
+            let mut got_full_image = false;
             let mut last_status = i32::MIN;
             let mut stalled = 0u32;
             loop {
                 let status = JxlDecoderProcessInput(dec.0);
-                if status == JxlDecoderStatus_JXL_DEC_ERROR {
+                if status == JxlDecoderStatus_JXL_DEC_ERROR
+                    || status == JxlDecoderStatus_JXL_DEC_NEED_MORE_INPUT
+                {
                     anyhow::bail!("JXL decode failed: JxlDecoderProcessInput: {}", status);
                 }
                 if status == JxlDecoderStatus_JXL_DEC_SUCCESS {
@@ -929,7 +965,7 @@ impl<'a> JxlPrepared<'a> {
                     last_status = status;
                     stalled = 0;
                 }
-                if status & JxlDecoderStatus_JXL_DEC_COLOR_ENCODING != 0 {
+                if status == JxlDecoderStatus_JXL_DEC_COLOR_ENCODING {
                     let mut icc_size: usize = 0;
                     if JxlDecoderGetICCProfileSize(
                         dec.0,
@@ -951,9 +987,19 @@ impl<'a> JxlPrepared<'a> {
                     }
                 }
 
-                if status & JxlDecoderStatus_JXL_DEC_NEED_IMAGE_OUT_BUFFER != 0 {
+                if status == JxlDecoderStatus_JXL_DEC_NEED_IMAGE_OUT_BUFFER {
                     let mut size: usize = 0;
-                    JxlDecoderImageOutBufferSize(dec.0, &format, &mut size);
+                    let sz_res = JxlDecoderImageOutBufferSize(dec.0, &format, &mut size);
+                    if sz_res != JxlDecoderStatus_JXL_DEC_SUCCESS
+                        || size == 0
+                        || (size as u64) > runtime_limits().max_alloc
+                    {
+                        anyhow::bail!(
+                            "JXL decode failed: JxlDecoderImageOutBufferSize: status={} size={}",
+                            sz_res,
+                            size
+                        );
+                    }
                     pixels = vec![0u8; size];
                     let res = JxlDecoderSetImageOutBuffer(
                         dec.0,
@@ -965,9 +1011,13 @@ impl<'a> JxlPrepared<'a> {
                         anyhow::bail!("JXL decode failed: JxlDecoderSetImageOutBuffer: {}", res);
                     }
                 }
-                if status & JxlDecoderStatus_JXL_DEC_FULL_IMAGE != 0 {
+                if status == JxlDecoderStatus_JXL_DEC_FULL_IMAGE {
+                    got_full_image = true;
                     break;
                 }
+            }
+            if !got_full_image {
+                anyhow::bail!("JXL decode failed: no full image frame decoded");
             }
 
             let exif = exif_blob;
@@ -1664,8 +1714,107 @@ pub(crate) fn probe_avif_dims(buf: &[u8]) -> Option<(u32, u32)> {
         if image.is_null() {
             return None;
         }
-        Some(((*image).width, (*image).height))
+        let (w, h) = ((*image).width, (*image).height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let has_irot = ((*image).transformFlags & avifTransformFlag_AVIF_TRANSFORM_IROT as u32) != 0;
+        let has_imir = ((*image).transformFlags & avifTransformFlag_AVIF_TRANSFORM_IMIR as u32) != 0;
+        let swaps_axes = if has_irot || has_imir {
+            has_irot && matches!((*image).irot.angle & 3, 1 | 3)
+        } else if (*image).exif.size > 0 && !(*image).exif.data.is_null() {
+            let exif_slice = std::slice::from_raw_parts((*image).exif.data, (*image).exif.size);
+            avif_exif_orientation(exif_slice).is_some_and(orientation_swaps_axes)
+        } else {
+            false
+        };
+        Some(if swaps_axes { (h, w) } else { (w, h) })
     }
+}
+
+fn orientation_swaps_axes(orient: image::metadata::Orientation) -> bool {
+    matches!(
+        orient,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    )
+}
+
+fn avif_exif_orientation(exif_raw: &[u8]) -> Option<image::metadata::Orientation> {
+    image::metadata::Orientation::from_exif_chunk(tiff_header_slice(exif_raw))
+}
+
+/// Maps ISO/IEC 23008-12 `irot` (`angle * 90°` anti-clockwise) followed by `imir`
+/// (`axis 0` = vertical flip, `axis 1` = horizontal flip) onto a single `Orientation`
+/// so `DynamicImage::apply_orientation` performs flips and 180° rotations in-place and
+/// 90°/270° + mirror combinations in at most one buffer allocation.
+fn avif_container_orientation(
+    has_irot: bool,
+    irot_angle: u8,
+    has_imir: bool,
+    imir_axis: u8,
+) -> image::metadata::Orientation {
+    use image::metadata::Orientation;
+    let rot = if has_irot { irot_angle & 3 } else { 0 };
+    let mirror = if has_imir && imir_axis <= 1 {
+        Some(imir_axis)
+    } else {
+        None
+    };
+    match (rot, mirror) {
+        (0, None) => Orientation::NoTransforms,
+        (1, None) => Orientation::Rotate270,
+        (2, None) => Orientation::Rotate180,
+        (3, None) => Orientation::Rotate90,
+        (0, Some(0)) => Orientation::FlipVertical,
+        (1, Some(0)) => Orientation::Rotate90FlipH,
+        (2, Some(0)) => Orientation::FlipHorizontal,
+        (3, Some(0)) => Orientation::Rotate270FlipH,
+        (0, Some(1)) => Orientation::FlipHorizontal,
+        (1, Some(1)) => Orientation::Rotate270FlipH,
+        (2, Some(1)) => Orientation::FlipVertical,
+        (3, Some(1)) => Orientation::Rotate90FlipH,
+        _ => unreachable!(),
+    }
+}
+
+/// Applies ISO/IEC 23008-12 `irot`/`imir` transforms (which libavif surfaces in `transformFlags`
+/// without mutating pixel buffers) or, when neither container transform is present, falls back to
+/// the EXIF Orientation tag in the decoded Exif item.
+fn apply_avif_orientation(
+    mut img: image::DynamicImage,
+    transform_flags: u32,
+    irot_angle: u8,
+    imir_axis: u8,
+    exif_raw: Option<&[u8]>,
+) -> image::DynamicImage {
+    let has_irot = (transform_flags & avifTransformFlag_AVIF_TRANSFORM_IROT as u32) != 0;
+    let has_imir = (transform_flags & avifTransformFlag_AVIF_TRANSFORM_IMIR as u32) != 0;
+    let orient = if has_irot || has_imir {
+        Some(avif_container_orientation(has_irot, irot_angle, has_imir, imir_axis))
+    } else {
+        exif_raw.and_then(avif_exif_orientation)
+    };
+    if let Some(orient) = orient {
+        img.apply_orientation(orient);
+    }
+    img
+}
+
+fn tiff_header_offset(blob: &[u8]) -> usize {
+    for i in 0..64.min(blob.len().saturating_sub(4)) {
+        let s = &blob[i..i + 4];
+        if s == b"II*\0" || s == b"MM\0*" {
+            return i;
+        }
+    }
+    0
+}
+
+pub(crate) fn tiff_header_slice(blob: &[u8]) -> &[u8] {
+    &blob[tiff_header_offset(blob)..]
 }
 
 /// An Exif payload can carry a leading field before the TIFF header: HEIF/AVIF items hold a 4-byte
@@ -1678,12 +1827,11 @@ pub(crate) fn probe_avif_dims(buf: &[u8]) -> Option<(u32, u32)> {
 /// trimmed payload): a false TIFF-magic found in a foreign blob is harmless anyway, because
 /// `normalize_exif` validates the structure and returns None for anything that is not real EXIF.
 /// `heif_exif` applies the same rule.
-pub(crate) fn trim_to_tiff_header(blob: Vec<u8>) -> Vec<u8> {
-    for i in 0..64.min(blob.len().saturating_sub(4)) {
-        let s = &blob[i..i + 4];
-        if s == b"II*\0" || s == b"MM\0*" {
-            return blob[i..].to_vec();
-        }
+#[cfg(test)]
+pub(crate) fn trim_to_tiff_header(mut blob: Vec<u8>) -> Vec<u8> {
+    let off = tiff_header_offset(&blob);
+    if off > 0 {
+        blob.drain(..off);
     }
     blob
 }
@@ -1717,17 +1865,34 @@ pub(crate) fn decode_avif(
             None
         };
 
-        let exif = if keep_exif && (*image.0).exif.size > 0 && !(*image.0).exif.data.is_null() {
-            let blob = std::slice::from_raw_parts((*image.0).exif.data, (*image.0).exif.size).to_vec();
-            Some(trim_to_tiff_header(blob))
+        let exif_slice = if (*image.0).exif.size > 0 && !(*image.0).exif.data.is_null() {
+            Some(std::slice::from_raw_parts((*image.0).exif.data, (*image.0).exif.size))
+        } else {
+            None
+        };
+        let exif = if keep_exif {
+            exif_slice.map(|s| tiff_header_slice(s).to_vec())
         } else {
             None
         };
 
         let w = (*image.0).width;
         let h = (*image.0).height;
+        if w == 0 || h == 0 {
+            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", "zero image dimensions", 1));
+        }
         let has_alpha = !(*image.0).alphaPlane.is_null();
         let channels: u32 = if has_alpha { 4 } else { 3 };
+        let row_bytes = w
+            .checked_mul(channels)
+            .ok_or_else(|| anyhow::anyhow!("{}", msg().err_avif_decode.replacen("{}", "rowBytes overflow", 1)))?;
+        let size = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(channels as usize))
+            .ok_or_else(|| anyhow::anyhow!("{}", msg().err_avif_decode.replacen("{}", "buffer size overflow", 1)))?;
+        if (size as u64) > runtime_limits().max_alloc {
+            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", "image exceeds memory limit", 1));
+        }
 
         let mut rgb = std::mem::zeroed::<avifRGBImage>();
         avifRGBImageSetDefaults(&mut rgb, image.0);
@@ -1737,9 +1902,8 @@ pub(crate) fn decode_avif(
         } else {
             avifRGBFormat_AVIF_RGB_FORMAT_RGB
         };
-        rgb.rowBytes = w * channels;
+        rgb.rowBytes = row_bytes;
 
-        let size = (w as usize) * (h as usize) * (channels as usize);
         let mut pixels = vec![0u8; size];
         rgb.pixels = pixels.as_mut_ptr();
 
@@ -1757,6 +1921,13 @@ pub(crate) fn decode_avif(
                 .map(image::DynamicImage::ImageRgb8)
                 .context(msg().err_avif_decode)?
         };
+        let img = apply_avif_orientation(
+            img,
+            (*image.0).transformFlags,
+            (*image.0).irot.angle,
+            (*image.0).imir.axis,
+            exif_slice,
+        );
         Ok((img, icc, exif))
     }
 }
@@ -2499,6 +2670,329 @@ mod tests {
         push_entry(&mut cyclic, 0x014A, 4, 1, 8); // self-loop!
         cyclic.extend_from_slice(&8u32.to_le_bytes()); // next IFD self-loop!
         assert!(!tiff_has_raw_tags(&cyclic));
+    }
+
+    #[test]
+    fn jxl_non_alpha_extra_channel_and_truncated_inputs_are_handled_safely() {
+        // Truncated codestream and container headers must return None cleanly without stalling.
+        for broken in [
+            &[0xFFu8, 0x0A][..],
+            &[0xFF, 0x0A, 0x00][..],
+            &[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A][..],
+        ] {
+            assert!(probe_dims(broken).is_none());
+            assert!(JxlPrepared::prepare(broken).is_none());
+        }
+
+        // Encode an 8x8 RGB JXL with 1 non-alpha depth extra channel (alpha_bits == 0).
+        let jxl_depth = unsafe {
+            let enc = JxlEncoderCreate(std::ptr::null());
+            assert!(!enc.is_null());
+            let mut info = std::mem::zeroed::<JxlBasicInfo>();
+            JxlEncoderInitBasicInfo(&mut info);
+            info.xsize = 8;
+            info.ysize = 8;
+            info.num_color_channels = 3;
+            info.num_extra_channels = 1;
+            info.alpha_bits = 0;
+            info.uses_original_profile = JXL_TRUE as libc::c_int;
+            assert_eq!(JxlEncoderSetBasicInfo(enc, &info), JxlEncoderStatus_JXL_ENC_SUCCESS);
+            let mut color = std::mem::zeroed::<JxlColorEncoding>();
+            JxlColorEncodingSetToSRGB(&mut color, JXL_FALSE as libc::c_int);
+            assert_eq!(JxlEncoderSetColorEncoding(enc, &color), JxlEncoderStatus_JXL_ENC_SUCCESS);
+            let mut ec = std::mem::zeroed::<JxlExtraChannelInfo>();
+            JxlEncoderInitExtraChannelInfo(JxlExtraChannelType_JXL_CHANNEL_DEPTH, &mut ec);
+            ec.bits_per_sample = 8;
+            assert_eq!(JxlEncoderSetExtraChannelInfo(enc, 0, &ec), JxlEncoderStatus_JXL_ENC_SUCCESS);
+            let fs = JxlEncoderFrameSettingsCreate(enc, std::ptr::null());
+            let mut frame_hdr = std::mem::zeroed::<JxlFrameHeader>();
+            JxlEncoderInitFrameHeader(&mut frame_hdr);
+            assert_eq!(JxlEncoderSetFrameHeader(fs, &frame_hdr), JxlEncoderStatus_JXL_ENC_SUCCESS);
+            let fmt = JxlPixelFormat {
+                num_channels: 3,
+                data_type: JxlDataType_JXL_TYPE_UINT8,
+                endianness: JxlEndianness_JXL_NATIVE_ENDIAN,
+                align: 0,
+            };
+            let px = [128u8; 8 * 8 * 3];
+            assert_eq!(
+                JxlEncoderAddImageFrame(fs, &fmt, px.as_ptr() as *const _, px.len()),
+                JxlEncoderStatus_JXL_ENC_SUCCESS
+            );
+            let d_fmt = JxlPixelFormat {
+                num_channels: 1,
+                data_type: JxlDataType_JXL_TYPE_UINT8,
+                endianness: JxlEndianness_JXL_NATIVE_ENDIAN,
+                align: 0,
+            };
+            let depth = [64u8; 8 * 8];
+            assert_eq!(
+                JxlEncoderSetExtraChannelBuffer(fs, &d_fmt, depth.as_ptr() as *const _, depth.len(), 0),
+                JxlEncoderStatus_JXL_ENC_SUCCESS
+            );
+            JxlEncoderCloseInput(enc);
+            let mut out = vec![0u8; 65536];
+            let mut next = out.as_mut_ptr();
+            let mut avail = out.len();
+            assert_eq!(
+                JxlEncoderProcessOutput(enc, &mut next, &mut avail),
+                JxlEncoderStatus_JXL_ENC_SUCCESS
+            );
+            out.truncate(out.len() - avail);
+            JxlEncoderDestroy(enc);
+            out
+        };
+
+        let prep = JxlPrepared::prepare(&jxl_depth).expect("prepare depth-only JXL");
+        assert_eq!(prep.dims(), (8, 8));
+        let (decoded, _, _) = prep.decode(false).expect("decode depth-only JXL");
+        assert_eq!(
+            decoded.color(),
+            image::ColorType::Rgb8,
+            "non-alpha extra channel must not be misclassified as alpha"
+        );
+
+        // True RGBA JXL (alpha_bits == 8) must still decode with alpha intact.
+        let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([20, 40, 60, 128]),
+        ));
+        let mut cfg = crate::config_default();
+        cfg.format = crate::ImageFormat::Jxl;
+        let jxl_rgba = crate::encode::encode_to_vec(&rgba, &cfg, None, None).expect("rgba jxl");
+        let (dec_rgba, _, _) = JxlPrepared::prepare(&jxl_rgba)
+            .expect("prepare rgba jxl")
+            .decode(false)
+            .expect("decode rgba jxl");
+        assert_eq!(dec_rgba.color(), image::ColorType::Rgba8);
+    }
+
+    #[test]
+    fn avif_decode_applies_container_irot_and_exif_only_orientation() {
+        if !crate::encode::avx2_available() {
+            return;
+        }
+        let mut orient6_exif = Vec::new();
+        orient6_exif.extend_from_slice(b"II\x2a\x00");
+        orient6_exif.extend_from_slice(&8u32.to_le_bytes());
+        orient6_exif.extend_from_slice(&1u16.to_le_bytes());
+        orient6_exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        orient6_exif.extend_from_slice(&3u16.to_le_bytes());
+        orient6_exif.extend_from_slice(&1u32.to_le_bytes());
+        orient6_exif.extend_from_slice(&[6, 0, 0, 0]);
+        orient6_exif.extend_from_slice(&0u32.to_le_bytes());
+
+        // Asymmetric 32x16 image: top-left 8x8 quadrant is bright red, rest is blue.
+        let mut raw_rgb = image::RgbImage::from_pixel(32, 16, image::Rgb([10, 20, 220]));
+        for y in 0..8 {
+            for x in 0..8 {
+                raw_rgb.put_pixel(x, y, image::Rgb([230, 15, 15]));
+            }
+        }
+
+        let encode_with_orient = |clear_transform_flags: bool| -> Vec<u8> {
+            unsafe {
+                let enc = avifEncoderCreate();
+                (*enc).codecChoice = avifCodecChoice_AVIF_CODEC_CHOICE_SVT;
+                (*enc).speed = 8;
+                (*enc).quality = 90;
+                let aimg = avifImageCreate(32, 16, 8, avifPixelFormat_AVIF_PIXEL_FORMAT_YUV420);
+                (*aimg).yuvRange = avifRange_AVIF_RANGE_FULL;
+                assert_eq!(
+                    avifImageSetMetadataExif(aimg, orient6_exif.as_ptr(), orient6_exif.len()),
+                    avifResult_AVIF_RESULT_OK
+                );
+                if clear_transform_flags {
+                    (*aimg).transformFlags = avifTransformFlag_AVIF_TRANSFORM_NONE as u32;
+                }
+                let mut rgb = std::mem::zeroed::<avifRGBImage>();
+                avifRGBImageSetDefaults(&mut rgb, aimg);
+                rgb.format = avifRGBFormat_AVIF_RGB_FORMAT_RGB;
+                rgb.depth = 8;
+                rgb.pixels = raw_rgb.as_raw().as_ptr().cast_mut();
+                rgb.rowBytes = 32 * 3;
+                assert_eq!(avifImageRGBToYUV(aimg, &rgb), avifResult_AVIF_RESULT_OK);
+                assert_eq!(
+                    avifEncoderAddImage(enc, aimg, 1, avifAddImageFlag_AVIF_ADD_IMAGE_FLAG_SINGLE as u32),
+                    avifResult_AVIF_RESULT_OK
+                );
+                let mut out = std::mem::zeroed::<avifRWData>();
+                assert_eq!(avifEncoderFinish(enc, &mut out), avifResult_AVIF_RESULT_OK);
+                let bytes = std::slice::from_raw_parts(out.data, out.size).to_vec();
+                avifRWDataFree(&mut out);
+                avifImageDestroy(aimg);
+                avifEncoderDestroy(enc);
+                bytes
+            }
+        };
+
+        // 1. Standard libavif AVIF (has both irot.angle=3 and EXIF Orientation=6, plus mif1 compatible brand).
+        let avif_irot = encode_with_orient(false);
+        assert!(is_avif(&avif_irot));
+        assert!(is_heif(&avif_irot));
+        assert_eq!(probe_avif_dims(&avif_irot), Some((16, 32)));
+        let (dec_irot, _, _) = decode_avif(&avif_irot, true).expect("decode irot AVIF");
+        assert_eq!((dec_irot.width(), dec_irot.height()), (16, 32));
+        // After 90° CW rotation, top-left red block (0..8, 0..8) moves to top-right (8..16, 0..8).
+        let px_tr = dec_irot.to_rgb8().get_pixel(12, 4).0;
+        let px_tl = dec_irot.to_rgb8().get_pixel(4, 4).0;
+        assert!(px_tr[0] > 180 && px_tr[2] < 80, "top-right must be red after 90 CW, got {px_tr:?}");
+        assert!(px_tl[2] > 180 && px_tl[0] < 80, "top-left must be blue after 90 CW, got {px_tl:?}");
+
+        // 2. EXIF-only AVIF (Orientation=6 in Exif item, no irot box).
+        let avif_exif_only = encode_with_orient(true);
+        assert_eq!(probe_avif_dims(&avif_exif_only), Some((16, 32)));
+        let (dec_exif, _, _) = decode_avif(&avif_exif_only, false).expect("decode exif-only AVIF");
+        assert_eq!((dec_exif.width(), dec_exif.height()), (16, 32));
+        let px_tr2 = dec_exif.to_rgb8().get_pixel(12, 4).0;
+        assert!(px_tr2[0] > 180 && px_tr2[2] < 80, "exif-only AVIF must rotate 90 CW, got {px_tr2:?}");
+
+        // 3. Container precedence: explicit irot(angle=0) overrides conflicting EXIF Orientation=6.
+        let avif_irot0_precedence = unsafe {
+            let enc = avifEncoderCreate();
+            (*enc).codecChoice = avifCodecChoice_AVIF_CODEC_CHOICE_SVT;
+            (*enc).speed = 8;
+            (*enc).quality = 90;
+            let aimg = avifImageCreate(32, 16, 8, avifPixelFormat_AVIF_PIXEL_FORMAT_YUV420);
+            (*aimg).yuvRange = avifRange_AVIF_RANGE_FULL;
+            assert_eq!(
+                avifImageSetMetadataExif(aimg, orient6_exif.as_ptr(), orient6_exif.len()),
+                avifResult_AVIF_RESULT_OK
+            );
+            (*aimg).transformFlags = avifTransformFlag_AVIF_TRANSFORM_IROT as u32;
+            (*aimg).irot.angle = 0;
+            let mut rgb = std::mem::zeroed::<avifRGBImage>();
+            avifRGBImageSetDefaults(&mut rgb, aimg);
+            rgb.format = avifRGBFormat_AVIF_RGB_FORMAT_RGB;
+            rgb.depth = 8;
+            rgb.pixels = raw_rgb.as_raw().as_ptr().cast_mut();
+            rgb.rowBytes = 32 * 3;
+            assert_eq!(avifImageRGBToYUV(aimg, &rgb), avifResult_AVIF_RESULT_OK);
+            assert_eq!(
+                avifEncoderAddImage(enc, aimg, 1, avifAddImageFlag_AVIF_ADD_IMAGE_FLAG_SINGLE as u32),
+                avifResult_AVIF_RESULT_OK
+            );
+            let mut out = std::mem::zeroed::<avifRWData>();
+            assert_eq!(avifEncoderFinish(enc, &mut out), avifResult_AVIF_RESULT_OK);
+            let bytes = std::slice::from_raw_parts(out.data, out.size).to_vec();
+            avifRWDataFree(&mut out);
+            avifImageDestroy(aimg);
+            avifEncoderDestroy(enc);
+            bytes
+        };
+        assert_eq!(probe_avif_dims(&avif_irot0_precedence), Some((32, 16)));
+        let (dec_prec, _, _) =
+            decode_avif(&avif_irot0_precedence, false).expect("decode irot0 precedence AVIF");
+        assert_eq!((dec_prec.width(), dec_prec.height()), (32, 16));
+        let px_tl3 = dec_prec.to_rgb8().get_pixel(4, 4).0;
+        assert!(px_tl3[0] > 180 && px_tl3[2] < 80, "irot=0 must override EXIF 6 and stay unrotated, got {px_tl3:?}");
+    }
+
+    #[test]
+    fn avif_orientation_dihedral_equivalence_and_borrowed_tiff_slice() {
+        use image::metadata::Orientation;
+
+        // Verify borrowed TIFF slice returns subslice into original buffer (zero-copy) for both
+        // little-endian and big-endian TIFF headers with and without leading prefixes.
+        let make_tiff = |orient: u16, little: bool| -> Vec<u8> {
+            let mut b = Vec::new();
+            if little {
+                b.extend_from_slice(b"II\x2a\x00");
+                b.extend_from_slice(&8u32.to_le_bytes());
+                b.extend_from_slice(&1u16.to_le_bytes());
+                b.extend_from_slice(&0x0112u16.to_le_bytes());
+                b.extend_from_slice(&3u16.to_le_bytes());
+                b.extend_from_slice(&1u32.to_le_bytes());
+                b.extend_from_slice(&orient.to_le_bytes());
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                b.extend_from_slice(b"MM\x00\x2a");
+                b.extend_from_slice(&8u32.to_be_bytes());
+                b.extend_from_slice(&1u16.to_be_bytes());
+                b.extend_from_slice(&0x0112u16.to_be_bytes());
+                b.extend_from_slice(&3u16.to_be_bytes());
+                b.extend_from_slice(&1u32.to_be_bytes());
+                b.extend_from_slice(&orient.to_be_bytes());
+                b.extend_from_slice(&0u16.to_be_bytes());
+                b.extend_from_slice(&0u32.to_be_bytes());
+            }
+            b
+        };
+
+        for little in [true, false] {
+            for orient in 1u16..=8 {
+                let tiff = make_tiff(orient, little);
+                let mut prefixed = b"Exif\0\0".to_vec();
+                prefixed.extend_from_slice(&tiff);
+                let borrowed = tiff_header_slice(&prefixed);
+                assert_eq!(borrowed.as_ptr(), unsafe { prefixed.as_ptr().add(6) });
+                assert_eq!(
+                    avif_exif_orientation(&prefixed),
+                    Orientation::from_exif(orient as u8),
+                    "orient={orient} little={little}"
+                );
+            }
+        }
+
+        // Verify all 12 (irot, imir) container combinations match sequential ISO/IEC 23008-12
+        // irot (CCW) then imir (axis 0 = flipv, axis 1 = fliph), and all 8 EXIF orientations
+        // match reference pixels.
+        let src = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| {
+            image::Rgb([(x * 50 + 10) as u8, (y * 100 + 20) as u8, (x + y * 3) as u8])
+        }));
+        let irot_flag = avifTransformFlag_AVIF_TRANSFORM_IROT as u32;
+        let imir_flag = avifTransformFlag_AVIF_TRANSFORM_IMIR as u32;
+
+        for angle in 0u8..4 {
+            for mirror in [None, Some(0u8), Some(1u8)] {
+                let mut expected = match angle {
+                    1 => src.rotate270(),
+                    2 => src.rotate180(),
+                    3 => src.rotate90(),
+                    _ => src.clone(),
+                };
+                if let Some(axis) = mirror {
+                    expected = if axis == 0 { expected.flipv() } else { expected.fliph() };
+                }
+                let flags = irot_flag | if mirror.is_some() { imir_flag } else { 0 };
+                let got = apply_avif_orientation(
+                    src.clone(),
+                    flags,
+                    angle,
+                    mirror.unwrap_or(0),
+                    Some(&make_tiff(6, true)),
+                );
+                assert_eq!(
+                    got.to_rgb8().as_raw(),
+                    expected.to_rgb8().as_raw(),
+                    "container transform mismatch for angle={angle} mirror={mirror:?}"
+                );
+                assert_eq!((got.width(), got.height()), (expected.width(), expected.height()));
+            }
+        }
+
+        for orient in 1u16..=8 {
+            let expected = match orient {
+                2 => src.fliph(),
+                3 => src.rotate180(),
+                4 => src.flipv(),
+                5 => src.fliph().rotate270(),
+                6 => src.rotate90(),
+                7 => src.fliph().rotate90(),
+                8 => src.rotate270(),
+                _ => src.clone(),
+            };
+            let tiff = make_tiff(orient, true);
+            let got = apply_avif_orientation(src.clone(), 0, 0, 0, Some(&tiff));
+            assert_eq!(
+                got.to_rgb8().as_raw(),
+                expected.to_rgb8().as_raw(),
+                "EXIF orientation mismatch for orient={orient}"
+            );
+            assert_eq!((got.width(), got.height()), (expected.width(), expected.height()));
+        }
     }
 }
 
