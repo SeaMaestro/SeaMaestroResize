@@ -246,11 +246,13 @@ Tokens may be separated by `_`, `-`, or glued together.
 | `--exif` | `exif` | Keep EXIF metadata (cleared by default; alias `--keep-exif`) |
 | `--merge` | `merge` | One PDF per folder, mirroring the tree (Path Compression; implies `--format pdf`) |
 | `--name` | `name` | Keep the original file names — no `_cut`/`_w800`/`_q85` suffix (a clash gets `_1`) |
-| `--output <FILE\|DIR>` | — | Output file path (single file) or output directory (batch, non-merge) |
+| `--output <FILE\|DIR>` | — | Output file path (single file; existing folder or trailing `\`/`/` uses directory mode) or destination directory (batches, folders, and `--merge` relocate the normal output tree under `DIR`) |
 | `--preview <DIR>` | — | Also write a print preview per frame into `DIR` (matted, max 2000 px, no upscale) |
 | `--nopause` | `nopause` | Do not wait for Enter on exit (alias `--no-pause`) |
 | `--shanty` | `shanty` | Sea shanties while working |
 | `--lang <CODE>` | `_en`, `_ru`, `_uk`, `_de`, `_es`, `_fr`, `_el`, `_fil` | Interface language (default English) |
+| `-h`, `--help` | — | Print CLI usage and options |
+| `-V`, `--version` | — | Print program version |
 | `--profile` | `profile` *(hidden)* | Print per-stage timings — see [Diagnostics](#diagnostics) |
 
 Spaced and one-word forms (`--bg white`, `--ep cpu`, `--threads 4`, `--max17mb`, `--trim 20px`, `--trim=20px`) all work.

@@ -21,6 +21,28 @@ extern "C" {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinFileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct ByHandleFileInformation {
+    dw_file_attributes: u32,
+    ft_creation_time: WinFileTime,
+    ft_last_access_time: WinFileTime,
+    ft_last_write_time: WinFileTime,
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
 extern "system" {
     fn MoveFileExW(
@@ -28,6 +50,20 @@ extern "system" {
         lpNewFileName: *const u16,
         dwFlags: u32,
     ) -> i32;
+    fn CreateFileW(
+        lpFileName: *const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        lpSecurityAttributes: *const std::ffi::c_void,
+        dwCreationDisposition: u32,
+        dwFlagsAndAttributes: u32,
+        hTemplateFile: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn GetFileInformationByHandle(
+        hFile: *mut std::ffi::c_void,
+        lpFileInformation: *mut ByHandleFileInformation,
+    ) -> i32;
+    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(target_os = "windows")]
@@ -181,6 +217,82 @@ fn same_path(a: &Path, b: &Path) -> bool {
     normalized_path_key(a) == normalized_path_key(b)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    index_high: u64,
+    index_low: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn file_identity(path: &Path) -> std::io::Result<FileId> {
+    use std::os::windows::ffi::OsStrExt;
+    struct WinHandle(*mut std::ffi::c_void);
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let invalid_handle = (-1isize) as *mut std::ffi::c_void;
+
+    let path_fs = fs_path(path);
+    let wide: Vec<u16> = path_fs
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == invalid_handle || raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let handle = WinHandle(raw);
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.dw_volume_serial_number == 0
+        && info.n_file_index_high == 0
+        && info.n_file_index_low == 0
+    {
+        return Err(std::io::Error::other(
+            "filesystem did not return a valid file identifier",
+        ));
+    }
+    Ok(FileId {
+        volume: u64::from(info.dw_volume_serial_number),
+        index_high: u64::from(info.n_file_index_high),
+        index_low: u64::from(info.n_file_index_low),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn file_identity(path: &Path) -> std::io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(fs_path(path))?;
+    Ok(FileId {
+        volume: meta.dev(),
+        index_high: 0,
+        index_low: meta.ino(),
+    })
+}
+
 #[cfg(windows)]
 fn fs_path(p: &Path) -> PathBuf {
     let raw = p.as_os_str().to_string_lossy().into_owned();
@@ -276,6 +388,9 @@ pub(crate) fn msg() -> &'static lang::Messages {
 fn detect_cli_lang(args: &[String]) -> Option<lang::Lang> {
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
         if args[i] == "--lang" {
             if let Some(v) = args.get(i + 1) {
                 return lang::Lang::from_code(v);
@@ -286,6 +401,18 @@ fn detect_cli_lang(args: &[String]) -> Option<lang::Lang> {
         i += 1;
     }
     None
+}
+
+fn should_use_cli(args: &[String]) -> bool {
+    for a in args.iter().skip(1) {
+        if a == "--" {
+            return true;
+        }
+        if a.starts_with("--") || a == "-h" || a == "-V" {
+            return true;
+        }
+    }
+    false
 }
 
 fn cli_command() -> clap::Command {
@@ -390,6 +517,7 @@ enum EpChoice {
 #[derive(Parser)]
 #[command(
     name = "SeaMaestro",
+    version,
     after_help = "INPUT: JPEG JXL PNG WebP AVIF ICO TIFF QOI BMP GIF SVG SVGZ HEIC HEIF HIF\nTGA PNM PBM PGM PPM PAM DDS HDR EXR FF\nRAW: CR2 CR3 CRW NEF NRW ARW SRF SR2 DNG RAF ORF PEF\nRW2 MRW MEF ERF KDC DCS DCR SRW IIQ 3FR MOS X3F ARI\n\
     OUTPUT: webp jpeg avif png jxl ico tiff qoi bmp gif pdf\n\n  \
     CLI EXAMPLES:\n    \
@@ -518,6 +646,28 @@ pub(crate) struct Config {
     pub(crate) dpi: u32,
     pub(crate) print_w_cm: Option<f64>,
     pub(crate) print_h_cm: Option<f64>,
+}
+
+impl Config {
+    fn allows_explicit_replace(&self) -> bool {
+        self.output.is_some() && !self.output_is_dir
+    }
+
+    fn explicit_output_file(&self) -> Option<&Path> {
+        if self.allows_explicit_replace() {
+            self.output.as_deref().map(Path::new)
+        } else {
+            None
+        }
+    }
+
+    fn output_dir(&self) -> Option<&Path> {
+        if self.output_is_dir {
+            self.output.as_deref().map(Path::new)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1007,6 +1157,7 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
 }
 
 fn run() -> Result<Config> {
+    HAD_ERRORS.store(false, Ordering::Relaxed);
     let args = normalize_oneline_args(env::args().collect());
 
     let detected = detect_cli_lang(&args).unwrap_or_else(|| {
@@ -1027,7 +1178,7 @@ fn run() -> Result<Config> {
     });
     set_lang(detected);
 
-    let use_cli = args.iter().any(|a| a.starts_with("--"));
+    let use_cli = should_use_cli(&args);
 
     if use_cli {
         let matches = cli_command().get_matches_from(&args);
@@ -1083,10 +1234,14 @@ fn run() -> Result<Config> {
         }
         validate_max_config(&config)?;
 
-        let entries = collect_input_files(&cli.files);
+        let collected = collect_input_files(&cli.files);
+        if collected.had_errors {
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+        }
         let mut stdin_buf: Option<Vec<u8>> = None;
         let mut stdin_permit: Option<MemPermit<'static>> = None;
-        if entries.is_empty()
+        if collected.supplied_count == 0
+            && collected.entries.is_empty()
             && !std::io::stdin().is_terminal() {
                 let budget = mem_budget();
                 let mut permit = MemPermit { budget, need: 0 };
@@ -1118,7 +1273,10 @@ fn run() -> Result<Config> {
                     stdin_buf = Some(buf);
                 }
             }
-        if entries.is_empty() && stdin_buf.is_none() {
+        if collected.supplied_count > 0 {
+            resolve_invocation_output(&mut config, &collected)?;
+        }
+        if collected.entries.is_empty() && stdin_buf.is_none() {
             eprintln!("  {}", msg().no_input_files);
             eprintln!("  {}\n", msg().drop_hint);
             HAD_ERRORS.store(true, Ordering::Relaxed);
@@ -1127,8 +1285,10 @@ fn run() -> Result<Config> {
         if config.max_bytes.is_some() && stdin_buf.is_some() {
             anyhow::bail!("{}", msg().err_max_with_stdin);
         }
-        if entries.len() > 1 && config.output.is_some() && !config.merge {
-            config.output_is_dir = true;
+        if stdin_buf.is_some() {
+            if let Some(raw_out) = config.output.as_deref() {
+                validate_stdin_output_target(raw_out)?;
+            }
         }
         #[cfg(not(feature = "bg"))]
         if config.cut {
@@ -1161,7 +1321,7 @@ fn run() -> Result<Config> {
                 atomic_write(&out, &bytes)?;
             }
         } else {
-            process_all(entries, &config);
+            process_all(collected.entries, &config);
         }
         return Ok(config);
     }
@@ -1226,58 +1386,344 @@ fn run() -> Result<Config> {
         return Ok(config);
     }
 
-    let entries = collect_input_files(&args[1..]);
-    if entries.is_empty() {
+    let collected = collect_input_files(&args[1..]);
+    if collected.had_errors {
+        HAD_ERRORS.store(true, Ordering::Relaxed);
+    }
+    if collected.entries.is_empty() {
         eprintln!("  {}", msg().no_valid_files);
         HAD_ERRORS.store(true, Ordering::Relaxed);
         return Ok(config);
     }
 
-    process_all(entries, &config);
+    process_all(collected.entries, &config);
     Ok(config)
 }
 
-// ── collect_input_files ───────────────────────────────────────
+// ── collect_input_files & invocation output resolution ───────
 
-fn collect_input_files(paths: &[String]) -> Vec<InputEntry> {
-    let exts = [
-        "jpg","jpeg","png","webp","avif","jxl","ico","tiff","tif","qoi","bmp","gif",
-        "heic","heif","hif",
-        "cr2","cr3","crw","nef","nrw",
-        "arw","srf","sr2","dng",
-        "raf","orf","pef","rw2",
-        "mrw","mef","erf","kdc",
-        "dcs","dcr","srw","iiq",
-        "3fr","mos","x3f","ari",
-        "svg","svgz",
-        "tga","pnm","pbm","pgm","ppm","pam",
-        "dds","hdr","exr","ff",
-    ];
-    let mut result = Vec::new();
-    for raw in paths {
-        let path = Path::new(raw);
-        if path.is_file() {
-            let root = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            result.push(InputEntry { file: path.to_path_buf(), root, direct_file: true });
-        } else if path.is_dir() {
-            let root = path.to_path_buf();
-            for entry in jwalk::WalkDir::new(path)
-                .skip_hidden(false)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                if entry.file_type().is_file() {
-                    let sub = entry.path();
-                    if let Some(ext) = sub.extension().and_then(|e| e.to_str()) {
-                        if exts.contains(&ext.to_lowercase().as_str()) {
-                            result.push(InputEntry { file: sub, root: root.clone(), direct_file: false });
+struct CollectedInputs {
+    entries: Vec<InputEntry>,
+    supplied_count: usize,
+    any_dir_supplied: bool,
+    had_errors: bool,
+}
+
+fn has_trailing_dir_sep(raw: &str) -> bool {
+    raw.ends_with('/') || raw.ends_with('\\')
+}
+
+fn trim_trailing_dir_seps(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return None;
+    }
+    Some(trimmed)
+}
+
+enum DestProbe {
+    Absent,
+    Dir,
+    File,
+    Other,
+}
+
+fn probe_output_destination(raw: &str) -> Result<DestProbe> {
+    if raw.trim().is_empty() {
+        anyhow::bail!("{}", msg().err_output_unresolved.replacen("{}", raw, 1));
+    }
+    let path = Path::new(raw);
+    let path_fs = fs_path(path);
+    match fs::metadata(&path_fs) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                Ok(DestProbe::Dir)
+            } else if meta.is_file() {
+                Ok(DestProbe::File)
+            } else {
+                Ok(DestProbe::Other)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(&path_fs) {
+                Ok(_) => Ok(DestProbe::Other),
+                Err(se) if se.kind() == std::io::ErrorKind::NotFound => {
+                    if has_trailing_dir_sep(raw) {
+                        if let Some(trimmed) = trim_trailing_dir_seps(raw) {
+                            let t_fs = fs_path(Path::new(trimmed));
+                            match fs::metadata(&t_fs) {
+                                Ok(meta) if meta.is_file() => return Ok(DestProbe::File),
+                                Ok(meta) if meta.is_dir() => return Ok(DestProbe::Dir),
+                                Ok(_) => return Ok(DestProbe::Other),
+                                Err(te) if te.kind() == std::io::ErrorKind::NotFound => {
+                                    if fs::symlink_metadata(&t_fs).is_ok() {
+                                        return Ok(DestProbe::Other);
+                                    }
+                                }
+                                Err(te) => {
+                                    return Err(te).with_context(|| {
+                                        msg().err_output_unresolved.replacen("{}", raw, 1)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(DestProbe::Absent)
+                }
+                Err(se) => Err(se).with_context(|| {
+                    msg().err_output_unresolved.replacen("{}", raw, 1)
+                }),
+            }
+        }
+        Err(e) => {
+            if has_trailing_dir_sep(raw) {
+                if let Some(trimmed) = trim_trailing_dir_seps(raw) {
+                    if let Ok(meta) = fs::metadata(fs_path(Path::new(trimmed))) {
+                        if meta.is_file() {
+                            return Ok(DestProbe::File);
                         }
                     }
                 }
             }
+            Err(e).with_context(|| msg().err_output_unresolved.replacen("{}", raw, 1))
         }
     }
-    result
+}
+
+fn validate_stdin_output_target(raw: &str) -> Result<()> {
+    let trailing_sep = has_trailing_dir_sep(raw);
+    match probe_output_destination(raw)? {
+        DestProbe::Dir => {
+            anyhow::bail!("{}", msg().err_output_is_dir.replacen("{}", raw, 1));
+        }
+        DestProbe::Absent if trailing_sep => {
+            anyhow::bail!("{}", msg().err_output_is_dir.replacen("{}", raw, 1));
+        }
+        DestProbe::File if trailing_sep => {
+            anyhow::bail!("{}", msg().err_output_not_dir.replacen("{}", raw, 1));
+        }
+        DestProbe::Other => {
+            anyhow::bail!("{}", msg().err_output_unresolved.replacen("{}", raw, 1));
+        }
+        DestProbe::Absent | DestProbe::File => Ok(()),
+    }
+}
+
+fn check_target_against_originals(
+    target: &Path,
+    target_exists: bool,
+    entries: &[InputEntry],
+) -> Result<()> {
+    for entry in entries {
+        if same_path(target, &entry.file) {
+            anyhow::bail!(
+                "{}",
+                msg().err_overwrite.replacen("{}", &entry.file.display().to_string(), 1)
+            );
+        }
+    }
+    if target_exists {
+        let target_id = file_identity(target).with_context(|| {
+            msg().err_output_unresolved.replacen("{}", &target.display().to_string(), 1)
+        })?;
+        for entry in entries {
+            let entry_id = file_identity(&entry.file).with_context(|| {
+                msg().err_output_unresolved.replacen("{}", &entry.file.display().to_string(), 1)
+            })?;
+            if target_id == entry_id {
+                anyhow::bail!(
+                    "{}",
+                    msg().err_overwrite.replacen("{}", &entry.file.display().to_string(), 1)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_invocation_output(config: &mut Config, collected: &CollectedInputs) -> Result<()> {
+    config.output_is_dir = false;
+    let Some(raw) = config.output.as_deref() else {
+        return Ok(());
+    };
+    let trailing_sep = has_trailing_dir_sep(raw);
+    let dir_workflow = collected.supplied_count > 1
+        || collected.any_dir_supplied
+        || collected.entries.len() > 1;
+    let probe = probe_output_destination(raw)?;
+
+    if dir_workflow || trailing_sep || matches!(probe, DestProbe::Dir) {
+        match probe {
+            DestProbe::Dir | DestProbe::Absent => {
+                config.output_is_dir = true;
+                Ok(())
+            }
+            DestProbe::File => {
+                let target = if trailing_sep {
+                    trim_trailing_dir_seps(raw)
+                        .map(Path::new)
+                        .unwrap_or_else(|| Path::new(raw))
+                } else {
+                    Path::new(raw)
+                };
+                check_target_against_originals(target, true, &collected.entries)?;
+                anyhow::bail!("{}", msg().err_output_not_dir.replacen("{}", raw, 1));
+            }
+            DestProbe::Other => {
+                anyhow::bail!("{}", msg().err_output_unresolved.replacen("{}", raw, 1));
+            }
+        }
+    } else {
+        match probe {
+            DestProbe::Absent => {
+                check_target_against_originals(Path::new(raw), false, &collected.entries)?;
+                config.output_is_dir = false;
+                Ok(())
+            }
+            DestProbe::File => {
+                check_target_against_originals(Path::new(raw), true, &collected.entries)?;
+                config.output_is_dir = false;
+                Ok(())
+            }
+            DestProbe::Dir => unreachable!(),
+            DestProbe::Other => {
+                anyhow::bail!("{}", msg().err_output_unresolved.replacen("{}", raw, 1));
+            }
+        }
+    }
+}
+
+const SUPPORTED_INPUT_EXTS: &[&str] = &[
+    "jpg","jpeg","png","webp","avif","jxl","ico","tiff","tif","qoi","bmp","gif",
+    "heic","heif","hif",
+    "cr2","cr3","crw","nef","nrw",
+    "arw","srf","sr2","dng",
+    "raf","orf","pef","rw2",
+    "mrw","mef","erf","kdc",
+    "dcs","dcr","srw","iiq",
+    "3fr","mos","x3f","ari",
+    "svg","svgz",
+    "tga","pnm","pbm","pgm","ppm","pam",
+    "dds","hdr","exr","ff",
+];
+
+fn collect_jwalk_entries<I>(
+    root: &Path,
+    meta_path: &Path,
+    raw: &str,
+    items: I,
+    exts: &[&str],
+    result: &mut Vec<InputEntry>,
+    had_errors: &mut bool,
+) where
+    I: IntoIterator<Item = jwalk::Result<jwalk::DirEntry<((), ())>>>,
+{
+    let rebased = meta_path != root;
+    let rebase = |raw_sub: PathBuf| -> PathBuf {
+        if rebased {
+            raw_sub
+                .strip_prefix(meta_path)
+                .map(|rel| root.join(rel))
+                .unwrap_or(raw_sub)
+        } else {
+            raw_sub
+        }
+    };
+    for item in items {
+        match item {
+            Ok(entry) => {
+                if let Some(err) = entry.read_children_error.as_ref() {
+                    *had_errors = true;
+                    let err_path = err
+                        .path()
+                        .map(|p| rebase(p.to_path_buf()).display().to_string())
+                        .unwrap_or_else(|| rebase(entry.path()).display().to_string());
+                    eprintln!(
+                        "  {} — {}",
+                        msg().err_input_access.replacen("{}", &err_path, 1),
+                        err
+                    );
+                }
+                if entry.file_type().is_file() {
+                    let sub = rebase(entry.path());
+                    if let Some(ext) = sub.extension().and_then(|e| e.to_str()) {
+                        if exts.contains(&ext.to_lowercase().as_str()) {
+                            result.push(InputEntry {
+                                file: sub,
+                                root: root.to_path_buf(),
+                                direct_file: false,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                *had_errors = true;
+                let err_path = err
+                    .path()
+                    .map(|p| rebase(p.to_path_buf()).display().to_string())
+                    .unwrap_or_else(|| raw.to_string());
+                eprintln!(
+                    "  {} — {}",
+                    msg().err_input_access.replacen("{}", &err_path, 1),
+                    err
+                );
+            }
+        }
+    }
+}
+
+fn collect_input_files(paths: &[String]) -> CollectedInputs {
+    let mut result = Vec::new();
+    let mut any_dir_supplied = false;
+    let mut had_errors = false;
+    for raw in paths {
+        let path = Path::new(raw);
+        let meta_path = fs_path(path);
+        match fs::metadata(&meta_path) {
+            Ok(meta) if meta.is_file() => {
+                let root = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                result.push(InputEntry { file: path.to_path_buf(), root, direct_file: true });
+            }
+            Ok(meta) if meta.is_dir() => {
+                any_dir_supplied = true;
+                let root = path.to_path_buf();
+                collect_jwalk_entries(
+                    &root,
+                    &meta_path,
+                    raw,
+                    jwalk::WalkDir::new(&meta_path).skip_hidden(false),
+                    SUPPORTED_INPUT_EXTS,
+                    &mut result,
+                    &mut had_errors,
+                );
+            }
+            Ok(_) => {
+                had_errors = true;
+                eprintln!(
+                    "  {}",
+                    msg().err_input_access.replacen("{}", raw, 1)
+                );
+            }
+            Err(err) => {
+                had_errors = true;
+                eprintln!(
+                    "  {} — {}",
+                    msg().err_input_access.replacen("{}", raw, 1),
+                    err
+                );
+            }
+        }
+    }
+    CollectedInputs {
+        entries: result,
+        supplied_count: paths.len(),
+        any_dir_supplied,
+        had_errors,
+    }
 }
 
 // ── group_by_root ─────────────────────────────────────────────
@@ -1387,8 +1833,83 @@ fn easter_index(fl: &str) -> Option<usize> {
     Some(idx)
 }
 
+#[derive(Debug)]
+enum OutputDirProbe {
+    Available,
+    Occupied,
+    Unresolved(std::io::Error),
+}
+
 fn is_directory_empty(path: &Path) -> bool {
-    fs::read_dir(fs_path(path)).map(|mut d| d.next().is_none()).unwrap_or(true)
+    fs::read_dir(fs_path(path)).map(|mut d| d.next().is_none()).unwrap_or(false)
+}
+
+fn probe_output_dir(path: &Path) -> OutputDirProbe {
+    let path_fs = fs_path(path);
+    match fs::symlink_metadata(&path_fs) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputDirProbe::Available,
+        Err(e) => OutputDirProbe::Unresolved(e),
+        Ok(meta) => {
+            if meta.is_dir() {
+                if is_directory_empty(path) {
+                    OutputDirProbe::Available
+                } else {
+                    OutputDirProbe::Occupied
+                }
+            } else if meta.file_type().is_symlink() {
+                match fs::metadata(&path_fs) {
+                    Ok(target) if target.is_dir() => {
+                        if is_directory_empty(path) {
+                            OutputDirProbe::Available
+                        } else {
+                            OutputDirProbe::Occupied
+                        }
+                    }
+                    Ok(_) => OutputDirProbe::Occupied,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputDirProbe::Occupied,
+                    Err(e) => OutputDirProbe::Unresolved(e),
+                }
+            } else {
+                OutputDirProbe::Occupied
+            }
+        }
+    }
+}
+
+fn probe_parent_dir(path: &Path) -> OutputDirProbe {
+    let path_fs = fs_path(path);
+    match fs::symlink_metadata(&path_fs) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputDirProbe::Available,
+        Err(e) => OutputDirProbe::Unresolved(e),
+        Ok(meta) => {
+            if meta.is_dir() {
+                if fs::read_dir(&path_fs).is_ok() {
+                    OutputDirProbe::Available
+                } else {
+                    OutputDirProbe::Occupied
+                }
+            } else if meta.file_type().is_symlink() {
+                match fs::metadata(&path_fs) {
+                    Ok(target) if target.is_dir() => {
+                        if fs::read_dir(&path_fs).is_ok() {
+                            OutputDirProbe::Available
+                        } else {
+                            OutputDirProbe::Occupied
+                        }
+                    }
+                    Ok(_) => OutputDirProbe::Occupied,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputDirProbe::Occupied,
+                    Err(e) => OutputDirProbe::Unresolved(e),
+                }
+            } else {
+                OutputDirProbe::Occupied
+            }
+        }
+    }
+}
+
+fn dir_may_have_entries(path: &Path) -> bool {
+    !matches!(probe_output_dir(path), OutputDirProbe::Available)
 }
 
 #[cfg(target_os = "windows")]
@@ -1423,42 +1944,40 @@ fn local_now() -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-fn unique_output_dir(base: &Path) -> PathBuf {
-    if !(fs_path(base).exists() && !is_directory_empty(base)) {
-        return base.to_path_buf();
-    }
+fn unique_output_dir_timestamped_with<F>(
+    base: &Path,
+    used: &mut HashSet<String>,
+    mut probe: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(&Path) -> OutputDirProbe,
+{
     let (y, mo, d, h, mi, s) = local_now();
     let stamp = format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, mi, s);
     let mut candidate = PathBuf::from(format!("{}_{}", base.display(), stamp));
-    let mut guard = 0u32;
-    while fs_path(&candidate).exists() && !is_directory_empty(&candidate) {
-        candidate = PathBuf::from(format!(
-            "{}_{}_{}",
-            base.display(),
-            stamp,
-            fastrand::u32(100..999)
-        ));
-        guard += 1;
-        if guard > 100 {
-            break;
+    for guard in 0..=256u32 {
+        if !used.contains(&normalized_path_key(&candidate)) {
+            match probe(&candidate) {
+                OutputDirProbe::Available => {
+                    used.insert(normalized_path_key(&candidate));
+                    return Ok(candidate);
+                }
+                OutputDirProbe::Unresolved(err) => {
+                    return Err(err).with_context(|| {
+                        msg().err_output_unresolved
+                            .replacen("{}", &candidate.display().to_string(), 1)
+                    });
+                }
+                OutputDirProbe::Occupied => {}
+            }
         }
-    }
-    candidate
-}
-
-fn unique_output_dir_reserved(base: &Path, used: &mut HashSet<String>) -> PathBuf {
-    let collides = |p: &Path| {
-        (fs_path(p).exists() && !is_directory_empty(p)) || used.contains(&normalized_path_key(p))
-    };
-    if !collides(base) {
-        used.insert(normalized_path_key(base));
-        return base.to_path_buf();
-    }
-    let (y, mo, d, h, mi, s) = local_now();
-    let stamp = format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, mi, s);
-    let mut candidate = PathBuf::from(format!("{}_{}", base.display(), stamp));
-    let mut guard = 0u32;
-    while collides(&candidate) {
+        if guard == 256 {
+            anyhow::bail!(
+                "{}",
+                msg().err_output_unresolved
+                    .replacen("{}", &base.display().to_string(), 1)
+            );
+        }
         if guard < 100 {
             candidate = PathBuf::from(format!(
                 "{}_{}_{}",
@@ -1475,10 +1994,76 @@ fn unique_output_dir_reserved(base: &Path, used: &mut HashSet<String>) -> PathBu
                 guard
             ));
         }
-        guard += 1;
     }
-    used.insert(normalized_path_key(&candidate));
-    candidate
+    unreachable!()
+}
+
+fn unique_output_dir_reserved_with<F>(
+    base: &Path,
+    used: &mut HashSet<String>,
+    mut probe: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(&Path) -> OutputDirProbe,
+{
+    if !used.contains(&normalized_path_key(base)) {
+        match probe(base) {
+            OutputDirProbe::Available => {
+                used.insert(normalized_path_key(base));
+                return Ok(base.to_path_buf());
+            }
+            OutputDirProbe::Unresolved(err) => {
+                return Err(err).with_context(|| {
+                    msg().err_output_unresolved
+                        .replacen("{}", &base.display().to_string(), 1)
+                });
+            }
+            OutputDirProbe::Occupied => {}
+        }
+    }
+    unique_output_dir_timestamped_with(base, used, probe)
+}
+
+#[cfg(test)]
+fn unique_output_dir(base: &Path) -> Result<PathBuf> {
+    let mut used = HashSet::new();
+    unique_output_dir_reserved(base, &mut used)
+}
+
+fn unique_output_dir_reserved(base: &Path, used: &mut HashSet<String>) -> Result<PathBuf> {
+    unique_output_dir_reserved_with(base, used, probe_output_dir)
+}
+
+fn resolve_usable_parent_dir_with<FP, FC>(
+    base: &Path,
+    used: &mut HashSet<String>,
+    mut probe_parent: FP,
+    probe_candidate: FC,
+) -> Result<PathBuf>
+where
+    FP: FnMut(&Path) -> OutputDirProbe,
+    FC: FnMut(&Path) -> OutputDirProbe,
+{
+    if !used.contains(&normalized_path_key(base)) {
+        match probe_parent(base) {
+            OutputDirProbe::Available => {
+                used.insert(normalized_path_key(base));
+                return Ok(base.to_path_buf());
+            }
+            OutputDirProbe::Unresolved(err) => {
+                return Err(err).with_context(|| {
+                    msg().err_output_unresolved
+                        .replacen("{}", &base.display().to_string(), 1)
+                });
+            }
+            OutputDirProbe::Occupied => {}
+        }
+    }
+    unique_output_dir_timestamped_with(base, used, probe_candidate)
+}
+
+fn resolve_usable_parent_dir(base: &Path, used: &mut HashSet<String>) -> Result<PathBuf> {
+    resolve_usable_parent_dir_with(base, used, probe_parent_dir, probe_output_dir)
 }
 
 // ── process_files ─────────────────────────────────────────────
@@ -1538,7 +2123,7 @@ fn cut_workers_for_budget(budget: u64, per_frame: u64, cpus: usize) -> usize {
 
 fn probe_frame_need(path: &Path, config: &Config) -> Option<u64> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(fs_path(path)).ok()?;
     let mut limited = Read::take(file, CUT_PROBE_BYTES);
     let mut head = Vec::new();
     limited.read_to_end(&mut head).ok()?;
@@ -1643,6 +2228,56 @@ fn write_preview(img: &image::DynamicImage, config: &Config, stem: &str) -> Resu
     write_preview_avoiding(img, config, stem, None)
 }
 
+fn publish_preview_with<F>(
+    dir: &Path,
+    stem: &str,
+    avoid: Option<&HashSet<String>>,
+    write: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&mut fs::File) -> std::io::Result<()>,
+{
+    let anchor = dir.join(format!("{}_preview.png", stem));
+    let (mut guard, mut file) = create_exclusive_temp_near(&anchor)
+        .with_context(|| msg().err_png.replacen("{}", &dir.display().to_string(), 1))?;
+    write(&mut file).with_context(|| msg().err_png.replacen("{}", &dir.display().to_string(), 1))?;
+    file.flush()
+        .with_context(|| msg().err_png.replacen("{}", &dir.display().to_string(), 1))?;
+    drop(file);
+
+    let mut counter = 0u32;
+    loop {
+        let candidate = if counter == 0 {
+            dir.join(format!("{}_preview.png", stem))
+        } else if counter <= 1000 {
+            dir.join(format!("{}_preview_{}.png", stem, counter))
+        } else {
+            dir.join(format!(
+                "{}_preview_{:08x}{:08x}.png",
+                stem,
+                fastrand::u32(..),
+                counter
+            ))
+        };
+        counter = counter.saturating_add(1);
+        if avoid.is_some_and(|set| set.contains(&normalized_path_key(&candidate))) {
+            continue;
+        }
+        match rename_no_replace(guard.path(), &candidate) {
+            Ok(()) => {
+                guard.disarm();
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    msg().err_png.replacen("{}", &candidate.display().to_string(), 1)
+                });
+            }
+        }
+    }
+}
+
 fn write_preview_avoiding(
     img: &image::DynamicImage,
     config: &Config,
@@ -1694,43 +2329,7 @@ fn write_preview_avoiding(
         .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
         .with_context(|| msg().err_png.replacen("{}", &dir.display().to_string(), 1))?;
 
-    let mut counter = 0u32;
-    let (path, mut file) = loop {
-        let candidate = if counter == 0 {
-            dir.join(format!("{}_preview.png", stem))
-        } else if counter <= 1000 {
-            dir.join(format!("{}_preview_{}.png", stem, counter))
-        } else {
-            dir.join(format!(
-                "{}_preview_{:08x}{:08x}.png",
-                stem,
-                fastrand::u32(..),
-                counter
-            ))
-        };
-        counter += 1;
-        if avoid.is_some_and(|set| set.contains(&normalized_path_key(&candidate))) {
-            continue;
-        }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(fs_path(&candidate))
-        {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    msg().err_png.replacen("{}", &candidate.display().to_string(), 1)
-                });
-            }
-        }
-    };
-    if let Err(e) = file.write_all(&png_bytes) {
-        drop(file);
-        let _ = fs::remove_file(fs_path(&path));
-        return Err(e).with_context(|| msg().err_png.replacen("{}", &path.display().to_string(), 1));
-    }
+    let path = publish_preview_with(&dir, stem, avoid, |file| file.write_all(&png_bytes))?;
     eprintln!("  preview  {}", path.display());
     Ok(())
 }
@@ -1763,7 +2362,6 @@ fn process_all(entries: Vec<InputEntry>, config: &Config) {
     }
     let total = entries.len();
     let pools = partition_into_pools(entries);
-    HAD_ERRORS.store(false, Ordering::Relaxed);
     if let Some(max_bytes) = config.max_bytes {
         if pools.len() > 1 {
             if config.merge && total > 1 {
@@ -1773,7 +2371,14 @@ fn process_all(entries: Vec<InputEntry>, config: &Config) {
                 return;
             }
             let start = std::time::Instant::now();
-            let (final_tasks, output_bases) = plan_multi_pool_tasks(&pools, config);
+            let (final_tasks, output_bases) = match plan_multi_pool_tasks(&pools, config) {
+                Ok(planned) => planned,
+                Err(err) => {
+                    eprintln!("  {} {:#}", msg().mayday_captain, err);
+                    HAD_ERRORS.store(true, Ordering::Relaxed);
+                    return;
+                }
+            };
             let total = final_tasks.len();
             if total == 0 {
                 captain_log(0);
@@ -1787,8 +2392,15 @@ fn process_all(entries: Vec<InputEntry>, config: &Config) {
             return;
         }
     }
+    let mut shared_used_paths: HashSet<String> = HashSet::new();
+    let mut shared_used_out_dirs: HashSet<String> = HashSet::new();
     for pool in &pools {
-        process_files(&pool.entries, config);
+        process_files_with_shared(
+            &pool.entries,
+            config,
+            &mut shared_used_paths,
+            &mut shared_used_out_dirs,
+        );
     }
 }
 
@@ -1813,22 +2425,116 @@ fn fill_braces(template: &str, args: &[String]) -> String {
     out
 }
 
+type PlannedTasks = (Vec<(PathBuf, PathBuf)>, PathBuf);
+type PlannedMultiPoolTasks = (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>);
+
+#[cfg(test)]
 fn plan_pool_tasks(
     entries: &[InputEntry],
     config: &Config,
     used_paths: &mut HashSet<String>,
-) -> (Vec<(PathBuf, PathBuf)>, PathBuf) {
+) -> Result<PlannedTasks> {
+    let mut used_out_dirs = HashSet::new();
+    plan_pool_tasks_with_dirs(entries, config, used_paths, &mut used_out_dirs)
+}
+
+fn plan_pool_tasks_with_dirs(
+    entries: &[InputEntry],
+    config: &Config,
+    used_paths: &mut HashSet<String>,
+    used_out_dirs: &mut HashSet<String>,
+) -> Result<PlannedTasks> {
+    plan_pool_tasks_inner(
+        entries,
+        config,
+        used_paths,
+        used_out_dirs,
+        is_on_removable_drive,
+        exe_dir,
+    )
+}
+
+fn plan_pool_tasks_inner<F, A>(
+    entries: &[InputEntry],
+    config: &Config,
+    used_paths: &mut HashSet<String>,
+    used_out_dirs: &mut HashSet<String>,
+    is_removable: F,
+    default_removable_anchor: A,
+) -> Result<PlannedTasks>
+where
+    F: Fn(&Path) -> bool,
+    A: FnOnce() -> PathBuf,
+{
     let total = entries.len();
     let grouped = group_by_root(entries);
     let single_file_mode = total == 1 && entries[0].direct_file;
     let multi_root = grouped.len() > 1;
+    let relocate_anchor: Option<&Path> = config.output_dir();
 
-    let any_removable = grouped.keys().any(|r| is_on_removable_drive(r));
+    let any_removable = grouped.keys().any(|r| is_removable(r));
+    let removable_anchor: Option<PathBuf> = any_removable.then(|| {
+        relocate_anchor
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_removable_anchor)
+    });
+    let mut removable_loose_dir: Option<PathBuf> = None;
+    let mut removable_parent_base: Option<PathBuf> = None;
+    if any_removable && !single_file_mode {
+        let anchor = removable_anchor.as_deref().unwrap();
+        let base_root = anchor.join(out_root_name(config));
+        let mut has_loose = false;
+        let mut has_folder = false;
+        for root in grouped.keys() {
+            let is_loose = entries
+                .iter()
+                .filter(|e| &e.root == root)
+                .all(|e| e.direct_file);
+            if is_loose {
+                has_loose = true;
+            } else {
+                has_folder = true;
+            }
+        }
+        if has_loose && has_folder {
+            let base_already_used = used_out_dirs.contains(&normalized_path_key(&base_root));
+            let shared_loose = unique_output_dir_reserved(&base_root, used_out_dirs)?;
+            removable_parent_base = if shared_loose == base_root {
+                Some(shared_loose.clone())
+            } else if !base_already_used {
+                match probe_parent_dir(&base_root) {
+                    OutputDirProbe::Available => {
+                        used_out_dirs.insert(normalized_path_key(&base_root));
+                        Some(base_root)
+                    }
+                    OutputDirProbe::Occupied => Some(shared_loose.clone()),
+                    OutputDirProbe::Unresolved(err) => {
+                        return Err(err).with_context(|| {
+                            msg().err_output_unresolved
+                                .replacen("{}", &base_root.display().to_string(), 1)
+                        });
+                    }
+                }
+            } else {
+                Some(shared_loose.clone())
+            };
+            removable_loose_dir = Some(shared_loose);
+        } else if has_loose {
+            removable_loose_dir = Some(unique_output_dir_reserved(&base_root, used_out_dirs)?);
+        } else if has_folder {
+            removable_parent_base = Some(resolve_usable_parent_dir(&base_root, used_out_dirs)?);
+        }
+    }
 
     let unified_base: Option<PathBuf> = if multi_root && !any_removable {
-        let roots: Vec<&PathBuf> = grouped.keys().collect();
-        let common = find_common_parent(roots);
-        Some(common.join(out_root_name(config)))
+        let base_anchor = relocate_anchor.map(Path::to_path_buf).unwrap_or_else(|| {
+            let roots: Vec<&PathBuf> = grouped.keys().collect();
+            find_common_parent(roots)
+        });
+        Some(resolve_usable_parent_dir(
+            &base_anchor.join(out_root_name(config)),
+            used_out_dirs,
+        )?)
     } else {
         None
     };
@@ -1850,46 +2556,64 @@ fn plan_pool_tasks(
         };
 
     let mut tasks: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
-    let mut used_out_dirs: HashSet<String> = HashSet::new();
     for (root, files) in &grouped {
         let out_dir = if any_removable {
+            let anchor = removable_anchor.as_deref().unwrap();
             if single_file_mode {
-                unique_output_dir(&exe_dir().join(out_root_name(config)))
+                if config.explicit_output_file().is_some() {
+                    root.clone()
+                } else {
+                    unique_output_dir_reserved(
+                        &anchor.join(out_root_name(config)),
+                        used_out_dirs,
+                    )?
+                }
             } else {
                 let is_loose = entries.iter().filter(|e| &e.root == root).all(|e| e.direct_file);
                 if is_loose {
-                    unique_output_dir(&exe_dir().join(out_root_name(config)))
+                    removable_loose_dir.clone().unwrap()
                 } else {
                     let root_name = root.file_name()
                         .unwrap_or_else(|| std::ffi::OsStr::new("unknown"))
                         .to_string_lossy();
+                    let base = removable_parent_base.as_ref().unwrap();
                     unique_output_dir_reserved(
-                        &exe_dir().join(out_root_name(config)).join(format!("{}{}", root_name, out_sub_suffix(config))),
-                        &mut used_out_dirs,
-                    )
+                        &base.join(format!("{}{}", root_name, out_sub_suffix(config))),
+                        used_out_dirs,
+                    )?
                 }
             }
         } else if single_file_mode {
-            root.clone()
+            relocate_anchor
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.clone())
         } else if loose_files {
-            unique_output_dir(&root.join(out_root_name(config)))
+            let anchor = relocate_anchor.unwrap_or(root);
+            unique_output_dir_reserved(&anchor.join(out_root_name(config)), used_out_dirs)?
         } else if flat_single_folder {
-            let parent = root.parent().unwrap_or(root);
-            unique_output_dir(&parent.join(out_root_name(config)))
+            let parent = relocate_anchor.unwrap_or_else(|| root.parent().unwrap_or(root));
+            unique_output_dir_reserved(&parent.join(out_root_name(config)), used_out_dirs)?
         } else if let Some(ref base) = unified_base {
             let root_name = root.file_name()
                 .unwrap_or_else(|| std::ffi::OsStr::new("unknown"))
                 .to_string_lossy();
             unique_output_dir_reserved(
                 &base.join(format!("{}{}", root_name, out_sub_suffix(config))),
-                &mut used_out_dirs,
-            )
+                used_out_dirs,
+            )?
         } else {
-            let parent = root.parent().unwrap_or(root);
+            let parent = relocate_anchor.unwrap_or_else(|| root.parent().unwrap_or(root));
             let root_name = root.file_name()
                 .unwrap_or_else(|| std::ffi::OsStr::new("unknown"))
                 .to_string_lossy();
-            unique_output_dir(&parent.join(out_root_name(config)).join(format!("{}{}", root_name, out_sub_suffix(config))))
+            let base = resolve_usable_parent_dir(
+                &parent.join(out_root_name(config)),
+                used_out_dirs,
+            )?;
+            unique_output_dir_reserved(
+                &base.join(format!("{}{}", root_name, out_sub_suffix(config))),
+                used_out_dirs,
+            )?
         };
 
         for (file, rel) in files {
@@ -1897,12 +2621,21 @@ fn plan_pool_tasks(
         }
     }
 
-    let output_base: PathBuf = if let Some(ref out) = config.output {
-        Path::new(out).parent()
+    let output_base: PathBuf = if let Some(out) = config.explicit_output_file() {
+        out.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
-    } else if any_removable || !multi_root {
+    } else if any_removable {
+        if multi_root {
+            removable_parent_base
+                .or(removable_loose_dir)
+                .or_else(|| tasks.first().map(|(_, d, _)| d.clone()))
+                .unwrap_or_default()
+        } else {
+            tasks.first().map(|(_, d, _)| d.clone()).unwrap_or_default()
+        }
+    } else if !multi_root {
         tasks.first().map(|(_, d, _)| d.clone()).unwrap_or_default()
     } else {
         unified_base.unwrap_or_default()
@@ -1924,12 +2657,12 @@ fn plan_pool_tasks(
             .unwrap_or(output_dir);
         let check_disk = *disk_check_cache
             .entry(normalized_path_key(parent))
-            .or_insert_with(|| fs_path(parent).exists() && !is_directory_empty(parent));
+            .or_insert_with(|| dir_may_have_entries(parent));
         let path_collision = used_paths.contains(&normalized_path_key(&base))
             || (check_disk && fs_path(&base).exists())
             || same_path(&base, input);
 
-        let final_path = if (config.output.is_none() || config.output_is_dir) && path_collision {
+        let final_path = if !config.allows_explicit_replace() && path_collision {
             let stem = input.file_stem().unwrap_or_default().to_string_lossy();
             let ext = config.format.extension();
             let suffix = if config.keep_names { String::new() } else { build_suffix(config) };
@@ -1951,14 +2684,15 @@ fn plan_pool_tasks(
         final_tasks.push((input.clone(), final_path));
     }
 
-    (final_tasks, output_base)
+    Ok((final_tasks, output_base))
 }
 
 fn plan_multi_pool_tasks(
     pools: &[Pool],
     config: &Config,
-) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) {
+) -> Result<PlannedMultiPoolTasks> {
     let mut used_paths: HashSet<String> = HashSet::new();
+    let mut used_out_dirs: HashSet<String> = HashSet::new();
     for pool in pools {
         for entry in &pool.entries {
             used_paths.insert(normalized_path_key(&entry.file));
@@ -1971,16 +2705,22 @@ fn plan_multi_pool_tasks(
         if pool.entries.is_empty() {
             continue;
         }
-        let (mut pool_tasks, base) = plan_pool_tasks(&pool.entries, config, &mut used_paths);
+        let (mut pool_tasks, base) =
+            plan_pool_tasks_with_dirs(&pool.entries, config, &mut used_paths, &mut used_out_dirs)?;
         all_tasks.append(&mut pool_tasks);
         if !base.as_os_str().is_empty() && seen_bases.insert(normalized_path_key(&base)) {
             output_bases.push(base);
         }
     }
-    (all_tasks, output_bases)
+    Ok((all_tasks, output_bases))
 }
 
-fn process_files(entries: &[InputEntry], config: &Config) {
+fn process_files_with_shared(
+    entries: &[InputEntry],
+    config: &Config,
+    shared_used_paths: &mut HashSet<String>,
+    shared_used_out_dirs: &mut HashSet<String>,
+) {
     let total = entries.len();
     if total == 0 { captain_log(0); return; }
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -1988,13 +2728,24 @@ fn process_files(entries: &[InputEntry], config: &Config) {
     set_avif_threads(total, max_workers);
 
     if config.merge && total > 1 {
-        process_merge(entries, config);
+        process_merge_with_dirs(entries, config, shared_used_out_dirs);
         return;
     }
 
     let start = std::time::Instant::now();
-    let mut used_paths: HashSet<String> = HashSet::new();
-    let (final_tasks, output_base) = plan_pool_tasks(entries, config, &mut used_paths);
+    let (final_tasks, output_base) = match plan_pool_tasks_with_dirs(
+        entries,
+        config,
+        shared_used_paths,
+        shared_used_out_dirs,
+    ) {
+        Ok(planned) => planned,
+        Err(err) => {
+            eprintln!("  {} {:#}", msg().mayday_captain, err);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
 
     captain_log(total);
     let m = msg();
@@ -2048,7 +2799,10 @@ fn process_files(entries: &[InputEntry], config: &Config) {
                     }
 
                     let (in_meta, out_meta) = match &result {
-                        Ok((out_path, _)) => (fs::metadata(input).ok(), fs::metadata(out_path).ok()),
+                        Ok((out_path, _)) => (
+                            fs::metadata(fs_path(input)).ok(),
+                            fs::metadata(fs_path(out_path)).ok(),
+                        ),
                         Err(_) => (None, None),
                     };
                     let in_size = in_meta.as_ref().map(|m| m.len()).unwrap_or(1);
@@ -2705,15 +3459,9 @@ fn finalize_staged_file(staged: &Path, final_path: &Path, allow_replace: bool) -
         return match fs::rename(&src, &dst) {
             Ok(()) => Ok(final_path.to_path_buf()),
             Err(err) if is_cross_device_err(&err) => {
-                let tmp = temp_path(&dst);
-                if let Err(e) = fs::copy(&src, &tmp) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
-                if let Err(e) = fs::rename(&tmp, &dst) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
+                let mut guard = copy_file_to_exclusive_temp(&src, final_path)?;
+                fs::rename(guard.path(), &dst)?;
+                guard.disarm();
                 let _ = fs::remove_file(&src);
                 Ok(final_path.to_path_buf())
             }
@@ -2735,22 +3483,11 @@ fn finalize_staged_file(staged: &Path, final_path: &Path, allow_replace: bool) -
                 continue;
             }
             Err(err) if is_cross_device_err(&err) => {
-                let dst_fs = fs_path(&candidate);
-                let tmp = temp_path(&dst_fs);
-                if let Err(e) = fs::copy(&src, &tmp) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
-                match publish_temp_no_replace(&tmp, final_path, attempt) {
-                    Ok(published) => {
-                        let _ = fs::remove_file(&src);
-                        return Ok(published);
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(e);
-                    }
-                }
+                let mut guard = copy_file_to_exclusive_temp(&src, &candidate)?;
+                let published = publish_temp_no_replace(guard.path(), final_path, attempt)?;
+                guard.disarm();
+                let _ = fs::remove_file(&src);
+                return Ok(published);
             }
             Err(err) => return Err(err.into()),
         }
@@ -2784,7 +3521,7 @@ fn process_image_staged_with_cache(
     if fs_path(final_path).is_dir() {
         anyhow::bail!("{}", msg().err_output_is_dir.replacen("{}", &final_path.display().to_string(), 1));
     }
-    let in_bytes = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let in_bytes = fs::metadata(fs_path(input)).map(|m| m.len()).unwrap_or(0);
     let (raw, file_permit) = read_input_with_evict(input, evictor)?;
 
     let svg = if looks_like_svg(&raw) {
@@ -2811,7 +3548,7 @@ fn process_image_staged_with_cache(
                 page.apply_print_page(config);
                 let bytes = crate::pdf::page_pdf(page)?;
                 let out_bytes = bytes.len() as u64;
-                fs::write(fs_path(staged_path), &bytes)?;
+                write_exclusive_file(&fs_path(staged_path), &bytes)?;
                 return Ok(StagedEntry {
                     input_path: input.to_path_buf(),
                     final_path: final_path.to_path_buf(),
@@ -2853,7 +3590,7 @@ fn process_image_staged_with_cache(
     }
     let out_bytes = bytes.len() as u64;
     ensure_dir(staged_path)?;
-    fs::write(fs_path(staged_path), &bytes)?;
+    write_exclusive_file(&fs_path(staged_path), &bytes)?;
 
     Ok(StagedEntry {
         input_path: input.to_path_buf(),
@@ -2914,7 +3651,7 @@ fn encode_staged_from_cache(
     drop(encode_permit);
     let out_bytes = bytes.len() as u64;
     ensure_dir(staged_path)?;
-    fs::write(fs_path(staged_path), &bytes)?;
+    write_exclusive_file(&fs_path(staged_path), &bytes)?;
 
     Ok(Some(StagedEntry {
         input_path: prev.input_path.clone(),
@@ -3087,7 +3824,7 @@ fn effective_entry_suffix(entry: &StagedEntry, config: &Config) -> String {
 }
 
 fn recompute_max_entry_paths(entries: &mut [TaskOutcome], config: &Config) {
-    if config.keep_names || (config.output.is_some() && !config.output_is_dir) {
+    if config.keep_names || config.allows_explicit_replace() {
         return;
     }
     let base_suffix = build_suffix(config);
@@ -3120,7 +3857,7 @@ fn recompute_max_entry_paths(entries: &mut [TaskOutcome], config: &Config) {
             .unwrap_or_else(|| PathBuf::from("."));
         let check_disk = *disk_check_cache
             .entry(normalized_path_key(&parent))
-            .or_insert_with(|| fs_path(&parent).exists() && !is_directory_empty(&parent));
+            .or_insert_with(|| dir_may_have_entries(&parent));
         let stem = entry
             .input_path
             .file_stem()
@@ -3664,7 +4401,7 @@ fn run_max_engine(
     let mut in_total = 0u64;
     let mut out_total = 0u64;
 
-    let allow_replace = config.output.is_some() && !config.output_is_dir;
+    let allow_replace = config.allows_explicit_replace();
     for outcome in best.entries {
         match outcome {
             TaskOutcome::Ok(mut entry) => {
@@ -4178,11 +4915,8 @@ fn compute_output_path(
     let suffix = if config.keep_names { String::new() } else { build_suffix(config) };
     let out_filename = format!("{}{}.{}", stem, suffix, ext);
 
-    if let Some(ref out) = config.output {
-        if config.output_is_dir {
-            return PathBuf::from(out).join(out_filename.as_str());
-        }
-        return PathBuf::from(out);
+    if let Some(out) = config.explicit_output_file() {
+        return out.to_path_buf();
     }
 
     if let Some(rel) = rel_path {
@@ -5512,10 +6246,9 @@ fn process_image(
     let (raw, file_permit) = read_input(input)?;
     let t_read = t_total.elapsed();
 
-    let out_path = if config.output.is_some() && !config.output_is_dir {
-        PathBuf::from(config.output.as_deref().unwrap())
-    } else {
-        final_path.to_path_buf()
+    let out_path = match config.explicit_output_file() {
+        Some(out) => out.to_path_buf(),
+        None => final_path.to_path_buf(),
     };
     if same_path(&out_path, input) {
         anyhow::bail!("{}", msg().err_overwrite.replacen("{}", &input.display().to_string(), 1));
@@ -5531,7 +6264,7 @@ fn process_image(
         .as_ref()
         .map(|s| svg_render_dims((s.width, s.height), config));
 
-    let auto_named = config.output.is_none() || config.output_is_dir;
+    let auto_named = !config.allows_explicit_replace();
     if !config.sharpen && !config.scan && !config.crop && !config.cut && config.trim.is_none() && matches!(config.format, ImageFormat::Pdf) {
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
             if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
@@ -6047,6 +6780,35 @@ fn save_image(
     }
 }
 
+/// Owns a newly created temporary file and removes it on Drop unless disarmed.
+/// Only constructed after exclusive creation (`create_new(true)`) succeeds.
+struct TempFileGuard {
+    fs_path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(fs_path: PathBuf) -> Self {
+        Self { fs_path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.fs_path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.fs_path);
+        }
+    }
+}
+
 fn temp_path(out: &Path) -> PathBuf {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
@@ -6054,40 +6816,92 @@ fn temp_path(out: &Path) -> PathBuf {
     out.with_file_name(format!(".sm_{}_{:08x}_{:x}.tmp", pid, fastrand::u32(..), seq))
 }
 
+fn create_exclusive_temp_with<F>(
+    mut next_candidate: F,
+    max_attempts: usize,
+) -> std::io::Result<(TempFileGuard, fs::File)>
+where
+    F: FnMut(usize) -> PathBuf,
+{
+    for attempt in 0..max_attempts {
+        let candidate = next_candidate(attempt);
+        let cand_fs = fs_path(&candidate);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand_fs)
+        {
+            Ok(file) => return Ok((TempFileGuard::new(cand_fs), file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate a unique temporary file after retries",
+    ))
+}
+
+fn create_exclusive_temp_near(target: &Path) -> std::io::Result<(TempFileGuard, fs::File)> {
+    let target_fs = fs_path(target);
+    create_exclusive_temp_with(|_| temp_path(&target_fs), 256)
+}
+
+fn copy_file_to_exclusive_temp(src_fs: &Path, dst_for_dir: &Path) -> Result<TempFileGuard> {
+    let mut src_file = fs::File::open(src_fs)?;
+    let (guard, mut dst_file) = create_exclusive_temp_near(dst_for_dir)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst_file.write_all(&buf[..n])?;
+    }
+    dst_file.flush()?;
+    drop(dst_file);
+    Ok(guard)
+}
+
+fn write_exclusive_file(path_fs: &Path, bytes: &[u8]) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path_fs)?;
+    let mut guard = TempFileGuard::new(path_fs.to_path_buf());
+    let mut file = file;
+    file.write_all(bytes)?;
+    file.flush()?;
+    drop(file);
+    guard.disarm();
+    Ok(())
+}
+
 fn atomic_write(out: &Path, bytes: &[u8]) -> Result<()> {
-    atomic_write_with(out, |tmp| Ok(fs::write(tmp, bytes)?))
+    atomic_write_file_with(out, |file| Ok(file.write_all(bytes)?))
 }
 
 fn atomic_write_no_replace(preferred: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let preferred_fs = fs_path(preferred);
-    let tmp = temp_path(&preferred_fs);
-    if let Err(e) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    match publish_temp_no_replace(&tmp, preferred, 0) {
-        Ok(published) => Ok(published),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    let (mut guard, mut file) = create_exclusive_temp_near(preferred)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    drop(file);
+    let published = publish_temp_no_replace(guard.path(), preferred, 0)?;
+    guard.disarm();
+    Ok(published)
 }
 
-fn atomic_write_with<F>(out: &Path, write: F) -> Result<()>
-where F: FnOnce(&Path) -> Result<()>
+fn atomic_write_file_with<F>(out: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut fs::File) -> Result<()>,
 {
     let out_buf = fs_path(out);
-    let out = out_buf.as_path();
-    let tmp = temp_path(out);
-    if let Err(e) = write(&tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, out) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    let (mut guard, mut file) = create_exclusive_temp_near(out)?;
+    write(&mut file)?;
+    file.flush()?;
+    drop(file);
+    fs::rename(guard.path(), &out_buf)?;
+    guard.disarm();
     Ok(())
 }
 
@@ -6698,8 +7512,9 @@ struct FlatMergeItem<'a> {
 
 struct ActiveMergeSink {
     out_file: PathBuf,
-    tmp: PathBuf,
+    // Keep `sink` before `guard` so `sink` closes its file handle before `guard` removes the temp file.
     sink: Option<crate::pdf::PdfSink<std::io::BufWriter<fs::File>>>,
+    guard: Option<TempFileGuard>,
     written: usize,
     failed: bool,
 }
@@ -6839,26 +7654,29 @@ fn merge_groups_to_pdfs(
         let item = &flat_ref[flat_idx];
         if item.is_first_in_group {
             let out_file = planned_groups[item.group_idx].out_file.clone();
-            let tmp = temp_path(&fs_path(&out_file));
-            let opened = match crate::pdf::PdfSink::create(&tmp) {
-                Ok(mut sink) => match sink.write_catalog() {
-                    Ok(()) => Ok(sink),
-                    Err(e) => {
-                        drop(sink);
-                        let _ = fs::remove_file(&tmp);
-                        Err(e)
-                    }
-                },
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    Err(e)
-                }
-            };
+            let opened: Result<(TempFileGuard, crate::pdf::PdfSink<std::io::BufWriter<fs::File>>)> =
+                match create_exclusive_temp_near(&out_file) {
+                    Ok((guard, file)) => match crate::pdf::PdfSink::from_file(file) {
+                        Ok(mut sink) => match sink.write_catalog() {
+                            Ok(()) => Ok((guard, sink)),
+                            Err(e) => {
+                                drop(sink);
+                                drop(guard);
+                                Err(e)
+                            }
+                        },
+                        Err(e) => {
+                            drop(guard);
+                            Err(e)
+                        }
+                    },
+                    Err(e) => Err(e.into()),
+                };
             active = Some(match opened {
-                Ok(sink) => ActiveMergeSink {
+                Ok((guard, sink)) => ActiveMergeSink {
                     out_file,
-                    tmp,
                     sink: Some(sink),
+                    guard: Some(guard),
                     written: 0,
                     failed: false,
                 },
@@ -6867,8 +7685,8 @@ fn merge_groups_to_pdfs(
                     had_errors = true;
                     ActiveMergeSink {
                         out_file,
-                        tmp,
                         sink: None,
+                        guard: None,
                         written: 0,
                         failed: true,
                     }
@@ -6885,7 +7703,7 @@ fn merge_groups_to_pdfs(
                                 Ok(_) => act.written += 1,
                                 Err(e) => {
                                     act.sink.take();
-                                    let _ = fs::remove_file(&act.tmp);
+                                    act.guard.take();
                                     eprintln!("  {:#}", e);
                                     had_errors = true;
                                     act.failed = true;
@@ -6917,20 +7735,23 @@ fn merge_groups_to_pdfs(
                             match sink.finish(act.written) {
                                 Ok(size) => {
                                     drop(sink);
-                                    match publish_temp_no_replace(&act.tmp, &act.out_file, 0) {
-                                        Ok(_) => {
-                                            stat_out.fetch_add(size, Ordering::Relaxed);
-                                        }
-                                        Err(e) => {
-                                            let _ = fs::remove_file(&act.tmp);
-                                            eprintln!("  {:#}", e);
-                                            had_errors = true;
+                                    if let Some(mut guard) = act.guard.take() {
+                                        match publish_temp_no_replace(guard.path(), &act.out_file, 0) {
+                                            Ok(_) => {
+                                                guard.disarm();
+                                                stat_out.fetch_add(size, Ordering::Relaxed);
+                                            }
+                                            Err(e) => {
+                                                drop(guard);
+                                                eprintln!("  {:#}", e);
+                                                had_errors = true;
+                                            }
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     drop(sink);
-                                    let _ = fs::remove_file(&act.tmp);
+                                    act.guard.take();
                                     eprintln!("  {:#}", e);
                                     had_errors = true;
                                 }
@@ -6938,7 +7759,7 @@ fn merge_groups_to_pdfs(
                         }
                     } else {
                         act.sink.take();
-                        let _ = fs::remove_file(&act.tmp);
+                        act.guard.take();
                     }
                 }
             }
@@ -6993,7 +7814,40 @@ fn merge_groups_to_pdfs(
     had_errors
 }
 
-fn process_merge(entries: &[InputEntry], config: &Config) {
+fn resolve_merge_out_dir(
+    root: &Path,
+    root_entries: &[&InputEntry],
+    relocate_dir: Option<&Path>,
+    base_to_unique: &mut HashMap<String, PathBuf>,
+    used_out_dirs: &mut HashSet<String>,
+) -> Result<PathBuf> {
+    let any_removable = is_on_removable_drive(root);
+    let is_loose = root_entries.iter().all(|e| e.direct_file);
+    let logical_base = if any_removable {
+        exe_dir().join("SeaMaestroMerged")
+    } else if is_loose {
+        root.join("SeaMaestroMerged")
+    } else {
+        root.parent().unwrap_or(root).join("SeaMaestroMerged")
+    };
+    let base_key = normalized_path_key(&logical_base);
+    if let Some(existing) = base_to_unique.get(&base_key) {
+        return Ok(existing.clone());
+    }
+    let target_base = match relocate_dir {
+        Some(dest) => dest.join("SeaMaestroMerged"),
+        None => logical_base,
+    };
+    let chosen = unique_output_dir_reserved(&target_base, used_out_dirs)?;
+    base_to_unique.insert(base_key, chosen.clone());
+    Ok(chosen)
+}
+
+fn process_merge_with_dirs(
+    entries: &[InputEntry],
+    config: &Config,
+    used_out_dirs: &mut HashSet<String>,
+) {
     let total = entries.len();
     if total == 0 { captain_log(0); return; }
 
@@ -7048,31 +7902,26 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
     let mut planned_groups: Vec<PlannedMergeGroup<'_>> = Vec::new();
 
     for (root, root_entries) in &by_root {
-        let out_dir = if let Some(out) = &global_out_dir {
-            out.clone()
-        } else {
-            let any_removable = is_on_removable_drive(root);
-            let is_loose = root_entries.iter().all(|e| e.direct_file);
-            let base_dir = if any_removable {
-                exe_dir().join("SeaMaestroMerged")
-            } else if is_loose {
-                root.join("SeaMaestroMerged")
-            } else {
-                root.parent().unwrap_or(root).join("SeaMaestroMerged")
-            };
-
-            let unique = base_to_unique
-                .entry(normalized_path_key(&base_dir))
-                .or_insert_with(|| unique_output_dir(&base_dir));
-
-            if let Err(e) = fs::create_dir_all(fs_path(unique)) {
-                eprintln!("  {}", msg().err_mkdir.replacen("{}", &unique.display().to_string(), 1));
-                eprintln!("  {:#}", e);
+        let out_dir = match resolve_merge_out_dir(
+            root,
+            root_entries,
+            global_out_dir.as_deref(),
+            &mut base_to_unique,
+            used_out_dirs,
+        ) {
+            Ok(dir) => dir,
+            Err(err) => {
+                eprintln!("  {} {:#}", msg().mayday_captain, err);
                 HAD_ERRORS.store(true, Ordering::Relaxed);
                 continue;
             }
-            unique.clone()
         };
+        if let Err(e) = fs::create_dir_all(fs_path(&out_dir)) {
+            eprintln!("  {}", msg().err_mkdir.replacen("{}", &out_dir.display().to_string(), 1));
+            eprintln!("  {:#}", e);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            continue;
+        }
 
         let groups = group_by_parent(root_entries);
         let common_base = root.clone();
@@ -7154,13 +8003,14 @@ fn process_merge(entries: &[InputEntry], config: &Config) {
     }
 
     let mut printed_dirs = HashSet::new();
-    if let Some(out) = &global_out_dir {
-        eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
-    } else {
-        for unique in base_to_unique.values() {
-            if printed_dirs.insert(unique.clone()) {
-                eprintln!("  {}", m.output_label.replacen("{}", &unique.display().to_string(), 1));
-            }
+    for unique in base_to_unique.values() {
+        if printed_dirs.insert(unique.clone()) {
+            eprintln!("  {}", m.output_label.replacen("{}", &unique.display().to_string(), 1));
+        }
+    }
+    if printed_dirs.is_empty() {
+        if let Some(out) = &global_out_dir {
+            eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
         }
     }
 
@@ -7408,10 +8258,12 @@ fn unique_merge_pdf_reserved(
     candidate
 }
 
+type PlannedMergeGroups = (Vec<MergeGroupSpec>, Option<PathBuf>, HashMap<String, PathBuf>);
+
 fn plan_merge_groups(
     entries: &[InputEntry],
     config: &Config,
-) -> (Vec<MergeGroupSpec>, Option<PathBuf>, HashMap<String, PathBuf>) {
+) -> Result<PlannedMergeGroups> {
     let mut by_root: std::collections::BTreeMap<PathBuf, Vec<&InputEntry>> =
         std::collections::BTreeMap::new();
     for e in entries {
@@ -7420,27 +8272,18 @@ fn plan_merge_groups(
 
     let global_out_dir = config.output.as_ref().map(PathBuf::from);
     let mut base_to_unique: HashMap<String, PathBuf> = HashMap::new();
+    let mut used_out_dirs: HashSet<String> = HashSet::new();
     let mut used_pdf_paths: HashSet<String> = HashSet::new();
     let mut specs: Vec<MergeGroupSpec> = Vec::new();
 
     for (root, root_entries) in &by_root {
-        let out_dir = if let Some(out) = &global_out_dir {
-            out.clone()
-        } else {
-            let any_removable = is_on_removable_drive(root);
-            let is_loose = root_entries.iter().all(|e| e.direct_file);
-            let base_dir = if any_removable {
-                exe_dir().join("SeaMaestroMerged")
-            } else if is_loose {
-                root.join("SeaMaestroMerged")
-            } else {
-                root.parent().unwrap_or(root).join("SeaMaestroMerged")
-            };
-            base_to_unique
-                .entry(normalized_path_key(&base_dir))
-                .or_insert_with(|| unique_output_dir(&base_dir))
-                .clone()
-        };
+        let out_dir = resolve_merge_out_dir(
+            root,
+            root_entries,
+            global_out_dir.as_deref(),
+            &mut base_to_unique,
+            &mut used_out_dirs,
+        )?;
 
         let groups = group_by_parent(root_entries);
         let plans = merge_path_plans(&groups, root, &out_dir);
@@ -7464,7 +8307,7 @@ fn plan_merge_groups(
         }
     }
 
-    (specs, global_out_dir, base_to_unique)
+    Ok((specs, global_out_dir, base_to_unique))
 }
 
 fn staged_merge_pdf_path(staging_dir: &Path, pass_id: usize, group_idx: usize) -> PathBuf {
@@ -7563,8 +8406,9 @@ struct FlatStagedBuildItem {
 
 struct ActiveStagedBuild {
     staged_pdf: PathBuf,
-    staged_fs: PathBuf,
+    // Keep `sink` before `guard` so `sink` closes its file handle before `guard` deletes on error.
     sink: Option<crate::pdf::PdfSink<std::io::BufWriter<fs::File>>>,
+    guard: Option<TempFileGuard>,
     pages_out: Vec<MergePageOutcome>,
     written: usize,
     failed: Option<String>,
@@ -7662,33 +8506,33 @@ fn build_staged_merge_groups(
         if item.is_first_in_group {
             let staged_pdf = staged_merge_pdf_path(staging_dir, 0, item.group_idx);
             let staged_fs = fs_path(&staged_pdf);
-            let opened = match crate::pdf::PdfSink::create(&staged_fs) {
-                Ok(mut sink) => match sink.write_catalog() {
-                    Ok(()) => Ok(sink),
-                    Err(e) => {
-                        drop(sink);
-                        let _ = fs::remove_file(&staged_fs);
-                        Err(format!("{:#}", e))
+            let opened = match crate::pdf::PdfSink::create_exclusive(&staged_fs) {
+                Ok(mut sink) => {
+                    let guard = TempFileGuard::new(staged_fs);
+                    match sink.write_catalog() {
+                        Ok(()) => Ok((sink, guard)),
+                        Err(e) => {
+                            drop(sink);
+                            drop(guard);
+                            Err(format!("{:#}", e))
+                        }
                     }
-                },
-                Err(e) => {
-                    let _ = fs::remove_file(&staged_fs);
-                    Err(format!("{:#}", e))
                 }
+                Err(e) => Err(format!("{:#}", e)),
             };
             active = Some(match opened {
-                Ok(sink) => ActiveStagedBuild {
+                Ok((sink, guard)) => ActiveStagedBuild {
                     staged_pdf,
-                    staged_fs,
                     sink: Some(sink),
+                    guard: Some(guard),
                     pages_out: Vec::with_capacity(spec.ordered_files.len()),
                     written: 0,
                     failed: None,
                 },
                 Err(err) => ActiveStagedBuild {
                     staged_pdf,
-                    staged_fs,
                     sink: None,
+                    guard: None,
                     pages_out: Vec::new(),
                     written: 0,
                     failed: Some(err),
@@ -7718,7 +8562,7 @@ fn build_staged_merge_groups(
                                 }
                                 Err(e) => {
                                     act.sink.take();
-                                    let _ = fs::remove_file(&act.staged_fs);
+                                    act.guard.take();
                                     act.failed = Some(format!("{:#}", e));
                                 }
                             }
@@ -7738,7 +8582,7 @@ fn build_staged_merge_groups(
                     fail_all_staged_group(spec, err)
                 } else if act.written == 0 {
                     act.sink.take();
-                    let _ = fs::remove_file(&act.staged_fs);
+                    act.guard.take();
                     StagedPdfGroup {
                         rel_name: spec.rel_name.clone(),
                         final_path: spec.final_path.clone(),
@@ -7749,16 +8593,21 @@ fn build_staged_merge_groups(
                     }
                 } else {
                     match act.sink.take().unwrap().finish(act.written) {
-                        Ok(pdf_bytes) => StagedPdfGroup {
-                            rel_name: spec.rel_name.clone(),
-                            final_path: spec.final_path.clone(),
-                            display_name: spec.display_name.clone(),
-                            staged_pdf_path: Some(act.staged_pdf),
-                            pdf_bytes,
-                            pages: act.pages_out,
-                        },
+                        Ok(pdf_bytes) => {
+                            if let Some(ref mut g) = act.guard {
+                                g.disarm();
+                            }
+                            StagedPdfGroup {
+                                rel_name: spec.rel_name.clone(),
+                                final_path: spec.final_path.clone(),
+                                display_name: spec.display_name.clone(),
+                                staged_pdf_path: Some(act.staged_pdf),
+                                pdf_bytes,
+                                pages: act.pages_out,
+                            }
+                        }
                         Err(e) => {
-                            let _ = fs::remove_file(&act.staged_fs);
+                            act.guard.take();
                             fail_all_staged_group(spec, format!("{:#}", e))
                         }
                     }
@@ -7836,8 +8685,9 @@ struct RebuildWorkItem {
 
 struct ActiveRebuildSink {
     new_pdf: PathBuf,
-    new_fs: PathBuf,
+    // Keep `sink` before `guard` so `sink` closes its file handle before `guard` deletes on error.
     sink: Option<crate::pdf::PdfSink<std::io::BufWriter<fs::File>>>,
+    guard: Option<TempFileGuard>,
     new_pages: Vec<MergePageOutcome>,
     written: usize,
     reused_pages: usize,
@@ -7952,19 +8802,19 @@ fn rebuild_merge_candidate(
         if item.is_first_in_group {
             let new_pdf = staged_merge_pdf_path(staging_dir, pass_id, item.group_idx);
             let new_fs = fs_path(&new_pdf);
-            let opened = match crate::pdf::PdfSink::create(&new_fs) {
-                Ok(mut sink) => match sink.write_catalog() {
-                    Ok(()) => Ok(sink),
-                    Err(e) => {
-                        drop(sink);
-                        let _ = fs::remove_file(&new_fs);
-                        Err(e)
+            let opened = match crate::pdf::PdfSink::create_exclusive(&new_fs) {
+                Ok(mut sink) => {
+                    let guard = TempFileGuard::new(new_fs);
+                    match sink.write_catalog() {
+                        Ok(()) => Ok((sink, guard)),
+                        Err(e) => {
+                            drop(sink);
+                            drop(guard);
+                            Err(e)
+                        }
                     }
-                },
-                Err(e) => {
-                    let _ = fs::remove_file(&new_fs);
-                    Err(e)
                 }
+                Err(e) => Err(e),
             };
             let local_failed_pages: HashSet<(usize, usize)> = reencode_failed_pages
                 .iter()
@@ -7972,10 +8822,10 @@ fn rebuild_merge_candidate(
                 .filter(|(g, _)| *g == item.group_idx)
                 .collect();
             active = Some(match opened {
-                Ok(sink) => ActiveRebuildSink {
+                Ok((sink, guard)) => ActiveRebuildSink {
                     new_pdf,
-                    new_fs,
                     sink: Some(sink),
+                    guard: Some(guard),
                     new_pages: Vec::with_capacity(prev_g.pages.len()),
                     written: 0,
                     reused_pages: 0,
@@ -7986,8 +8836,8 @@ fn rebuild_merge_candidate(
                     group_failed_ref[item.group_idx].store(true, Ordering::Relaxed);
                     ActiveRebuildSink {
                         new_pdf,
-                        new_fs,
                         sink: None,
+                        guard: None,
                         new_pages: Vec::new(),
                         written: 0,
                         reused_pages: 0,
@@ -8028,7 +8878,7 @@ fn rebuild_merge_candidate(
                                         }
                                         Err(e) => {
                                             act.sink.take();
-                                            let _ = fs::remove_file(&act.new_fs);
+                                            act.guard.take();
                                             act.err = Some(e);
                                             group_failed_ref[item.group_idx]
                                                 .store(true, Ordering::Relaxed);
@@ -8074,7 +8924,7 @@ fn rebuild_merge_candidate(
                                                     }
                                                     Err(io_e) => {
                                                         act.sink.take();
-                                                        let _ = fs::remove_file(&act.new_fs);
+                                                        act.guard.take();
                                                         act.err = Some(io_e);
                                                         group_failed_ref[item.group_idx]
                                                             .store(true, Ordering::Relaxed);
@@ -8083,7 +8933,7 @@ fn rebuild_merge_candidate(
                                             }
                                             Err(io_e) => {
                                                 act.sink.take();
-                                                let _ = fs::remove_file(&act.new_fs);
+                                                act.guard.take();
                                                 act.err = Some(io_e);
                                                 group_failed_ref[item.group_idx]
                                                     .store(true, Ordering::Relaxed);
@@ -8091,7 +8941,7 @@ fn rebuild_merge_candidate(
                                         }
                                     } else {
                                         act.sink.take();
-                                        let _ = fs::remove_file(&act.new_fs);
+                                        act.guard.take();
                                         act.err = Some(anyhow::anyhow!("{}", e));
                                         group_failed_ref[item.group_idx]
                                             .store(true, Ordering::Relaxed);
@@ -8124,7 +8974,7 @@ fn rebuild_merge_candidate(
                                             }
                                             Err(e) => {
                                                 act.sink.take();
-                                                let _ = fs::remove_file(&act.new_fs);
+                                                act.guard.take();
                                                 act.err = Some(e);
                                                 group_failed_ref[item.group_idx]
                                                     .store(true, Ordering::Relaxed);
@@ -8133,7 +8983,7 @@ fn rebuild_merge_candidate(
                                     }
                                     Err(e) => {
                                         act.sink.take();
-                                        let _ = fs::remove_file(&act.new_fs);
+                                        act.guard.take();
                                         act.err = Some(e);
                                         group_failed_ref[item.group_idx]
                                             .store(true, Ordering::Relaxed);
@@ -8141,7 +8991,7 @@ fn rebuild_merge_candidate(
                                 }
                             } else {
                                 act.sink.take();
-                                let _ = fs::remove_file(&act.new_fs);
+                                act.guard.take();
                                 act.err = Some(anyhow::anyhow!(
                                     "missing raster stream offset for reused page"
                                 ));
@@ -8160,20 +9010,25 @@ fn rebuild_merge_candidate(
                     Err(err)
                 } else {
                     match act.sink.take().unwrap().finish(act.written) {
-                        Ok(pdf_bytes) => Ok((
-                            StagedPdfGroup {
-                                rel_name: prev_g.rel_name.clone(),
-                                final_path: prev_g.final_path.clone(),
-                                display_name: prev_g.display_name.clone(),
-                                staged_pdf_path: Some(act.new_pdf),
-                                pdf_bytes,
-                                pages: act.new_pages,
-                            },
-                            act.reused_pages,
-                            act.local_failed_pages,
-                        )),
+                        Ok(pdf_bytes) => {
+                            if let Some(ref mut g) = act.guard {
+                                g.disarm();
+                            }
+                            Ok((
+                                StagedPdfGroup {
+                                    rel_name: prev_g.rel_name.clone(),
+                                    final_path: prev_g.final_path.clone(),
+                                    display_name: prev_g.display_name.clone(),
+                                    staged_pdf_path: Some(act.new_pdf),
+                                    pdf_bytes,
+                                    pages: act.new_pages,
+                                },
+                                act.reused_pages,
+                                act.local_failed_pages,
+                            ))
+                        }
                         Err(e) => {
-                            let _ = fs::remove_file(&act.new_fs);
+                            act.guard.take();
                             Err(e)
                         }
                     }
@@ -9033,7 +9888,14 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
     let start = std::time::Instant::now();
     let m = msg();
 
-    let (specs, global_out_dir, base_to_unique) = plan_merge_groups(entries, config);
+    let (specs, global_out_dir, base_to_unique) = match plan_merge_groups(entries, config) {
+        Ok(planned) => planned,
+        Err(err) => {
+            eprintln!("  {} {:#}", m.mayday_captain, err);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
     if let Some(out) = &global_out_dir {
         if let Err(e) = fs::create_dir_all(fs_path(out)) {
             eprintln!("  {}", m.err_mkdir.replacen("{}", &out.display().to_string(), 1));
@@ -9245,16 +10107,17 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
     }
 
     let mut printed_dirs = HashSet::new();
-    if let Some(out) = &global_out_dir {
-        eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
-    } else {
-        for unique in base_to_unique.values() {
-            if printed_dirs.insert(unique.clone()) {
-                eprintln!(
-                    "  {}",
-                    m.output_label.replacen("{}", &unique.display().to_string(), 1)
-                );
-            }
+    for unique in base_to_unique.values() {
+        if printed_dirs.insert(unique.clone()) {
+            eprintln!(
+                "  {}",
+                m.output_label.replacen("{}", &unique.display().to_string(), 1)
+            );
+        }
+    }
+    if printed_dirs.is_empty() {
+        if let Some(out) = &global_out_dir {
+            eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
         }
     }
 
@@ -10393,7 +11256,7 @@ mod max_tests {
         cfg: &Config,
         max_bytes: u64,
     ) -> MaxMergeResult {
-        let (specs, _, _) = plan_merge_groups(entries, cfg);
+        let (specs, _, _) = plan_merge_groups(entries, cfg).unwrap();
         let staging = max_size::StagingDir::create_near(dir).unwrap();
         let staging_path = staging.path().to_path_buf();
         let res = run_max_merge_engine(&specs, &staging_path, cfg, max_bytes, &None);
@@ -10874,7 +11737,7 @@ mod max_tests {
         ];
         let mut cfg = config_default();
         cfg.max_bytes = Some(150_000);
-        let (tasks, bases) = plan_multi_pool_tasks(&pools, &cfg);
+        let (tasks, bases) = plan_multi_pool_tasks(&pools, &cfg).unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(bases.len(), 2, "each pool keeps its own output base");
         assert!(tasks[0].1.starts_with(dir.path().join("DiskA")));
@@ -10893,18 +11756,22 @@ mod max_tests {
         assert_eq!(actual_sum, res.out_total);
         assert!(actual_sum <= 150_000);
 
-        // 1b. With shared --output dir, colliding filenames across pools get deduplicated.
+        // 1b. With shared --output dir, each pool relocates its tree under shared_out without mixing.
+        let shared_root = dir.path().join("shared_out");
         let mut out_cfg = cfg.clone();
-        out_cfg.output = Some(dir.path().join("shared_out").to_string_lossy().into_owned());
+        out_cfg.output = Some(shared_root.to_string_lossy().into_owned());
         out_cfg.output_is_dir = true;
-        let (shared_tasks, shared_bases) = plan_multi_pool_tasks(&pools, &out_cfg);
+        let (shared_tasks, shared_bases) = plan_multi_pool_tasks(&pools, &out_cfg).unwrap();
         assert_eq!(shared_tasks.len(), 2);
+        assert!(shared_tasks[0].1.starts_with(&shared_root));
+        assert!(shared_tasks[1].1.starts_with(&shared_root));
         assert_ne!(
             path_key(&shared_tasks[0].1),
             path_key(&shared_tasks[1].1),
             "colliding filenames across pools must not overwrite each other"
         );
-        assert_eq!(shared_bases.len(), 1);
+        assert_eq!(shared_bases.len(), 2, "distinct relocated pool trees keep separate output bases");
+        assert!(shared_bases.iter().all(|b| b.starts_with(&shared_root)));
 
         // 2. Merge mode: entries from two distinct roots plan separate SeaMaestroMerged PDFs under one limit.
         let entries_merge = vec![
@@ -10924,7 +11791,7 @@ mod max_tests {
         merge_cfg.format = ImageFormat::Pdf;
         merge_cfg.max_bytes = Some(150_000);
 
-        let (specs, global_out, base_map) = plan_merge_groups(&entries_merge, &merge_cfg);
+        let (specs, global_out, base_map) = plan_merge_groups(&entries_merge, &merge_cfg).unwrap();
         assert!(global_out.is_none());
         assert_eq!(specs.len(), 2);
         assert_eq!(base_map.len(), 2, "each root keeps its own SeaMaestroMerged directory");
@@ -10988,7 +11855,7 @@ mod max_tests {
         mcfg.format = ImageFormat::Pdf;
         mcfg.max_bytes = Some(1_000);
         mcfg.output = Some(dir.path().join("merge_out").to_string_lossy().into_owned());
-        let (specs, _, _) = plan_merge_groups(&entries, &mcfg);
+        let (specs, _, _) = plan_merge_groups(&entries, &mcfg).unwrap();
 
         let m_staging = max_size::StagingDir::create_near(dir.path()).unwrap();
         let m_res = run_max_merge_engine(&specs, m_staging.path(), &mcfg, 1_000, &None);
@@ -11493,7 +12360,7 @@ mod max_tests {
         cfg.output_is_dir = true;
 
         let mut used_paths = HashSet::new();
-        let (planned, _) = plan_pool_tasks(&entries, &cfg, &mut used_paths);
+        let (planned, _) = plan_pool_tasks(&entries, &cfg, &mut used_paths).unwrap();
         assert_eq!(planned.len(), 3);
         for (_, out) in &planned {
             assert!(
@@ -13159,6 +14026,1114 @@ mod trim_tests {
             pre >= expected_peak && post >= expected_peak,
             "pre ({pre}) and post ({post}) must cover cropped resize peak ({expected_peak})"
         );
+    }
+}
+
+#[cfg(test)]
+mod sprint_b_tests {
+    use super::*;
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "smr_sprint_b_{}_{}_{:08x}",
+                tag,
+                std::process::id(),
+                fastrand::u32(..)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self { path: p }
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_tiny_png(path: &Path, rgb: [u8; 3]) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb(rgb),
+        ));
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn f03_exclusive_temp_retries_collision_without_touching_sentinel() {
+        let dir = TestDir::new("f03_temp_collision");
+        let sentinel = dir.path().join("colliding.tmp");
+        let fresh = dir.path().join("fresh.tmp");
+        fs::write(&sentinel, b"FOREIGN_SENTINEL").unwrap();
+
+        let (guard, mut file) = create_exclusive_temp_with(
+            |attempt| {
+                if attempt == 0 {
+                    sentinel.clone()
+                } else {
+                    fresh.clone()
+                }
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(normalized_path_key(guard.path()), normalized_path_key(&fresh));
+        file.write_all(b"OWNED_PAYLOAD").unwrap();
+        file.flush().unwrap();
+        drop(file);
+        // Simulate handled error: drop armed guard -> only owned file is removed.
+        drop(guard);
+
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"FOREIGN_SENTINEL",
+            "foreign sentinel must never be overwritten or removed"
+        );
+        assert!(!fresh.exists(), "owned temp must be cleaned up on handled error");
+
+        // When disarmed after publication, guard leaves the file intact.
+        let (mut guard2, mut file2) = create_exclusive_temp_with(|_| fresh.clone(), 2).unwrap();
+        file2.write_all(b"KEPT").unwrap();
+        drop(file2);
+        guard2.disarm();
+        drop(guard2);
+        assert_eq!(fs::read(&fresh).unwrap(), b"KEPT");
+    }
+
+    #[test]
+    fn f03_preview_write_failure_leaves_no_partial_final_file_or_temp() {
+        let dir = TestDir::new("f03_preview_fail");
+        let sentinel_preview = dir.path().join("shot_preview.png");
+        fs::write(&sentinel_preview, b"EXISTING_PREVIEW").unwrap();
+
+        let err = publish_preview_with(dir.path(), "shot", None, |file| {
+            file.write_all(b"PARTIAL_BYTES")?;
+            Err(std::io::Error::other("simulated disk full"))
+        });
+        assert!(err.is_err());
+
+        // Sentinel untouched, no _preview_1.png created, no leftover .tmp files.
+        assert_eq!(fs::read(&sentinel_preview).unwrap(), b"EXISTING_PREVIEW");
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["shot_preview.png".to_string()]);
+
+        // Successful preview respects preview_avoid and no-replace suffixing.
+        let mut avoid = HashSet::new();
+        avoid.insert(normalized_path_key(&dir.path().join("shot_preview_1.png")));
+        let published = publish_preview_with(dir.path(), "shot", Some(&avoid), |file| {
+            file.write_all(b"COMPLETE_PNG")
+        })
+        .unwrap();
+        assert_eq!(published.file_name().unwrap(), "shot_preview_2.png");
+        assert_eq!(fs::read(&published).unwrap(), b"COMPLETE_PNG");
+        assert_eq!(fs::read(&sentinel_preview).unwrap(), b"EXISTING_PREVIEW");
+    }
+
+    #[test]
+    fn f03_cross_volume_copy_helper_and_pdf_sink_exclusive_preserve_sentinels() {
+        let dir = TestDir::new("f03_copy_pdf");
+        let src = dir.path().join("staged.bin");
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &payload).unwrap();
+
+        let dst_anchor = dir.path().join("final.bin");
+        let mut guard = copy_file_to_exclusive_temp(&fs_path(&src), &dst_anchor).unwrap();
+        assert_eq!(fs::read(guard.path()).unwrap(), payload);
+        let tmp_path = guard.path().to_path_buf();
+        guard.disarm();
+        drop(guard);
+        assert!(tmp_path.exists());
+        let _ = fs::remove_file(&tmp_path);
+
+        // Armed guard cleans up temp on drop.
+        let guard2 = copy_file_to_exclusive_temp(&fs_path(&src), &dst_anchor).unwrap();
+        let tmp_path2 = guard2.path().to_path_buf();
+        drop(guard2);
+        assert!(!tmp_path2.exists());
+
+        // PdfSink::create_exclusive refuses pre-existing sentinel without truncating it.
+        let existing_pdf = dir.path().join("sentinel.pdf");
+        fs::write(&existing_pdf, b"KEEP_ME_INTACT").unwrap();
+        assert!(crate::pdf::PdfSink::create_exclusive(&existing_pdf).is_err());
+        assert_eq!(fs::read(&existing_pdf).unwrap(), b"KEEP_ME_INTACT");
+    }
+
+    #[test]
+    fn f01_file_identity_and_invocation_output_resolver() {
+        let dir = TestDir::new("f01_resolver");
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        let other = dir.path().join("other.png");
+        let existing_dir = dir.path().join("existing_dir");
+        write_tiny_png(&a, [255, 0, 0]);
+        write_tiny_png(&b, [0, 0, 255]);
+        write_tiny_png(&other, [0, 255, 0]);
+        fs::create_dir_all(&existing_dir).unwrap();
+
+        // File identity matches self & dotdot alias, differs for distinct files, fails safely on absent.
+        let alias_a = dir.path().join("existing_dir").join("..").join("a.png");
+        assert_eq!(file_identity(&a).unwrap(), file_identity(&alias_a).unwrap());
+        assert_ne!(file_identity(&a).unwrap(), file_identity(&b).unwrap());
+        assert!(file_identity(&dir.path().join("missing.png")).is_err());
+
+        // T15-like multi-input --merge --output b.png refused before writes.
+        let collected_two = CollectedInputs {
+            entries: vec![
+                InputEntry { file: a.clone(), root: dir.path().to_path_buf(), direct_file: true },
+                InputEntry { file: b.clone(), root: dir.path().to_path_buf(), direct_file: true },
+            ],
+            supplied_count: 2,
+            any_dir_supplied: false,
+            had_errors: false,
+        };
+        let mut cfg = config_default();
+        cfg.merge = true;
+        cfg.output = Some(b.to_string_lossy().into_owned());
+        assert!(resolve_invocation_output(&mut cfg, &collected_two).is_err());
+
+        // Multi-input with unrelated existing regular-file --output rejected.
+        cfg.output = Some(other.to_string_lossy().into_owned());
+        assert!(resolve_invocation_output(&mut cfg, &collected_two).is_err());
+
+        // Single explicit file: existing dir & trailing separator -> directory output; extensionless -> file.
+        let collected_one = CollectedInputs {
+            entries: vec![InputEntry {
+                file: a.clone(),
+                root: dir.path().to_path_buf(),
+                direct_file: true,
+            }],
+            supplied_count: 1,
+            any_dir_supplied: false,
+            had_errors: false,
+        };
+        let mut c1 = config_default();
+        c1.output = Some(existing_dir.to_string_lossy().into_owned());
+        resolve_invocation_output(&mut c1, &collected_one).unwrap();
+        assert!(c1.output_is_dir);
+
+        c1.output = Some(format!("{}\\", dir.path().join("new_dir").display()));
+        resolve_invocation_output(&mut c1, &collected_one).unwrap();
+        assert!(c1.output_is_dir);
+
+        c1.output = Some(dir.path().join("extless_target").to_string_lossy().into_owned());
+        resolve_invocation_output(&mut c1, &collected_one).unwrap();
+        assert!(!c1.output_is_dir);
+
+        // Single explicit file targeting unrelated existing file (T07) allowed.
+        c1.output = Some(other.to_string_lossy().into_owned());
+        resolve_invocation_output(&mut c1, &collected_one).unwrap();
+        assert!(!c1.output_is_dir);
+
+        // Single explicit file targeting self via dotdot alias (T06) refused.
+        c1.output = Some(alias_a.to_string_lossy().into_owned());
+        assert!(resolve_invocation_output(&mut c1, &collected_one).is_err());
+
+        // Single explicit file with trailing separator over existing regular file rejected.
+        c1.output = Some(format!("{}\\", other.display()));
+        assert!(resolve_invocation_output(&mut c1, &collected_one).is_err());
+
+        // 1-image directory workflow -> directory output even with nonexistent extensionless --output.
+        let collected_dir_one = CollectedInputs {
+            entries: vec![InputEntry {
+                file: a.clone(),
+                root: dir.path().to_path_buf(),
+                direct_file: false,
+            }],
+            supplied_count: 1,
+            any_dir_supplied: true,
+            had_errors: false,
+        };
+        let mut cd = config_default();
+        cd.output = Some(dir.path().join("new_dir_single").to_string_lossy().into_owned());
+        resolve_invocation_output(&mut cd, &collected_dir_one).unwrap();
+        assert!(cd.output_is_dir);
+
+        // 2 supplied inputs yielding 1 valid entry -> still directory workflow!
+        let collected_two_one_valid = CollectedInputs {
+            entries: vec![InputEntry {
+                file: a.clone(),
+                root: dir.path().to_path_buf(),
+                direct_file: true,
+            }],
+            supplied_count: 2,
+            any_dir_supplied: false,
+            had_errors: true,
+        };
+        let mut c2 = config_default();
+        c2.output = Some(dir.path().join("new_dir_two").to_string_lossy().into_owned());
+        resolve_invocation_output(&mut c2, &collected_two_one_valid).unwrap();
+        assert!(c2.output_is_dir);
+        c2.output = Some(other.to_string_lossy().into_owned());
+        assert!(resolve_invocation_output(&mut c2, &collected_two_one_valid).is_err());
+
+        // Stdin destination validation.
+        assert!(validate_stdin_output_target(&existing_dir.to_string_lossy()).is_err());
+        assert!(validate_stdin_output_target(&format!("{}\\", dir.path().join("d").display())).is_err());
+        assert!(validate_stdin_output_target(&other.to_string_lossy()).is_ok());
+        assert!(validate_stdin_output_target(&dir.path().join("fresh_out").to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn f07_occupied_regular_file_root_uses_timestamped_sibling() {
+        let dir = TestDir::new("f07_occupied_root");
+        let occupied_file = dir.path().join("SeaMaestroResized");
+        fs::write(&occupied_file, b"I_AM_A_FILE").unwrap();
+
+        assert!(!is_directory_empty(&occupied_file));
+        assert!(matches!(probe_output_dir(&occupied_file), OutputDirProbe::Occupied));
+        assert!(matches!(probe_parent_dir(&occupied_file), OutputDirProbe::Occupied));
+        assert!(dir_may_have_entries(&occupied_file));
+
+        let chosen = unique_output_dir(&occupied_file).unwrap();
+        assert_ne!(normalized_path_key(&chosen), normalized_path_key(&occupied_file));
+        assert!(chosen.file_name().unwrap().to_string_lossy().starts_with("SeaMaestroResized_"));
+
+        let mut used = HashSet::new();
+        let chosen_res = unique_output_dir_reserved(&occupied_file, &mut used).unwrap();
+        assert_ne!(normalized_path_key(&chosen_res), normalized_path_key(&occupied_file));
+        let chosen_res2 = unique_output_dir_reserved(&occupied_file, &mut used).unwrap();
+        assert_ne!(normalized_path_key(&chosen_res2), normalized_path_key(&chosen_res));
+
+        // Empty readable directory is available.
+        let empty_dir = dir.path().join("empty_ok");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(is_directory_empty(&empty_dir));
+        assert!(matches!(probe_output_dir(&empty_dir), OutputDirProbe::Available));
+        assert!(!dir_may_have_entries(&empty_dir));
+        assert_eq!(unique_output_dir(&empty_dir).unwrap(), empty_dir);
+    }
+
+    #[test]
+    fn f07_probe_failure_and_retry_exhaustion_return_controlled_error() {
+        let base = PathBuf::from("C:\\synthetic_parent\\SeaMaestroResized");
+
+        // 1. PermissionDenied on base fails immediately without retrying.
+        let mut used = HashSet::new();
+        let mut calls = 0usize;
+        let err = unique_output_dir_reserved_with(&base, &mut used, |_| {
+            calls += 1;
+            OutputDirProbe::Unresolved(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected access denied",
+            ))
+        });
+        assert!(err.is_err(), "unresolved probe must fail safely");
+        assert_eq!(calls, 1, "unresolved base probe must stop without retrying");
+        assert!(used.is_empty());
+
+        // 2. Occupied base followed by PermissionDenied on timestamp candidate fails cleanly.
+        let mut used2 = HashSet::new();
+        let mut calls2 = 0usize;
+        let err2 = unique_output_dir_reserved_with(&base, &mut used2, |_| {
+            calls2 += 1;
+            if calls2 == 1 {
+                OutputDirProbe::Occupied
+            } else {
+                OutputDirProbe::Unresolved(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected candidate access denied",
+                ))
+            }
+        });
+        assert!(err2.is_err());
+        assert_eq!(calls2, 2);
+        assert!(used2.is_empty());
+
+        // 3. Exhausting all timestamp retries returns Err instead of a colliding candidate.
+        let mut used3 = HashSet::new();
+        let mut calls3 = 0usize;
+        let err3 = unique_output_dir_reserved_with(&base, &mut used3, |_| {
+            calls3 += 1;
+            OutputDirProbe::Occupied
+        });
+        assert!(err3.is_err(), "retry exhaustion must not return a colliding candidate");
+        assert_eq!(calls3, 258, "expected 1 base probe + 257 timestamped candidate probes");
+        assert!(used3.is_empty());
+
+        // 4. Transient collisions resolve cleanly once an available candidate is found.
+        let mut used4 = HashSet::new();
+        let mut calls4 = 0usize;
+        let chosen = unique_output_dir_reserved_with(&base, &mut used4, |_| {
+            calls4 += 1;
+            if calls4 <= 3 {
+                OutputDirProbe::Occupied
+            } else {
+                OutputDirProbe::Available
+            }
+        })
+        .unwrap();
+        assert_eq!(calls4, 4);
+        assert_ne!(normalized_path_key(&chosen), normalized_path_key(&base));
+        assert!(used4.contains(&normalized_path_key(&chosen)));
+
+        // 5. Unresolved parent probe in resolve_usable_parent_dir_with fails immediately.
+        let mut used5 = HashSet::new();
+        let mut pcalls = 0usize;
+        let perr = resolve_usable_parent_dir_with(
+            &base,
+            &mut used5,
+            |_| {
+                pcalls += 1;
+                OutputDirProbe::Unresolved(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected parent denied",
+                ))
+            },
+            |_| OutputDirProbe::Available,
+        );
+        assert!(perr.is_err());
+        assert_eq!(pcalls, 1);
+    }
+
+    #[test]
+    fn f04_f07_obstructed_parent_fallback_preserves_child_collision_naming() {
+        let dir = TestDir::new("f04_f07_parent_fallback");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let obstructed = dest.join("SeaMaestroResized");
+        fs::write(&obstructed, b"REGULAR_FILE_OBSTRUCTION").unwrap();
+
+        // 1. Nested single-root with obstructed dest/SeaMaestroResized regular file.
+        let tree = dir.path().join("tree");
+        let x = tree.join("sub").join("x.png");
+        write_tiny_png(&x, [10, 20, 30]);
+        let nested_entries = vec![InputEntry {
+            file: x.clone(),
+            root: tree.clone(),
+            direct_file: false,
+        }];
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.output = Some(dest.to_string_lossy().into_owned());
+        cfg.output_is_dir = true;
+
+        let mut used_paths = HashSet::new();
+        let (nested_tasks, nested_base) = plan_pool_tasks(&nested_entries, &cfg, &mut used_paths).unwrap();
+        assert_eq!(nested_tasks.len(), 1);
+        let nested_out = &nested_tasks[0].1;
+        assert!(
+            !nested_out.starts_with(&obstructed),
+            "nested output must not plan beneath regular file: {:?}",
+            nested_out
+        );
+        let rel_nested = nested_out.strip_prefix(&dest).unwrap();
+        let comps: Vec<String> = rel_nested
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(comps.len(), 4, "expected SeaMaestroResized_<STAMP>/tree_Resized/sub_Resized/x.png: {:?}", comps);
+        assert!(comps[0].starts_with("SeaMaestroResized_"));
+        assert_eq!(comps[1], "tree_Resized");
+        assert_eq!(comps[2], "sub_Resized");
+        assert_eq!(comps[3], "x.png");
+        assert!(nested_base.starts_with(dest.join(&comps[0])));
+
+        // 2. Multi-root with obstructed dest/SeaMaestroResized regular file shares one timestamped parent.
+        let dir_a = dir.path().join("src").join("dirA");
+        let dir_b = dir.path().join("src").join("dirB");
+        let fa = dir_a.join("a.png");
+        let fb = dir_b.join("b.png");
+        write_tiny_png(&fa, [40, 50, 60]);
+        write_tiny_png(&fb, [70, 80, 90]);
+        let multi_entries = vec![
+            InputEntry { file: fa, root: dir_a, direct_file: false },
+            InputEntry { file: fb, root: dir_b, direct_file: false },
+        ];
+        let mut used_paths2 = HashSet::new();
+        let (multi_tasks, multi_base) = plan_pool_tasks(&multi_entries, &cfg, &mut used_paths2).unwrap();
+        assert_eq!(multi_tasks.len(), 2);
+        assert_ne!(normalized_path_key(&multi_base), normalized_path_key(&obstructed));
+        assert!(multi_base.file_name().unwrap().to_string_lossy().starts_with("SeaMaestroResized_"));
+        for (_, out) in &multi_tasks {
+            assert!(out.starts_with(&multi_base), "multi-root outputs must share fallback parent: {:?}", out);
+        }
+
+        // 3. Existing usable SeaMaestroResized directory preserves child-level collision naming.
+        let dest_ok = dir.path().join("dest_ok");
+        let existing_parent = dest_ok.join("SeaMaestroResized");
+        let existing_child = existing_parent.join("tree_Resized");
+        fs::create_dir_all(&existing_child).unwrap();
+        fs::write(existing_child.join("prior.txt"), b"occupied").unwrap();
+        let mut cfg_ok = cfg.clone();
+        cfg_ok.output = Some(dest_ok.to_string_lossy().into_owned());
+        let mut used_paths3 = HashSet::new();
+        let (child_tasks, _) = plan_pool_tasks(&nested_entries, &cfg_ok, &mut used_paths3).unwrap();
+        let rel_child = child_tasks[0].1.strip_prefix(&dest_ok).unwrap();
+        let child_comps: Vec<String> = rel_child
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(child_comps[0], "SeaMaestroResized", "usable parent dir must not be timestamped");
+        assert!(child_comps[1].starts_with("tree_Resized_"), "occupied child dir must get timestamp fallback: {:?}", child_comps);
+        assert_eq!(child_comps[2], "sub_Resized");
+        assert_eq!(child_comps[3], "x.png");
+    }
+
+    #[test]
+    fn f04_removable_drive_relocation_preserves_layout_under_output_dir() {
+        let dir = TestDir::new("f04_removable_synthetic");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Png;
+        cfg.output = Some(dest.to_string_lossy().into_owned());
+        cfg.output_is_dir = true;
+
+        // 1. Single removable file -> dest/SeaMaestroResized/photo.png (retains SeaMaestroResized).
+        let single = vec![InputEntry {
+            file: PathBuf::from(r"Z:\photo.png"),
+            root: PathBuf::from(r"Z:\"),
+            direct_file: true,
+        }];
+        let mut up1 = HashSet::new();
+        let mut ud1 = HashSet::new();
+        let (t1, b1) =
+            plan_pool_tasks_inner(&single, &cfg, &mut up1, &mut ud1, |_| true, exe_dir).unwrap();
+        assert_eq!(t1[0].1, dest.join("SeaMaestroResized").join("photo.png"));
+        assert_eq!(b1, dest.join("SeaMaestroResized"));
+
+        // 1b. Single removable file with explicit single-file target -> exact file target.
+        let mut cfg_file = config_default();
+        cfg_file.format = ImageFormat::Png;
+        let explicit = dest.join("exact_out.png");
+        cfg_file.output = Some(explicit.to_string_lossy().into_owned());
+        cfg_file.output_is_dir = false;
+        let mut up1b = HashSet::new();
+        let mut ud1b = HashSet::new();
+        let (t1b, _) =
+            plan_pool_tasks_inner(&single, &cfg_file, &mut up1b, &mut ud1b, |_| true, exe_dir)
+                .unwrap();
+        assert_eq!(t1b[0].1, explicit);
+
+        // 2. Flat removable folder -> dest/SeaMaestroResized/Trip_Resized/shot.png (retains suffixed folder).
+        let flat_folder = vec![InputEntry {
+            file: PathBuf::from(r"Z:\Trip\shot.png"),
+            root: PathBuf::from(r"Z:\Trip"),
+            direct_file: false,
+        }];
+        let mut up2 = HashSet::new();
+        let mut ud2 = HashSet::new();
+        let (t2, b2) =
+            plan_pool_tasks_inner(&flat_folder, &cfg, &mut up2, &mut ud2, |_| true, exe_dir)
+                .unwrap();
+        assert_eq!(
+            t2[0].1,
+            dest.join("SeaMaestroResized").join("Trip_Resized").join("shot.png")
+        );
+        assert_eq!(b2, dest.join("SeaMaestroResized").join("Trip_Resized"));
+
+        // 3. Loose removable files -> dest/SeaMaestroResized/{a,b}.png.
+        let loose = vec![
+            InputEntry {
+                file: PathBuf::from(r"Z:\a.png"),
+                root: PathBuf::from(r"Z:\"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Z:\b.png"),
+                root: PathBuf::from(r"Z:\"),
+                direct_file: true,
+            },
+        ];
+        let mut up3 = HashSet::new();
+        let mut ud3 = HashSet::new();
+        let (t3, b3) =
+            plan_pool_tasks_inner(&loose, &cfg, &mut up3, &mut ud3, |_| true, exe_dir).unwrap();
+        assert_eq!(b3, dest.join("SeaMaestroResized"));
+        let out3: HashSet<PathBuf> = t3.into_iter().map(|(_, p)| p).collect();
+        assert!(out3.contains(&dest.join("SeaMaestroResized").join("a.png")));
+        assert!(out3.contains(&dest.join("SeaMaestroResized").join("b.png")));
+
+        // 4. Nested removable folder with obstructed dest/SeaMaestroResized regular file.
+        let dest_obs = dir.path().join("dest_obs");
+        fs::create_dir_all(&dest_obs).unwrap();
+        let obs_file = dest_obs.join("SeaMaestroResized");
+        fs::write(&obs_file, b"FILE").unwrap();
+        let mut cfg_obs = cfg.clone();
+        cfg_obs.output = Some(dest_obs.to_string_lossy().into_owned());
+        let nested_rem = vec![InputEntry {
+            file: PathBuf::from(r"Z:\Trip\Day1\shot.png"),
+            root: PathBuf::from(r"Z:\Trip"),
+            direct_file: false,
+        }];
+        let mut up4 = HashSet::new();
+        let mut ud4 = HashSet::new();
+        let (t4, _) =
+            plan_pool_tasks_inner(&nested_rem, &cfg_obs, &mut up4, &mut ud4, |_| true, exe_dir)
+                .unwrap();
+        let rel4: Vec<String> = t4[0]
+            .1
+            .strip_prefix(&dest_obs)
+            .unwrap()
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rel4.len(), 4);
+        assert!(rel4[0].starts_with("SeaMaestroResized_"));
+        assert_eq!(rel4[1], "Trip_Resized");
+        assert_eq!(rel4[2], "Day1_Resized");
+        assert_eq!(rel4[3], "shot.png");
+    }
+
+    #[test]
+    fn f04_removable_distinct_loose_roots_share_destination_with_and_without_output() {
+        let dir = TestDir::new("f04_removable_distinct_loose");
+        let fake_exe = dir.path().join("exe_home");
+        let dest_out = dir.path().join("dest_out");
+        let dest_occ = dir.path().join("dest_occ");
+        let dest_mix = dir.path().join("dest_mix");
+        let dest_pools = dir.path().join("dest_pools");
+        fs::create_dir_all(&fake_exe).unwrap();
+        fs::create_dir_all(&dest_out).unwrap();
+        fs::create_dir_all(dest_occ.join("SeaMaestroResized")).unwrap();
+        fs::write(dest_occ.join("SeaMaestroResized").join("prior.txt"), b"busy").unwrap();
+        fs::create_dir_all(&dest_mix).unwrap();
+        fs::create_dir_all(&dest_pools).unwrap();
+
+        let distinct_loose = vec![
+            InputEntry {
+                file: PathBuf::from(r"Z:\A\a.png"),
+                root: PathBuf::from(r"Z:\A"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Z:\B\b.png"),
+                root: PathBuf::from(r"Z:\B"),
+                direct_file: true,
+            },
+        ];
+        let colliding_loose = vec![
+            InputEntry {
+                file: PathBuf::from(r"Z:\A\dup.png"),
+                root: PathBuf::from(r"Z:\A"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Z:\B\dup.png"),
+                root: PathBuf::from(r"Z:\B"),
+                direct_file: true,
+            },
+        ];
+
+        // 1. Without --output (default removable routing relative to exe_dir):
+        //    distinct loose roots share one SeaMaestroResized directory and output_base.
+        let mut cfg_default = config_default();
+        cfg_default.format = ImageFormat::Png;
+        let mut up = HashSet::new();
+        let mut ud = HashSet::new();
+        let (t_def, b_def) = plan_pool_tasks_inner(
+            &distinct_loose,
+            &cfg_default,
+            &mut up,
+            &mut ud,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        let expected_def = fake_exe.join("SeaMaestroResized");
+        assert_eq!(b_def, expected_def);
+        let out_def: HashSet<PathBuf> = t_def.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_def,
+            HashSet::from([expected_def.join("a.png"), expected_def.join("b.png")])
+        );
+
+        // 1b. Without --output, same filename from distinct loose roots resolves collision in shared dir.
+        let mut up_c = HashSet::new();
+        let mut ud_c = HashSet::new();
+        let (t_col, b_col) = plan_pool_tasks_inner(
+            &colliding_loose,
+            &cfg_default,
+            &mut up_c,
+            &mut ud_c,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        assert_eq!(b_col, expected_def);
+        let out_col: HashSet<PathBuf> = t_col.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_col,
+            HashSet::from([expected_def.join("dup.png"), expected_def.join("dup_1.png")])
+        );
+
+        // 2. With directory --output: distinct loose roots share dest_out/SeaMaestroResized
+        //    and preserve filename collision handling.
+        let mut cfg_out = config_default();
+        cfg_out.format = ImageFormat::Png;
+        cfg_out.output = Some(dest_out.to_string_lossy().into_owned());
+        cfg_out.output_is_dir = true;
+
+        let mut up2 = HashSet::new();
+        let mut ud2 = HashSet::new();
+        let (t_out, b_out) = plan_pool_tasks_inner(
+            &distinct_loose,
+            &cfg_out,
+            &mut up2,
+            &mut ud2,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        let expected_out = dest_out.join("SeaMaestroResized");
+        assert_eq!(b_out, expected_out);
+        let out_rel: HashSet<PathBuf> = t_out.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_rel,
+            HashSet::from([expected_out.join("a.png"), expected_out.join("b.png")])
+        );
+
+        let mut up2c = HashSet::new();
+        let mut ud2c = HashSet::new();
+        let (t_out_col, b_out_col) = plan_pool_tasks_inner(
+            &colliding_loose,
+            &cfg_out,
+            &mut up2c,
+            &mut ud2c,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        assert_eq!(b_out_col, expected_out);
+        let out_rel_col: HashSet<PathBuf> = t_out_col.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_rel_col,
+            HashSet::from([expected_out.join("dup.png"), expected_out.join("dup_1.png")])
+        );
+
+        // 3. Occupied SeaMaestroResized: distinct loose roots still share ONE timestamped sibling.
+        let mut cfg_occ = cfg_out.clone();
+        cfg_occ.output = Some(dest_occ.to_string_lossy().into_owned());
+        let mut up3 = HashSet::new();
+        let mut ud3 = HashSet::new();
+        let (t_occ, b_occ) = plan_pool_tasks_inner(
+            &distinct_loose,
+            &cfg_occ,
+            &mut up3,
+            &mut ud3,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        assert!(b_occ
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SeaMaestroResized_"));
+        assert_eq!(b_occ.parent().unwrap(), dest_occ.as_path());
+        let out_occ: HashSet<PathBuf> = t_occ.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_occ,
+            HashSet::from([b_occ.join("a.png"), b_occ.join("b.png")])
+        );
+
+        // 4. Mixed loose + folder roots on one removable drive share one SeaMaestroResized base
+        //    when clean, and preserve independent occupied-parent + child-collision behavior.
+        let mixed = vec![
+            InputEntry {
+                file: PathBuf::from(r"Z:\A\a.png"),
+                root: PathBuf::from(r"Z:\A"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Z:\Trip\shot.png"),
+                root: PathBuf::from(r"Z:\Trip"),
+                direct_file: false,
+            },
+        ];
+        let mixed_multi_loose = vec![
+            InputEntry {
+                file: PathBuf::from(r"Z:\A\a.png"),
+                root: PathBuf::from(r"Z:\A"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Z:\B\b.png"),
+                root: PathBuf::from(r"Z:\B"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Z:\Trip\shot.png"),
+                root: PathBuf::from(r"Z:\Trip"),
+                direct_file: false,
+            },
+        ];
+        let mut cfg_mix = cfg_out.clone();
+        cfg_mix.output = Some(dest_mix.to_string_lossy().into_owned());
+        let mut up4 = HashSet::new();
+        let mut ud4 = HashSet::new();
+        let (t_mix, b_mix) = plan_pool_tasks_inner(
+            &mixed,
+            &cfg_mix,
+            &mut up4,
+            &mut ud4,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        let expected_mix = dest_mix.join("SeaMaestroResized");
+        assert_eq!(b_mix, expected_mix);
+        let out_mix: HashSet<PathBuf> = t_mix.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_mix,
+            HashSet::from([
+                expected_mix.join("a.png"),
+                expected_mix.join("Trip_Resized").join("shot.png"),
+            ])
+        );
+
+        // 4b. Mixed loose + folder with occupied SeaMaestroResized\prior.txt, WITHOUT --output:
+        //     loose roots share one timestamped SeaMaestroResized_<STAMP>, while folder keeps
+        //     SeaMaestroResized\Trip_Resized\shot.png when that child is available (and timestamps
+        //     only the child if Trip_Resized itself is occupied).
+        let fake_exe_occ = dir.path().join("exe_home_occ");
+        fs::create_dir_all(fake_exe_occ.join("SeaMaestroResized")).unwrap();
+        fs::write(fake_exe_occ.join("SeaMaestroResized").join("prior.txt"), b"busy").unwrap();
+        let mut up4b = HashSet::new();
+        let mut ud4b = HashSet::new();
+        let (t_mix_occ_def, b_mix_occ_def) = plan_pool_tasks_inner(
+            &mixed_multi_loose,
+            &cfg_default,
+            &mut up4b,
+            &mut ud4b,
+            |_| true,
+            || fake_exe_occ.clone(),
+        )
+        .unwrap();
+        let exe_occ_parent = fake_exe_occ.join("SeaMaestroResized");
+        assert_eq!(b_mix_occ_def, exe_occ_parent);
+        let out_map_def: HashMap<PathBuf, PathBuf> = t_mix_occ_def.into_iter().collect();
+        let a_def = &out_map_def[&PathBuf::from(r"Z:\A\a.png")];
+        let b_def_path = &out_map_def[&PathBuf::from(r"Z:\B\b.png")];
+        let shot_def = &out_map_def[&PathBuf::from(r"Z:\Trip\shot.png")];
+        let loose_dir_def = a_def.parent().unwrap();
+        assert_eq!(b_def_path.parent().unwrap(), loose_dir_def);
+        assert_eq!(loose_dir_def.parent().unwrap(), fake_exe_occ.as_path());
+        assert!(loose_dir_def
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SeaMaestroResized_"));
+        assert_eq!(shot_def, &exe_occ_parent.join("Trip_Resized").join("shot.png"));
+
+        // Occupied child Trip_Resized inside readable SeaMaestroResized -> child-level timestamp.
+        fs::create_dir_all(exe_occ_parent.join("Trip_Resized")).unwrap();
+        fs::write(exe_occ_parent.join("Trip_Resized").join("old.png"), b"old").unwrap();
+        let mut up4b_c = HashSet::new();
+        let mut ud4b_c = HashSet::new();
+        let (t_mix_occ_def_c, _) = plan_pool_tasks_inner(
+            &mixed,
+            &cfg_default,
+            &mut up4b_c,
+            &mut ud4b_c,
+            |_| true,
+            || fake_exe_occ.clone(),
+        )
+        .unwrap();
+        let out_map_def_c: HashMap<PathBuf, PathBuf> = t_mix_occ_def_c.into_iter().collect();
+        let shot_def_c = &out_map_def_c[&PathBuf::from(r"Z:\Trip\shot.png")];
+        assert_eq!(shot_def_c.parent().unwrap().parent().unwrap(), exe_occ_parent.as_path());
+        assert!(shot_def_c
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("Trip_Resized_"));
+
+        // 4c. Mixed loose + folder with occupied SeaMaestroResized\prior.txt, WITH directory --output:
+        //     loose roots share dest_mix_occ\SeaMaestroResized_<STAMP>, while folder keeps
+        //     dest_mix_occ\SeaMaestroResized\Trip_Resized\shot.png (and child-timestamps if occupied).
+        let dest_mix_occ = dir.path().join("dest_mix_occ");
+        fs::create_dir_all(dest_mix_occ.join("SeaMaestroResized")).unwrap();
+        fs::write(dest_mix_occ.join("SeaMaestroResized").join("prior.txt"), b"busy").unwrap();
+        let mut cfg_mix_occ = cfg_out.clone();
+        cfg_mix_occ.output = Some(dest_mix_occ.to_string_lossy().into_owned());
+        let mut up4c = HashSet::new();
+        let mut ud4c = HashSet::new();
+        let (t_mix_occ_out, b_mix_occ_out) = plan_pool_tasks_inner(
+            &mixed_multi_loose,
+            &cfg_mix_occ,
+            &mut up4c,
+            &mut ud4c,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        let out_occ_parent = dest_mix_occ.join("SeaMaestroResized");
+        assert_eq!(b_mix_occ_out, out_occ_parent);
+        let out_map_out: HashMap<PathBuf, PathBuf> = t_mix_occ_out.into_iter().collect();
+        let a_out = &out_map_out[&PathBuf::from(r"Z:\A\a.png")];
+        let b_out_path = &out_map_out[&PathBuf::from(r"Z:\B\b.png")];
+        let shot_out = &out_map_out[&PathBuf::from(r"Z:\Trip\shot.png")];
+        let loose_dir_out = a_out.parent().unwrap();
+        assert_eq!(b_out_path.parent().unwrap(), loose_dir_out);
+        assert_eq!(loose_dir_out.parent().unwrap(), dest_mix_occ.as_path());
+        assert!(loose_dir_out
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SeaMaestroResized_"));
+        assert_eq!(shot_out, &out_occ_parent.join("Trip_Resized").join("shot.png"));
+
+        fs::create_dir_all(out_occ_parent.join("Trip_Resized")).unwrap();
+        fs::write(out_occ_parent.join("Trip_Resized").join("old.png"), b"old").unwrap();
+        let mut up4c_c = HashSet::new();
+        let mut ud4c_c = HashSet::new();
+        let (t_mix_occ_out_c, _) = plan_pool_tasks_inner(
+            &mixed,
+            &cfg_mix_occ,
+            &mut up4c_c,
+            &mut ud4c_c,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        let out_map_out_c: HashMap<PathBuf, PathBuf> = t_mix_occ_out_c.into_iter().collect();
+        let shot_out_c = &out_map_out_c[&PathBuf::from(r"Z:\Trip\shot.png")];
+        assert_eq!(shot_out_c.parent().unwrap().parent().unwrap(), out_occ_parent.as_path());
+        assert!(shot_out_c
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("Trip_Resized_"));
+
+        // 4d. Mixed loose + folder when SeaMaestroResized itself is an obstructed regular file:
+        //     both loose and folder fall back cleanly to the same timestamped directory.
+        let dest_mix_file = dir.path().join("dest_mix_file");
+        fs::create_dir_all(&dest_mix_file).unwrap();
+        fs::write(dest_mix_file.join("SeaMaestroResized"), b"blocker-file").unwrap();
+        let mut cfg_mix_file = cfg_out.clone();
+        cfg_mix_file.output = Some(dest_mix_file.to_string_lossy().into_owned());
+        let mut up4d = HashSet::new();
+        let mut ud4d = HashSet::new();
+        let (t_mix_file, b_mix_file) = plan_pool_tasks_inner(
+            &mixed,
+            &cfg_mix_file,
+            &mut up4d,
+            &mut ud4d,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        assert!(b_mix_file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SeaMaestroResized_"));
+        let out_mix_file: HashSet<PathBuf> = t_mix_file.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            out_mix_file,
+            HashSet::from([
+                b_mix_file.join("a.png"),
+                b_mix_file.join("Trip_Resized").join("shot.png"),
+            ])
+        );
+
+        // 5. Two separate removable-drive pools sharing used_out_dirs stay separated per pool,
+        //    while each pool keeps its own distinct loose roots grouped together.
+        let pool_y = vec![
+            InputEntry {
+                file: PathBuf::from(r"Y:\C\c.png"),
+                root: PathBuf::from(r"Y:\C"),
+                direct_file: true,
+            },
+            InputEntry {
+                file: PathBuf::from(r"Y:\D\d.png"),
+                root: PathBuf::from(r"Y:\D"),
+                direct_file: true,
+            },
+        ];
+        let mut cfg_pools = cfg_out.clone();
+        cfg_pools.output = Some(dest_pools.to_string_lossy().into_owned());
+        let mut up_p = HashSet::new();
+        let mut ud_p = HashSet::new();
+        let (tp1, bp1) = plan_pool_tasks_inner(
+            &distinct_loose,
+            &cfg_pools,
+            &mut up_p,
+            &mut ud_p,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        let (tp2, bp2) = plan_pool_tasks_inner(
+            &pool_y,
+            &cfg_pools,
+            &mut up_p,
+            &mut ud_p,
+            |_| true,
+            || fake_exe.clone(),
+        )
+        .unwrap();
+        assert_eq!(bp1, dest_pools.join("SeaMaestroResized"));
+        assert_ne!(bp1, bp2);
+        assert!(bp2
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SeaMaestroResized_"));
+        let out_p1: HashSet<PathBuf> = tp1.into_iter().map(|(_, p)| p).collect();
+        let out_p2: HashSet<PathBuf> = tp2.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(out_p1, HashSet::from([bp1.join("a.png"), bp1.join("b.png")]));
+        assert_eq!(out_p2, HashSet::from([bp2.join("c.png"), bp2.join("d.png")]));
+    }
+
+    #[test]
+    fn f06_collect_input_files_flags_missing_and_ignores_unsupported_in_dir() {
+        let dir = TestDir::new("f06_collect");
+        let sub = dir.path().join("folder");
+        write_tiny_png(&sub.join("good.png"), [10, 20, 30]);
+        fs::write(sub.join("notes.txt"), b"ignore me").unwrap();
+
+        let ok = collect_input_files(&[sub.to_string_lossy().into_owned()]);
+        assert!(!ok.had_errors, "unsupported files inside dir must not flag errors");
+        assert!(ok.any_dir_supplied);
+        assert_eq!(ok.entries.len(), 1);
+
+        let mixed = collect_input_files(&[
+            sub.join("good.png").to_string_lossy().into_owned(),
+            dir.path().join("does_not_exist.jpg").to_string_lossy().into_owned(),
+        ]);
+        assert!(mixed.had_errors, "missing explicit path must set had_errors");
+        assert_eq!(mixed.supplied_count, 2);
+        assert_eq!(mixed.entries.len(), 1);
+    }
+
+    #[test]
+    fn f06_jwalk_read_children_error_and_err_channel_report_and_continue() {
+        let dir = TestDir::new("f06_jwalk_err");
+        let root = dir.path().join("tree");
+        let good_dir = root.join("good");
+        let bad_dir = root.join("unreadable_sub");
+        write_tiny_png(&good_dir.join("ok.png"), [12, 34, 56]);
+        fs::create_dir_all(&bad_dir).unwrap();
+
+        // 1. Trigger jwalk 0.8.1's Ok(entry) + read_children_error channel deterministically
+        //    by pointing bad_dir's read_children_path to an unenumerable missing path.
+        let missing_target: Arc<Path> = Arc::from(dir.path().join("definitely_missing_subtree"));
+        let walk = jwalk::WalkDir::new(&root)
+            .skip_hidden(false)
+            .process_read_dir(move |_depth, _path, _state, children| {
+                for entry in children.iter_mut().flatten() {
+                    if entry.file_name == std::ffi::OsStr::new("unreadable_sub") {
+                        entry.read_children_path = Some(missing_target.clone());
+                    }
+                }
+            });
+        let mut entries = Vec::new();
+        let mut had_errors = false;
+        collect_jwalk_entries(
+            &root,
+            &root,
+            &root.to_string_lossy(),
+            walk,
+            SUPPORTED_INPUT_EXTS,
+            &mut entries,
+            &mut had_errors,
+        );
+        assert!(
+            had_errors,
+            "jwalk Ok(entry) with read_children_error must set had_errors"
+        );
+        assert_eq!(entries.len(), 1, "valid sibling image must still be collected");
+        assert!(same_path(&entries[0].file, &good_dir.join("ok.png")));
+
+        // 2. Trigger jwalk's Err(err) channel deterministically.
+        let missing_root = dir.path().join("missing_walk_root");
+        let mut err_entries = Vec::new();
+        let mut had_walk_err = false;
+        collect_jwalk_entries(
+            &missing_root,
+            &missing_root,
+            &missing_root.to_string_lossy(),
+            jwalk::WalkDir::new(&missing_root).skip_hidden(false),
+            SUPPORTED_INPUT_EXTS,
+            &mut err_entries,
+            &mut had_walk_err,
+        );
+        assert!(had_walk_err, "jwalk Err item must set had_errors");
+        assert!(err_entries.is_empty());
+    }
+
+    #[test]
+    fn f05_f11_cli_dispatch_and_lang_separator_precedence() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert!(!should_use_cli(&s(&["SeaMaestro.exe"])));
+        assert!(!should_use_cli(&s(&["SeaMaestro_w800_webp.exe", "photo.jpg"])));
+        assert!(!should_use_cli(&s(&["C:\\--dir\\SeaMaestro.exe", "photo.jpg"])));
+        assert!(should_use_cli(&s(&["SeaMaestro.exe", "-h"])));
+        assert!(should_use_cli(&s(&["SeaMaestro.exe", "-V"])));
+        assert!(should_use_cli(&s(&["SeaMaestro.exe", "--help"])));
+        assert!(should_use_cli(&s(&["SeaMaestro.exe", "--version"])));
+        assert!(should_use_cli(&s(&["SeaMaestro.exe", "--", "--weird.png"])));
+        assert!(should_use_cli(&s(&["SeaMaestro.exe", "--", "-h"])));
+
+        assert_eq!(detect_cli_lang(&s(&["SeaMaestro.exe", "--lang", "ru", "a.png"])), Some(lang::Lang::Ru));
+        assert_eq!(detect_cli_lang(&s(&["SeaMaestro.exe", "--lang=de", "a.png"])), Some(lang::Lang::De));
+        assert_eq!(detect_cli_lang(&s(&["SeaMaestro.exe", "--lang", "xx", "a.png"])), None);
+        assert_eq!(
+            detect_cli_lang(&s(&["SeaMaestro.exe", "--", "--lang", "ru"])),
+            None,
+            "detect_cli_lang must stop at -- separator"
+        );
+        assert_eq!(
+            detect_cli_lang(&s(&["SeaMaestro.exe", "--", "--lang=fr"])),
+            None,
+            "detect_cli_lang must ignore --lang= after -- separator"
+        );
+        assert_eq!(
+            detect_cli_lang(&s(&["SeaMaestro.exe", "--lang", "uk", "--", "--lang", "de"])),
+            Some(lang::Lang::Uk)
+        );
+    }
+
+    #[test]
+    fn i18n_new_output_and_input_messages_keep_placeholder_parity() {
+        let en = lang::messages(lang::Lang::En);
+        let all = [
+            lang::Lang::En,
+            lang::Lang::Ru,
+            lang::Lang::Uk,
+            lang::Lang::De,
+            lang::Lang::Es,
+            lang::Lang::Fr,
+            lang::Lang::El,
+            lang::Lang::Fil,
+        ];
+        for l in all {
+            let m = lang::messages(l);
+            assert!(!m.output_help.is_empty());
+            assert_eq!(m.err_output_not_dir.matches("{}").count(), en.err_output_not_dir.matches("{}").count());
+            assert_eq!(m.err_output_unresolved.matches("{}").count(), en.err_output_unresolved.matches("{}").count());
+            assert_eq!(m.err_input_access.matches("{}").count(), en.err_input_access.matches("{}").count());
+            assert_eq!(m.err_output_not_dir.matches("{}").count(), 1);
+            assert_eq!(m.err_output_unresolved.matches("{}").count(), 1);
+            assert_eq!(m.err_input_access.matches("{}").count(), 1);
+        }
     }
 }
 

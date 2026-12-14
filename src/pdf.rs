@@ -669,9 +669,22 @@ pub(crate) fn finish(&mut self, _page_count: usize) -> Result<u64> {
 }
 
 impl PdfSink<BufWriter<File>> {
+    #[allow(dead_code)]
     pub(crate) fn create(path: &Path) -> Result<Self> {
         let f = File::create(path)?;
         Self::new(BufWriter::new(f))
+    }
+
+    pub(crate) fn create_exclusive(path: &Path) -> Result<Self> {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Self::new(BufWriter::new(f))
+    }
+
+    pub(crate) fn from_file(file: File) -> Result<Self> {
+        Self::new(BufWriter::new(file))
     }
 }
 
