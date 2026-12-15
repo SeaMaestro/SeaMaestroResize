@@ -5,7 +5,8 @@
     "pkgconf",
     {
       "name": "libheif",
-      "default-features": false
+      "default-features": false,
+      "features": ["libde265"]
     },
     {
       "name": "libavif",
@@ -13,5 +14,32 @@
       "features": ["svt", "dav1d"]
     },
     "libjxl"
+  ],
+  "overrides": [
+    {
+      "name": "libheif",
+      "version": "1.23.7",
+      "port-version": 0
+    },
+    {
+      "name": "libjxl",
+      "version": "0.13.0",
+      "port-version": 0
+    },
+    {
+      "name": "brotli",
+      "version": "1.2.1",
+      "port-version": 0
+    },
+    {
+      "name": "dav1d",
+      "version": "1.5.5",
+      "port-version": 0
+    },
+    {
+      "name": "svt-av1",
+      "version": "4.3.1",
+      "port-version": 0
+    }
   ]
 }

@@ -14,6 +14,33 @@ const MAX_JPEG_APP1_PAYLOAD: usize = 65533;
 const JPEG_EXIF_HEADER: &[u8; 6] = b"Exif\0\0";
 const MAX_JPEG_EXIF_BLOB: usize = MAX_JPEG_APP1_PAYLOAD - JPEG_EXIF_HEADER.len();
 
+/// ICC.1 Annex B.4: JPEG APP2 `ICC_PROFILE\0` marker carries a 14-byte header
+/// (`b"ICC_PROFILE\0"` + 1-based `seq_no: u8` + `total_chunks: u8`).
+/// Max APP2 payload is 65,533 bytes, leaving 65,519 profile bytes per chunk and at most 255 chunks.
+const JPEG_ICC_HEADER: &[u8; 12] = b"ICC_PROFILE\0";
+const MAX_JPEG_ICC_CHUNK: usize = MAX_JPEG_APP1_PAYLOAD - JPEG_ICC_HEADER.len() - 2;
+const MAX_JPEG_ICC_CHUNKS: usize = u8::MAX as usize;
+const MAX_JPEG_ICC_PROFILE: usize = MAX_JPEG_ICC_CHUNK * MAX_JPEG_ICC_CHUNKS;
+
+fn write_jpeg_icc(comp: &mut mozjpeg::compress::CompressStarted<Vec<u8>>, profile: &[u8]) {
+    if profile.is_empty() || profile.len() > MAX_JPEG_ICC_PROFILE {
+        return;
+    }
+    let total_chunks = profile.len().div_ceil(MAX_JPEG_ICC_CHUNK);
+    debug_assert!((1..=MAX_JPEG_ICC_CHUNKS).contains(&total_chunks));
+    let total_u8 = total_chunks as u8;
+    let first_len = profile.len().min(MAX_JPEG_ICC_CHUNK);
+    let mut buf = Vec::with_capacity(JPEG_ICC_HEADER.len() + 2 + first_len);
+    for (idx, chunk) in profile.chunks(MAX_JPEG_ICC_CHUNK).enumerate() {
+        buf.clear();
+        buf.extend_from_slice(JPEG_ICC_HEADER);
+        buf.push((idx + 1) as u8);
+        buf.push(total_u8);
+        buf.extend_from_slice(chunk);
+        comp.write_marker(mozjpeg::Marker::APP(2), &buf);
+    }
+}
+
 fn write_jpeg_exif(comp: &mut mozjpeg::compress::CompressStarted<Vec<u8>>, blob: &[u8]) {
     if blob.is_empty() || blob.len() > MAX_JPEG_EXIF_BLOB {
         return;
@@ -283,9 +310,7 @@ fn run_mozjpeg(
     }
     let mut comp = comp.start_compress(Vec::new())?;
     if let Some(profile) = icc {
-        if !profile.is_empty() {
-            comp.write_icc_profile(profile);
-        }
+        write_jpeg_icc(&mut comp, profile);
     }
     if let Some(blob) = exif {
         write_jpeg_exif(&mut comp, blob);
@@ -1562,6 +1587,220 @@ mod dpi_tests {
                 assert_eq!((dec.width(), dec.height()), (16, 16));
             }
         }
+    }
+
+    fn jpeg_app2_icc_chunks(jpeg: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 2usize;
+        while i + 4 <= jpeg.len() && jpeg[i] == 0xFF {
+            let m = jpeg[i + 1];
+            if m == 0xFF {
+                i += 1;
+                continue;
+            }
+            if m == 0xDA || m == 0xD9 {
+                break;
+            }
+            if m == 0x01 || (0xD0..=0xD7).contains(&m) {
+                i += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+            if len < 2 || i + 2 + len > jpeg.len() {
+                break;
+            }
+            if m == 0xE2 {
+                let payload = &jpeg[i + 4..i + 2 + len];
+                if payload.len() >= 14 && &payload[..12] == b"ICC_PROFILE\0" {
+                    out.push((payload[12], payload[13], payload[14..].to_vec()));
+                }
+            }
+            i += 2 + len;
+        }
+        out
+    }
+
+    fn jpeg_scan_tail(jpeg: &[u8]) -> &[u8] {
+        let mut i = 2usize;
+        while i + 4 <= jpeg.len() && jpeg[i] == 0xFF {
+            let m = jpeg[i + 1];
+            if m == 0xFF {
+                i += 1;
+                continue;
+            }
+            if m == 0xDA {
+                return &jpeg[i..];
+            }
+            if m == 0x01 || (0xD0..=0xD7).contains(&m) {
+                i += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+            if len < 2 || i + 2 + len > jpeg.len() {
+                break;
+            }
+            i += 2 + len;
+        }
+        panic!("no SOS marker found in JPEG");
+    }
+
+    fn synthetic_icc(space: &[u8; 4], len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len.max(128)];
+        let size = (v.len() as u32).to_be_bytes();
+        v[0..4].copy_from_slice(&size);
+        v[16..20].copy_from_slice(space);
+        v[36..40].copy_from_slice(b"acsp");
+        for (idx, b) in v.iter_mut().enumerate().skip(128) {
+            *b = ((idx * 31 + 17) & 0xFF) as u8;
+        }
+        v.truncate(len);
+        v
+    }
+
+    #[test]
+    fn f07_jpeg_icc_one_based_framing_boundaries_decoders_and_pdf() {
+        let img = sample_rgb();
+        let mut c = config_default();
+        c.format = crate::ImageFormat::Jpeg;
+        c.quality = 85;
+
+        // Baseline without ICC: no APP2 markers, reference scan payload & decoded pixels.
+        let no_icc = super::encode_to_vec(&img, &c, None, None).expect("jpeg no icc");
+        assert!(jpeg_app2_icc_chunks(&no_icc).is_empty());
+        let empty_icc = super::encode_to_vec(&img, &c, Some(&[]), None).expect("jpeg empty icc");
+        assert_eq!(no_icc, empty_icc);
+        let ref_scan = jpeg_scan_tail(&no_icc);
+        let ref_pixels = image::load_from_memory(&no_icc).expect("decode ref").to_rgb8();
+
+        // Single-chunk, exact 65519 boundary, 2-chunk (65520), and 3-chunk (150_000).
+        for &(len, expected_chunks) in &[
+            (548usize, 1usize),
+            (super::MAX_JPEG_ICC_CHUNK, 1),
+            (super::MAX_JPEG_ICC_CHUNK + 1, 2),
+            (150_000, 3),
+        ] {
+            let profile = synthetic_icc(b"RGB ", len);
+            for progressive in [false, true] {
+                let mut cfg = c.clone();
+                cfg.progressive = progressive;
+                let jpeg = super::encode_to_vec(&img, &cfg, Some(&profile), None).expect("jpeg icc");
+                let chunks = jpeg_app2_icc_chunks(&jpeg);
+                assert_eq!(chunks.len(), expected_chunks, "len={len} prog={progressive}");
+                let mut rebuilt = Vec::with_capacity(len);
+                for (i, (seq, total, data)) in chunks.iter().enumerate() {
+                    assert_eq!(*seq, (i + 1) as u8, "1-based sequence number required");
+                    assert_eq!(*total, expected_chunks as u8);
+                    assert!(data.len() <= super::MAX_JPEG_ICC_CHUNK);
+                    rebuilt.extend_from_slice(data);
+                }
+                assert_eq!(rebuilt, profile, "independent APP2 reader must reconstruct exact ICC");
+
+                // zune-jpeg independent reconstruction
+                let mut zd = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&jpeg));
+                zd.decode_headers().expect("zune headers");
+                assert_eq!(
+                    zd.icc_profile().as_deref(),
+                    Some(profile.as_slice()),
+                    "zune-jpeg must reconstruct exact ICC for len={len} prog={progressive}"
+                );
+
+                // scaled JPEG IDCT decoder (mozjpeg-sys jdicc.c) reconstruction
+                let (_scaled, scaled_icc) =
+                    crate::jpeg_dct::decode_scaled_jpeg(&jpeg, 8, 8).expect("scaled decode");
+                assert_eq!(
+                    scaled_icc.as_deref(),
+                    Some(profile.as_slice()),
+                    "scaled mozjpeg decoder must reconstruct exact ICC for len={len} prog={progressive}"
+                );
+
+                if !progressive {
+                    assert_eq!(jpeg_scan_tail(&jpeg), ref_scan, "scan payload must be unchanged");
+                    let dec = image::load_from_memory(&jpeg).expect("decode").to_rgb8();
+                    assert_eq!(dec.as_raw(), ref_pixels.as_raw(), "decoded pixels must be unchanged");
+                }
+            }
+        }
+
+        // Exact 255-chunk maximum (16,707,345 B) and overflow (16,707,346 B).
+        let max_profile = synthetic_icc(b"RGB ", super::MAX_JPEG_ICC_PROFILE);
+        let jpeg_max = super::encode_to_vec(&img, &c, Some(&max_profile), None).expect("jpeg max icc");
+        let max_chunks = jpeg_app2_icc_chunks(&jpeg_max);
+        assert_eq!(max_chunks.len(), 255);
+        assert_eq!(max_chunks.first().unwrap().0, 1);
+        assert_eq!(max_chunks.last().unwrap().0, 255);
+        assert_eq!(max_chunks.last().unwrap().1, 255);
+        let rebuilt_max: Vec<u8> = max_chunks.into_iter().flat_map(|(_, _, d)| d).collect();
+        assert_eq!(rebuilt_max, max_profile);
+
+        let over_profile = synthetic_icc(b"RGB ", super::MAX_JPEG_ICC_PROFILE + 1);
+        let jpeg_over =
+            super::encode_to_vec(&img, &c, Some(&over_profile), None).expect("jpeg overflow icc");
+        assert!(
+            jpeg_app2_icc_chunks(&jpeg_over).is_empty(),
+            "unrepresentable >255-chunk ICC must be rejected without partial emission"
+        );
+        assert_eq!(jpeg_scan_tail(&jpeg_over), ref_scan);
+
+        // Grayscale with compatible GRAY ICC + EXIF + print DPI.
+        let gray = image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
+            16,
+            16,
+            image::Luma([128]),
+        ));
+        let gray_icc = synthetic_icc(b"GRAY", 600);
+        let exif_blob = tiff_with_tail_value(256);
+        let mut pc = print_config(crate::ImageFormat::Jpeg);
+        pc.keep_exif = true;
+        pc.grayscale = true;
+        let gray_jpeg =
+            super::encode_to_vec(&gray, &pc, Some(&gray_icc), Some(&exif_blob)).expect("gray jpeg");
+        let gray_chunks = jpeg_app2_icc_chunks(&gray_jpeg);
+        assert_eq!(gray_chunks.len(), 1);
+        assert_eq!((gray_chunks[0].0, gray_chunks[0].1), (1, 1));
+        assert_eq!(gray_chunks[0].2, gray_icc);
+        assert_eq!(jpeg_app1_segments(&gray_jpeg).len(), 1);
+        assert!(gray_jpeg
+            .windows(12)
+            .any(|w| w.starts_with(b"JFIF\0") && w[7] == 1 && u16::from_be_bytes([w[8], w[9]]) == 300));
+
+        // SVG embedded JPEG ICC extraction -> PDF /ICCBased, vs raster PDF (passes no ICC to run_mozjpeg).
+        let rgb_icc = synthetic_icc(b"RGB ", 548);
+        let embedded_jpg = super::encode_to_vec(&img, &c, Some(&rgb_icc), None).expect("embedded jpg");
+        use std::fmt::Write as _;
+        let mut b64 = String::new();
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in embedded_jpg.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            let _ = b64.write_char(B64[((n >> 18) & 63) as usize] as char);
+            let _ = b64.write_char(B64[((n >> 12) & 63) as usize] as char);
+            let _ = b64.write_char(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+            let _ = b64.write_char(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+        }
+        let svg_doc = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image width="16" height="16" href="data:image/jpeg;base64,{b64}"/></svg>"#
+        );
+        let parsed = crate::decode::parse_svg(svg_doc.as_bytes(), None).expect("parse svg");
+        let vec_page = crate::svg_pdf::build_vector_page(&parsed.tree, 16, 16, false)
+            .expect("build vector page");
+        assert_eq!(vec_page.images.len(), 1);
+        assert_eq!(vec_page.images[0].icc.as_deref(), Some(rgb_icc.as_slice()));
+        let pdf_buf =
+            crate::pdf::page_pdf(crate::pdf::PdfPage::Vector(vec_page)).expect("vector page pdf");
+        assert!(
+            pdf_buf.windows(b"/ICCBased".len()).any(|w| w == b"/ICCBased"),
+            "SVG embedded JPEG with 1-based ICC must emit /ICCBased in vector PDF"
+        );
+
+        let mut pdf_cfg = config_default();
+        pdf_cfg.format = crate::ImageFormat::Pdf;
+        let raster_pdf = super::encode_to_vec(&img, &pdf_cfg, Some(&rgb_icc), None).expect("raster pdf");
+        assert!(
+            !raster_pdf.windows(b"/ICCBased".len()).any(|w| w == b"/ICCBased"),
+            "raster PDF encoding passes no ICC to run_mozjpeg and must stay unchanged"
+        );
     }
 
 }

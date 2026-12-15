@@ -1444,19 +1444,36 @@ pub(crate) fn resize_peak_bytes_cropped(
     let need_h = crop_w != dst_w as f64 || crop_left != crop_left.round();
     let need_v = crop_h != dst_h as f64 || crop_top != crop_top.round();
     let conv_bytes = if need_h && need_v {
-        let cw = if crop_w.is_finite() && crop_w > 0.0 {
-            (crop_w.ceil() as u64).clamp(1, src_w.max(1) as u64)
-        } else {
-            src_w as u64
+        // fast_image_resize default ResizeOptions uses Lanczos3 (support = 3.0) with
+        // adaptive_kernel_size = true. Mirror precompute_coefficients() support bounds
+        // [floor(in_center(0) - r), ceil(in_center(dst - 1) + r)] clamped to [0, src_len].
+        let support_span = |src_len: u32, crop_start: f64, crop_len: f64, dst_len: u32| -> u64 {
+            if src_len == 0 || dst_len == 0 {
+                return 0;
+            }
+            if !crop_start.is_finite() || !crop_len.is_finite() || crop_len <= 0.0 {
+                return src_len as u64;
+            }
+            let in1 = crop_start + crop_len;
+            let scale = (in1 - crop_start) / dst_len as f64;
+            if !scale.is_finite() || scale <= 0.0 {
+                return src_len as u64;
+            }
+            let radius = 3.0 * scale.max(1.0);
+            let first_center = crop_start + 0.5 * scale;
+            let last_center = crop_start + ((dst_len - 1) as f64 + 0.5) * scale;
+            let min_idx = (first_center - radius).floor().clamp(0.0, src_len as f64) as u64;
+            let max_idx = (last_center + radius).ceil().clamp(0.0, src_len as f64) as u64;
+            max_idx.saturating_sub(min_idx).clamp(1, src_len as u64)
         };
-        let ch = if crop_h.is_finite() && crop_h > 0.0 {
-            (crop_h.ceil() as u64).clamp(1, src_h.max(1) as u64)
-        } else {
-            src_h as u64
-        };
+        let cw = support_span(src_w, crop_left, crop_w, dst_w);
+        let ch = support_span(src_h, crop_top, crop_h, dst_h);
         let v_first = cw.saturating_mul(dst_h as u64);
         let h_first = (dst_w as u64).saturating_mul(ch);
-        v_first.max(h_first).saturating_mul(bpp)
+        // fast_image_resize runs vertical-first only when P::components_is_u8() (bpp <= 4);
+        // wider pixel types (u16x3/u16x4/f32x2..4, bpp > 4) always run horizontal-first.
+        let conv_px = if bpp > 4 { h_first } else { v_first.max(h_first) };
+        conv_px.saturating_mul(bpp)
     } else {
         0
     };
@@ -2524,6 +2541,7 @@ mod tests {
     #[test]
     fn resize_peak_bytes_cropped_accounts_for_crop_box_and_fractional_offsets() {
         // 1) RGBA16 4000x2000 -> 4000x4000 with central 2000x2000 crop (left=1000, top=0):
+        // bpp = 8 > 4 always runs horizontal-first (dst_w * ch = 4000 * 2000).
         // src = 64_000_000, premul = 64_000_000, conv = 4000*2000*8 = 64_000_000, dst = 128_000_000.
         // Total = 320_000_000 bytes (~305.18 MiB > 256 MiB at SEAMAESTRO_RAM_MB=400).
         let peak_cover = resize_peak_bytes_cropped(
@@ -2539,10 +2557,61 @@ mod tests {
         let peak_int = resize_peak_bytes_cropped(
             4000, 2000, 0.0, 0.0, 2000.0, 2000.0, 2000, 1000, 8, true,
         );
-        // conv = max(2000*1000, 2000*2000) * 8 = 32_000_000
+        // conv = dst_w * ch * 8 = 2000 * 2000 * 8 = 32_000_000
         assert_eq!(peak_frac - peak_int, 2000 * 2000 * 8);
 
-        // 3) 1-axis resize without crop (4000x2000 -> 4000x1000, crop_left = 0.0) adds NO conv buffer.
+        // 3) Horizontal cover-crop Lanczos3 support (u8 vertical-first pass):
+        // 3000x2000 RGBA8 -> 6490x6490 with central crop [500, 2500) uses columns [497, 2503) = 2006.
+        // Raster peak = 24_000_000 + 24_000_000 + 2006*6490*4 + 6490*6490*4 = 268_556_160 B (> 256 MiB).
+        let peak_h_support = resize_peak_bytes_cropped(
+            3000, 2000, 500.0, 0.0, 2000.0, 2000.0, 6490, 6490, 4, true,
+        );
+        assert_eq!(peak_h_support, 268_556_160);
+        assert!(peak_h_support > 256 * 1024 * 1024);
+
+        // 4) Symmetric vertical cover-crop Lanczos3 support (horizontal-first pass, both bpp <= 4 and bpp > 4):
+        // 2000x3000 -> 6490x6490 RGBA8 uses rows [497, 2503) = 2006; 2000x3000 -> 4000x4000 RGBA16 uses 2006 rows.
+        let peak_v_support_u8 = resize_peak_bytes_cropped(
+            2000, 3000, 0.0, 500.0, 2000.0, 2000.0, 6490, 6490, 4, true,
+        );
+        assert_eq!(peak_v_support_u8, 268_556_160);
+        let peak_v_support_u16 = resize_peak_bytes_cropped(
+            2000, 3000, 0.0, 500.0, 2000.0, 2000.0, 4000, 4000, 8, true,
+        );
+        assert_eq!(
+            peak_v_support_u16,
+            2000 * 3000 * 8 * 2 + 4000 * 2006 * 8 + 4000 * 4000 * 8
+        );
+
+        // 5) Adaptive-kernel downscaling cover-crop: 4000x2000 RGB8 -> 500x500 (scale=4.0, radius=12.0)
+        // expands horizontal support [1000, 3000) to [990, 3010) = 2020 columns.
+        let peak_downscale = resize_peak_bytes_cropped(
+            4000, 2000, 1000.0, 0.0, 2000.0, 2000.0, 500, 500, 3, false,
+        );
+        assert_eq!(
+            peak_downscale,
+            4000 * 2000 * 3 + 2020 * 500 * 3 + 500 * 500 * 3
+        );
+
+        // 6) Live fast_image_resize 6.2.0 Resizer internal-buffer check on a cropped RGBA8 upscale:
+        // 60x40 crop [10, 50) -> 80x80 uses 46 columns ([7, 53)); actual internal buffers exceed geometric 40*80*4.
+        let src_small = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(60, 40, Rgba([10, 20, 30, 200])));
+        let mut dst_small = DynamicImage::new(80, 80, image::ColorType::Rgba8);
+        let opts_small = ResizeOptions::new().crop(10.0, 0.0, 40.0, 40.0);
+        let mut resizer = Resizer::new();
+        resizer.resize(&src_small, &mut dst_small, &opts_small).unwrap();
+        let peak_small = resize_peak_bytes_cropped(60, 40, 10.0, 0.0, 40.0, 40.0, 80, 80, 4, true);
+        let expected_internal = 60 * 40 * 4 + 46 * 80 * 4;
+        assert_eq!(peak_small, 60 * 40 * 4 + expected_internal + 80 * 80 * 4);
+        assert!(
+            resizer.size_of_internal_buffers() as u64 >= expected_internal,
+            "Resizer actually allocated {} B >= support estimate {} B (exceeding geometric {} B)",
+            resizer.size_of_internal_buffers(),
+            expected_internal,
+            60 * 40 * 4 + 40 * 80 * 4
+        );
+
+        // 7) 1-axis resize without crop (4000x2000 -> 4000x1000, crop_left = 0.0) adds NO conv buffer.
         assert_eq!(
             resize_peak_bytes_cropped(4000, 2000, 0.0, 0.0, 4000.0, 2000.0, 4000, 1000, 8, true),
             4000 * 2000 * 8 * 2 + 4000 * 1000 * 8

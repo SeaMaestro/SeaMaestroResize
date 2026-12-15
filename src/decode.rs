@@ -920,6 +920,10 @@ impl<'a> JxlPrepared<'a> {
             if res != JxlDecoderStatus_JXL_DEC_SUCCESS {
                 anyhow::bail!("JXL decode failed: JxlDecoderSubscribeEvents: {}", res);
             }
+            let res = JxlDecoderSetUnpremultiplyAlpha(dec.0, JXL_TRUE as i32);
+            if res != JxlDecoderStatus_JXL_DEC_SUCCESS {
+                anyhow::bail!("JXL decode failed: JxlDecoderSetUnpremultiplyAlpha: {}", res);
+            }
 
             let res = JxlDecoderSetInput(dec.0, raw.as_ptr(), raw.len());
             if res != JxlDecoderStatus_JXL_DEC_SUCCESS {
@@ -1514,7 +1518,7 @@ pub fn decode_svg(
 
 #[allow(clippy::manual_checked_ops)]
 fn unpremultiply_rgba(buf: &mut [u8]) {
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a == 0 {
             px[0] = 0;
@@ -1534,7 +1538,7 @@ fn unpremultiply_rgba(buf: &mut [u8]) {
 /// Brands a `ftyp` box declares: the major brand plus the compatible ones (ISO/IEC 14496-12). A box
 /// size of 0 means "extends to the end of the file" — MP4 muxers do write that, so it is honoured
 /// instead of swallowing the brand list. A truncated box (a declared size larger than the buffer)
-/// yields None instead of a panic, and `chunks_exact` ignores a trailing partial brand. `min_len` is
+/// yields None instead of a panic, and `as_chunks` ignores a trailing partial brand. `min_len` is
 /// the shortest header still trusted: 12 for AVIF, 13 for HEIF — see the predicates.
 fn ftyp_brands(raw: &[u8], min_len: usize) -> Option<Vec<[u8; 4]>> {
     if raw.len() < min_len || &raw[4..8] != b"ftyp" {
@@ -1551,8 +1555,8 @@ fn ftyp_brands(raw: &[u8], min_len: usize) -> Option<Vec<[u8; 4]>> {
     let mut out = Vec::with_capacity((size.saturating_sub(16)) / 4 + 1);
     out.push([raw[8], raw[9], raw[10], raw[11]]);
     if size > 16 {
-        for c in raw[16..size].chunks_exact(4) {
-            out.push([c[0], c[1], c[2], c[3]]);
+        for c in raw[16..size].as_chunks::<4>().0 {
+            out.push(*c);
         }
     }
     Some(out)
@@ -2993,6 +2997,113 @@ mod tests {
             );
             assert_eq!((got.width(), got.height()), (expected.width(), expected.height()));
         }
+    }
+
+    #[test]
+    fn jxl_premultiplied_and_straight_alpha_decode_correctly() {
+        let encode_jxl_alpha = |pixels: &[u8], channels: u32, premul: bool| -> Vec<u8> {
+            unsafe {
+                let enc = JxlEncoderCreate(std::ptr::null());
+                assert!(!enc.is_null());
+                let mut info = std::mem::zeroed::<JxlBasicInfo>();
+                JxlEncoderInitBasicInfo(&mut info);
+                info.xsize = 4;
+                info.ysize = 4;
+                info.bits_per_sample = 8;
+                info.uses_original_profile = JXL_TRUE as i32;
+                info.num_color_channels = if channels == 2 { 1 } else { 3 };
+                info.num_extra_channels = 1;
+                info.alpha_bits = 8;
+                info.alpha_premultiplied = if premul { JXL_TRUE as i32 } else { JXL_FALSE as i32 };
+                assert_eq!(JxlEncoderSetBasicInfo(enc, &info), JxlEncoderStatus_JXL_ENC_SUCCESS);
+                let mut ce = std::mem::zeroed::<JxlColorEncoding>();
+                JxlColorEncodingSetToSRGB(&mut ce, if channels == 2 { JXL_TRUE as i32 } else { JXL_FALSE as i32 });
+                assert_eq!(JxlEncoderSetColorEncoding(enc, &ce), JxlEncoderStatus_JXL_ENC_SUCCESS);
+                let settings = JxlEncoderFrameSettingsCreate(enc, std::ptr::null());
+                assert!(!settings.is_null());
+                assert_eq!(JxlEncoderSetFrameLossless(settings, JXL_TRUE as i32), JxlEncoderStatus_JXL_ENC_SUCCESS);
+                let fmt = JxlPixelFormat {
+                    num_channels: channels,
+                    data_type: JxlDataType_JXL_TYPE_UINT8,
+                    endianness: JxlEndianness_JXL_NATIVE_ENDIAN,
+                    align: 0,
+                };
+                assert_eq!(
+                    JxlEncoderAddImageFrame(settings, &fmt, pixels.as_ptr() as *const libc::c_void, pixels.len()),
+                    JxlEncoderStatus_JXL_ENC_SUCCESS
+                );
+                JxlEncoderCloseInput(enc);
+                let mut out = vec![0u8; 4096];
+                let mut next = out.as_mut_ptr();
+                let mut avail = out.len();
+                assert_eq!(JxlEncoderProcessOutput(enc, &mut next, &mut avail), JxlEncoderStatus_JXL_ENC_SUCCESS);
+                let written = out.len() - avail;
+                out.truncate(written);
+                JxlEncoderDestroy(enc);
+                out
+            }
+        };
+
+        // Premultiplied RGBA: straight (200, 100, 50, 128) -> premultiplied (~100, 50, 25, 128), plus (0, 0, 0, 0)
+        let mut premul_rgba = Vec::new();
+        for i in 0..16 {
+            if i == 0 {
+                premul_rgba.extend_from_slice(&[0u8, 0, 0, 0]);
+            } else {
+                premul_rgba.extend_from_slice(&[100u8, 50, 25, 128]);
+            }
+        }
+        let premul_jxl = encode_jxl_alpha(&premul_rgba, 4, true);
+        let (dec_premul, _, _) = JxlPrepared::prepare(&premul_jxl)
+            .expect("prepare premul")
+            .decode(false)
+            .expect("decode premul");
+        let rgba = dec_premul.to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        let p = rgba.get_pixel(1, 0).0;
+        assert_eq!(p[3], 128);
+        assert!((p[0] as i32 - 199).abs() <= 2, "unpremultiplied R expected ~199, got {:?}", p);
+        assert!((p[1] as i32 - 100).abs() <= 2, "unpremultiplied G expected ~100, got {:?}", p);
+        assert!((p[2] as i32 - 50).abs() <= 2, "unpremultiplied B expected ~50, got {:?}", p);
+
+        // Straight RGBA must remain bit-exact.
+        let straight_rgba = [200u8, 100, 50, 128].repeat(16);
+        let straight_jxl = encode_jxl_alpha(&straight_rgba, 4, false);
+        let (dec_straight, _, _) = JxlPrepared::prepare(&straight_jxl)
+            .expect("prepare straight")
+            .decode(false)
+            .expect("decode straight");
+        assert_eq!(dec_straight.to_rgba8().get_pixel(0, 0).0, [200, 100, 50, 128]);
+
+        // Premultiplied Gray+Alpha: premul (100, 128) -> straight (~199, 128)
+        let premul_ga = [100u8, 128].repeat(16);
+        let premul_ga_jxl = encode_jxl_alpha(&premul_ga, 2, true);
+        let (dec_ga, _, _) = JxlPrepared::prepare(&premul_ga_jxl)
+            .expect("prepare premul ga")
+            .decode(false)
+            .expect("decode premul ga");
+        let ga = dec_ga.to_luma_alpha8();
+        let gp = ga.get_pixel(0, 0).0;
+        assert_eq!(gp[1], 128);
+        assert!((gp[0] as i32 - 199).abs() <= 2, "unpremultiplied L expected ~199, got {:?}", gp);
+    }
+
+    #[test]
+    fn native_codec_abi_and_versions_smoke() {
+        assert_eq!(std::mem::size_of::<JxlBasicInfo>(), 204);
+        let jxl_dec_v = unsafe { JxlDecoderVersion() };
+        let jxl_enc_v = unsafe { JxlEncoderVersion() };
+        assert_eq!(jxl_dec_v, jxl_enc_v);
+        let avif_v = unsafe { std::ffi::CStr::from_ptr(avifVersion()).to_string_lossy().into_owned() };
+        let heif = libheif_rs::LibHeif::new();
+        let heif_v = heif.version();
+        eprintln!(
+            "LINKED_NATIVE_VERSIONS: jxl_dec={} jxl_enc={} avif={} heif={:?}",
+            jxl_dec_v, jxl_enc_v, avif_v, heif_v
+        );
+        assert!(jxl_dec_v >= 11002);
+        assert!(avif_v.starts_with("1.4."));
+        assert!(heif_v[0] == 1 && heif_v[1] >= 23);
     }
 }
 

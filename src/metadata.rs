@@ -242,7 +242,7 @@ fn append_missing_dpi(
         if present[idx] {
             continue;
         }
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
         let off = u32::try_from(out.len()).ok()?;
@@ -264,7 +264,7 @@ fn append_missing_dpi(
         entries.push((0x0128, entry));
     }
     entries.sort_by_key(|(tag, _)| *tag);
-    if out.len() % 2 != 0 {
+    if !out.len().is_multiple_of(2) {
         out.push(0);
     }
     let new_ifd = u32::try_from(out.len()).ok()?;

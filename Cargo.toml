@@ -9,7 +9,7 @@ panic = "unwind"
 name = "SeaMaestro"
 version = "2.5.9"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 
 [dependencies]
 crc32fast = "1"
@@ -30,7 +30,7 @@ ico = "0.5"
 qoi = "0.4"
 anyhow = "1.0"
 fastrand = "2.5"
-fast_image_resize = { version = "6.1", features = ["image", "rayon"] }
+fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-ng"] }
 regex = "1.13"
 unicode-width = "0.2"
