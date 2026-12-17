@@ -9,7 +9,7 @@ panic = "unwind"
 name = "SeaMaestro"
 version = "2.5.9"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [dependencies]
 crc32fast = "1"
@@ -23,7 +23,7 @@ libjxl-sys = { path = "vendor/libjxl-sys" }
 webp = "0.3"
 oxipng = "10.2"
 libheif-rs = { version = "2.7", features = ["image"] }
-rawler = "=0.7.2"
+rawler = "=0.8.0"
 exif = { package = "kamadak-exif", version = "0.6" }
 ico = "0.5"
 qoi = "0.4"

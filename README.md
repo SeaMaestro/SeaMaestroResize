@@ -519,7 +519,7 @@ the very first run (see [Code signing policy](#code-signing-policy)).
 
 Requirements:
 
-- Rust (MSVC toolchain on Windows)
+- Stable Rust for MSVC on Windows. The declared minimum for building from source is 1.89. The portable EXE needs no Rust installation.
 - Windows 10/11
 - [vcpkg](https://github.com/microsoft/vcpkg) (manifest deps: HEIC/HEIF,
   AVIF, libjxl, Highway, pkgconf)
