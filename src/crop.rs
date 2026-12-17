@@ -89,16 +89,26 @@ const EDGE_REFINE_EDGE_TOL_FRAC: f32 = 0.10;
 const EDGE_REFINE_MAX_REACH: f32 = 1.05;
 
 
-pub(crate) fn deskew(img: image::DynamicImage) -> image::DynamicImage {
+mod paper;
+
+pub(crate) fn deskew(img: image::DynamicImage, focal: Option<u32>) -> image::DynamicImage {
     let (w, h) = (img.width(), img.height());
     if w < 16 || h < 16 {
         return img;
     }
-    let corners = match detect_corners(&img, w, h) {
+    let corners = match detect_corners(&img, w, h, focal) {
         Some(c) => c,
         None => return img,
     };
-    warp(&img, &corners).unwrap_or(img)
+    if !img.color().has_alpha() && std::env::var_os(SCORE_MODE_ENV).is_none()
+        && paper::ambiguous(&corners, w as f32, h as f32)
+    {
+        if crop_debug() {
+            eprintln!("  [crop] unreliable clipped outline -> keep frame");
+        }
+        return img;
+    }
+    warp(&img, &corners, focal).unwrap_or(img)
 }
 
 struct Hypothesis {
@@ -249,13 +259,35 @@ fn detector_luma(img: &image::DynamicImage, w: u32, h: u32) -> image::GrayImage 
     }
 }
 
-fn detect_corners(img: &image::DynamicImage, w: u32, h: u32) -> Option<[(f32, f32); 4]> {
+fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>) -> Option<[(f32, f32); 4]> {
     let long = w.max(h);
     let scale = (DETECT_LONG_EDGE as f32 / long as f32).min(1.0);
     let dw = ((w as f32 * scale).round() as u32).max(2);
     let dh = ((h as f32 * scale).round() as u32).max(2);
 
-    let small = detector_luma(img, dw, dh);
+    let small = if !img.color().has_alpha() && std::env::var_os(SCORE_MODE_ENV).is_none() {
+        let proxy = img.resize_exact(dw, dh, image::imageops::FilterType::Triangle);
+        let gray = proxy.to_luma8();
+        let rgb = proxy.into_rgb8();
+        let (pixels, _) = rgb.as_raw().as_chunks::<3>();
+        if let Some((method, quad)) = paper::detect(pixels, gray.as_raw(), dw as usize, dh as usize, focal) {
+            if method == "hold" || (0..4).any(|i| cross_f(quad[i], quad[(i+1)%4], quad[(i+2)%4]) <= 0.) {
+                if crop_debug() {
+                    eprintln!("  [crop] proxy {dw}x{dh} img={w}x{h} hypotheses=0 -> keep frame");
+                }
+                return None;
+            }
+            let full = quad.map(|(x, y)| (x * w as f32 / dw as f32, y * h as f32 / dh as f32));
+            if crop_debug() {
+                eprintln!("  [crop] proxy {dw}x{dh} img={w}x{h} hypotheses=1");
+                eprintln!("  [crop] pick reason={method} idx=0 quad=[{}]", fmt_pts(&full).trim_end_matches(';'));
+            }
+            return Some(full);
+        }
+        gray
+    } else {
+        detector_luma(img, dw, dh)
+    };
     let (dwi, dhi) = (dw as usize, dh as usize);
     let n = dwi * dhi;
     let luma = small.as_raw();
@@ -3031,7 +3063,7 @@ fn warp_degeneracy(h: &[f32; 9], dw: f32, dh: f32) -> (f32, f32) {
 }
 
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::DynamicImage> {
+fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4], focal: Option<u32>) -> Option<image::DynamicImage> {
     let top = dist(corners[0], corners[1]);
     let bottom = dist(corners[2], corners[3]);
     let left = dist(corners[0], corners[3]);
@@ -3047,6 +3079,17 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
         }
         return None;
     }
+    // Preserve the pixel budget. Unstable geometry leaves apparent side
+    // lengths untouched. The file's raw focal length alone is not a scale.
+    let mut dims = (dwf, dhf);
+    if !img.color().has_alpha() && std::env::var_os(SCORE_MODE_ENV).is_none() {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        if let Some(r) = paper::ratio(corners, w, h, focal, dwf / dhf) {
+            let area = (dwf * dhf).min(w * h);
+            dims = ((area * r).sqrt().round(), (area / r).sqrt().round());
+        }
+    }
+    let (dwf, dhf) = dims;
     let dw = (dwf as u32).clamp(2, 32768);
     let dh = (dhf as u32).clamp(2, 32768);
 

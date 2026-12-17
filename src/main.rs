@@ -5238,12 +5238,25 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Capture {
+    orientation: Option<u32>,
+    focal_35mm: Option<u32>,
+}
+
+fn capture(raw: &[u8]) -> Capture {
+    let Ok(data) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(raw)) else {
+        return Capture::default();
+    };
+    let get = |tag| data.get_field(tag, exif::In::PRIMARY).and_then(|v| v.value.get_uint(0));
+    Capture {
+        orientation: get(exif::Tag::Orientation),
+        focal_35mm: get(exif::Tag::FocalLengthIn35mmFilm).filter(|mm| (10..=200).contains(mm)),
+    }
+}
+
 fn exif_orientation(raw: &[u8]) -> Option<u32> {
-    let reader = exif::Reader::new();
-    let exif = reader.read_from_container(&mut std::io::Cursor::new(raw)).ok()?;
-    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
-        .value
-        .get_uint(0)
+    capture(raw).orientation
 }
 
 enum Stage {
@@ -5323,7 +5336,7 @@ impl StageBudget<'_> {
 fn apply_stages(
     mut img: image::DynamicImage,
     stages: &[Stage],
-    raw_orient: Option<u32>,
+    camera: Capture,
     orient: bool,
     config: &Config,
     preflight: &Preflight,
@@ -5333,7 +5346,7 @@ fn apply_stages(
     for stage in stages {
         img = match stage {
             Stage::DepthDownscale => downscale_depth(img, config),
-            Stage::AutoOrient => if orient { apply_orient(img, raw_orient) } else { img },
+            Stage::AutoOrient => if orient { apply_orient(img, camera.orientation) } else { img },
             Stage::Grayscale => grayscale_stage(img, config),
             Stage::Resize => {
                 if preflight.exact && img.width() == preflight.target.0 && img.height() == preflight.target.1 {
@@ -5352,7 +5365,7 @@ fn apply_stages(
                 }
             }
             Stage::Sharpen => sharpen_par(img, 3),
-            Stage::Crop => crate::crop::deskew(img),
+            Stage::Crop => crate::crop::deskew(img, camera.focal_35mm),
             Stage::Scan => crate::scan::smart_scan(img),
         };
     }
@@ -5604,7 +5617,7 @@ fn mem_too_large_err(need: u64, total: u64) -> anyhow::Error {
 fn finish_pipeline_stages(
     mut decoded: Decoded,
     preflight: &Preflight,
-    raw_orient: Option<u32>,
+    camera: Capture,
     orient: bool,
     config: &Config,
     decode_secs: std::time::Duration,
@@ -5614,7 +5627,7 @@ fn finish_pipeline_stages(
     let mut already_oriented = false;
     #[cfg(feature = "bg")]
     if config.cut && orient {
-        decoded.img = apply_orient(decoded.img, raw_orient);
+        decoded.img = apply_orient(decoded.img, camera.orientation);
         already_oriented = true;
     }
     #[cfg(feature = "bg")]
@@ -5651,7 +5664,7 @@ fn finish_pipeline_stages(
     let mut trim_downscaled_depth = false;
     if let Some(margin) = config.trim {
         if orient && !already_oriented {
-            decoded.img = apply_orient(decoded.img, raw_orient);
+            decoded.img = apply_orient(decoded.img, camera.orientation);
             already_oriented = true;
         }
         if let Some(size) = config.target_size.as_ref().filter(|_| !config.crop && !config.scan) {
@@ -5717,7 +5730,7 @@ fn finish_pipeline_stages(
     let (img, note) = apply_stages(
         decoded.img,
         &stages,
-        raw_orient,
+        camera,
         orient,
         config,
         preflight,
@@ -5792,7 +5805,8 @@ fn run_pipeline(
     let decoded = smart_decode(raw, config, path, svg, svg_render, &pf, jxl)?;
     let decode_secs = t_decode.elapsed();
     let orient = !is_svg && !is_heif(raw) && !is_avif(raw);
-    let raw_orient = if orient { exif_orientation(raw) } else { None };
+    let camera = if orient { capture(raw) } else { Capture::default() };
+    let raw_orient = camera.orientation;
 
     let actual = (decoded.img.width(), decoded.img.height());
     let actual_bpp = u64::from(decoded.img.color().bytes_per_pixel()).max(1);
@@ -5838,7 +5852,7 @@ fn run_pipeline(
     let (mut decoded, upscale) = finish_pipeline_stages(
         decoded,
         &pf,
-        raw_orient,
+        camera,
         orient,
         config,
         decode_secs,
@@ -5968,18 +5982,19 @@ fn run_pipeline_owned_with_evict(
     };
 
     let t_decode = std::time::Instant::now();
-    let (decoded, orient, raw_orient, was_jpeg, is_svg_now) = {
+    let (decoded, orient, camera, was_jpeg, is_svg_now) = {
         let raw_ref = raw_opt.as_deref().unwrap();
         let jxl = JxlPrepared::prepare(raw_ref);
         let decoded = smart_decode(raw_ref, config, Some(path), svg.as_ref(), svg_render, &pf, jxl)?;
         let is_svg_now = svg.is_some();
         let orient = !is_svg_now && !is_heif(raw_ref) && !is_avif(raw_ref);
-        let raw_orient = if orient { exif_orientation(raw_ref) } else { None };
+        let camera = if orient { capture(raw_ref) } else { Capture::default() };
         let was_jpeg = is_jpeg_bytes(raw_ref);
-        (decoded, orient, raw_orient, was_jpeg, is_svg_now)
+        (decoded, orient, camera, was_jpeg, is_svg_now)
     };
     let decode_secs = t_decode.elapsed();
 
+    let raw_orient = camera.orientation;
     // Free input bytes and parsed SVG immediately after decoding.
     drop(svg);
     drop(raw_opt);
@@ -6028,7 +6043,7 @@ fn run_pipeline_owned_with_evict(
     let (mut decoded, upscale) = finish_pipeline_stages(
         decoded,
         &pf,
-        raw_orient,
+        camera,
         orient,
         config,
         decode_secs,
