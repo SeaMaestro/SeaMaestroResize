@@ -416,9 +416,19 @@ SVG/SVGZ inputs render two ways:
   small files.
 
 The vector engine embeds TrueType and OpenType CFF fonts subsetted to the used
-glyphs (`CIDFontType2` / `CIDFontType0C`), keeping text selectable. If a font
-cannot be subsetted (e.g. color fonts) or text uses a non-solid paint, the text
-is flattened to curves. Embedded JPEGs are passed through as `DCTDecode`; PNGs
+glyphs (`CIDFontType2` / `CIDFontType0C`), including their widths for text selection
+and phrase search. When the requested font family or style is unavailable
+locally, SeaMaestro prints a warning with the input filename. The system
+substitute can change the appearance or spacing. Ordinary text remains
+searchable where it can be embedded. Install the original fonts for the
+closest match. The warning is never added to the document.
+
+A missing character can use another installed font. For complex color or
+bitmap glyphs the affected SVG text element is rendered as an image with
+transparency at the target resolution. Other text stays independent. If a
+font cannot be subsetted or text uses a non-solid paint, the writer can
+use vector outlines. Images and outlines do not support text search.
+Embedded JPEGs are passed through as `DCTDecode`. PNGs
 are decoded and re-encoded with `/SMask` for alpha and ICC preserved when
 present.
 

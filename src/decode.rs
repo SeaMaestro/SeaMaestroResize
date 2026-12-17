@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use flate2::read::GzDecoder;
 use image::ImageDecoder;
@@ -1203,19 +1203,61 @@ fn decode_jpeg_fast(raw: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)
     Some((img, icc))
 }
 
-fn svg_font_db() -> Arc<fontdb::Database> {
-    static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = fontdb::Database::new();
+// Resolve both raster and PDF output against one immutable system font list.
+fn svg_fonts() -> &'static std::sync::Arc<usvg::fontdb::Database> {
+    static FONTS: OnceLock<std::sync::Arc<usvg::fontdb::Database>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
         db.load_system_fonts();
-        Arc::new(db)
+        std::sync::Arc::new(db)
     })
-    .clone()
 }
 
-fn svg_options(path: Option<&Path>) -> usvg::Options<'static> {
+fn svg_resolvers() -> usvg::Resolvers<'static> {
+    static RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    usvg::Resolvers {
+        font: RESOLVER.get_or_init(|| usvg::FontdbResolver::new(|| svg_fonts().clone())),
+        ..Default::default()
+    }
+}
+
+// Check the requested face *before* fontdb's best-match and family fallbacks.
+// The renderer can only reproduce a missing face using the local substitute.
+fn exact_svg_face(font: &usvg::Font) -> bool {
+    use usvg::fontdb::{Family, Query, Weight};
+    let family = match font.families().first() {
+        Some(usvg::FontFamily::Named(n)) => Family::Name(n),
+        Some(usvg::FontFamily::Serif) => Family::Serif,
+        Some(usvg::FontFamily::SansSerif) => Family::SansSerif,
+        Some(usvg::FontFamily::Monospace) => Family::Monospace,
+        Some(usvg::FontFamily::Cursive) => Family::Cursive,
+        Some(usvg::FontFamily::Fantasy) => Family::Fantasy,
+        None => return false,
+    };
+    let query = Query {
+        families: &[family],
+        weight: Weight(font.weight()),
+        style: font.style().into(),
+        stretch: font.stretch().into(),
+    };
+    let db = svg_fonts();
+    db.query(&query).and_then(|id| db.face(id)).is_some_and(|face| {
+        face.weight == query.weight && face.style == query.style && face.stretch == query.stretch
+    })
+}
+
+// A missing face alone does not require rasterizing a PDF.
+fn svg_needs_substitute(group: &usvg::Group, depth: usize) -> bool {
+    depth <= MAX_SVG_DEPTH && group.children().iter().any(|node| match node {
+        usvg::Node::Group(g) => svg_needs_substitute(g, depth + 1),
+        usvg::Node::Text(t) => t.chunks().iter().flat_map(|c| c.spans())
+            .any(|span| !exact_svg_face(span.font())),
+        _ => false,
+    })
+}
+
+fn svg_options(path: Option<&Path>) -> usvg::Options {
     usvg::Options {
-        fontdb: svg_font_db(),
         resources_dir: path.and_then(|p| p.parent().map(Path::to_path_buf)),
         ..Default::default()
     }
@@ -1461,11 +1503,16 @@ pub(crate) fn parse_svg(raw: &[u8], path: Option<&Path>) -> anyhow::Result<Parse
             anyhow::bail!("SVG nesting too deep (limit {})", MAX_SVG_DEPTH);
         }
     }
-    let tree = usvg::Tree::from_data(svg_bytes, &svg_options(path))
+    let tree = usvg::Tree::from_data(svg_bytes, &svg_options(path), &svg_resolvers())
         .map_err(|_| anyhow::anyhow!("SVG parse failed"))?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         anyhow::bail!("SVG has invalid size");
+    }
+    if let Some(name) = path.and_then(Path::file_name) {
+        if svg_needs_substitute(tree.root(), 0) {
+            eprintln!("  {} — {}", name.to_string_lossy(), crate::msg().note_svg_font);
+        }
     }
     Ok(ParsedSvg {
         tree,
@@ -1517,7 +1564,7 @@ pub fn decode_svg(
 }
 
 #[allow(clippy::manual_checked_ops)]
-fn unpremultiply_rgba(buf: &mut [u8]) {
+pub(crate) fn unpremultiply_rgba(buf: &mut [u8]) {
     for px in buf.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a == 0 {

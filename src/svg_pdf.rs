@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use skrifa::raw::TableProvider;
 
 
 use resvg::usvg;
@@ -55,7 +55,7 @@ pub(crate) struct ImageRes {
 }
 
 pub(crate) struct FontRes {
-    pub font_id: fontdb::ID,
+    pub font_id: usvg::FontKey,
     pub name: String,
     pub subset: Vec<u8>,
     pub is_cff: bool,
@@ -65,6 +65,7 @@ pub(crate) struct FontRes {
     pub descent: i16,
     pub cids: BTreeMap<u16, u16>,
     pub to_unicode: BTreeMap<u16, String>,
+    pub widths: BTreeMap<u16, u32>,
 }
 
 struct ResolvedPaint {
@@ -114,7 +115,13 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
         return None;
     }
 
-    let vec_need = vector_peak_estimate(tree, grayscale)?;
+    let mut plan = TextPlan::default();
+    for node in root.children() {
+        if !collect_texts(node, 0, s, &mut plan) {
+            return None;
+        }
+    }
+    let vec_need = vector_peak_estimate(tree, grayscale)?.checked_add(plan.raster_bytes)?;
     if vec_need > vector_peak_cap() {
         return None;
     }
@@ -124,16 +131,9 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
         return None;
     }
     let _permit = MemPermit { budget, need: vec_need };
-
-    let fontdb = tree.fontdb();
-    let mut text_glyphs: BTreeMap<fontdb::ID, BTreeMap<u16, String>> = BTreeMap::new();
-    for node in root.children() {
-        if !collect_texts(node, 0, &mut text_glyphs) {
-            return None;
-        }
-    }
+    let text_glyphs = plan.glyphs;
     for (font_id, texts) in &text_glyphs {
-        if let Some(r) = subset_font(fontdb, *font_id, texts) {
+        if let Some(r) = tree.font(*font_id).and_then(|face| subset_font(face, texts)) {
             let name = format!("F{}", fonts.len());
             fonts.push(FontRes {
                 font_id: *font_id,
@@ -146,11 +146,12 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
                 descent: r.descent,
                 cids: r.cids,
                 to_unicode: r.to_unicode,
+                widths: r.widths,
             });
         }
     }
     for node in root.children() {
-        if !emit_node(node, s, th, grayscale, &mut out, &mut ext_gs, &mut gs_names, &mut shadings, &mut patterns, &mut images, &mut fonts, fontdb, 0) {
+        if !emit_node(node, s, th, grayscale, &mut out, &mut ext_gs, &mut gs_names, &mut shadings, &mut patterns, &mut images, &mut fonts, 0) {
             return None;
         }
     }
@@ -186,7 +187,6 @@ fn emit_node(
     patterns: &mut Vec<PatternRes>,
     images: &mut Vec<ImageRes>,
     fonts: &mut Vec<FontRes>,
-    fontdb: &Arc<fontdb::Database>,
     depth: usize,
 ) -> bool {
     if depth > MAX_SVG_DEPTH {
@@ -227,7 +227,7 @@ fn emit_node(
                     out.push_str("n\n");
                 }
                 for child in g.children() {
-                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth + 1) {
+                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
                         return false;
                     }
                 }
@@ -249,7 +249,7 @@ fn emit_node(
                 out.push_str(&format!("/{name} gs\n"));
                 ext_gs.push((name, op, op));
                 for child in g.children() {
-                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth + 1) {
+                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
                         return false;
                     }
                 }
@@ -257,7 +257,7 @@ fn emit_node(
                 true
             } else {
                 for child in g.children() {
-                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth + 1) {
+                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
                         return false;
                     }
                 }
@@ -266,7 +266,10 @@ fn emit_node(
         }
         usvg::Node::Path(p) => emit_path(p, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns),
         usvg::Node::Image(img) => emit_image(img, s, th, grayscale, out, images),
-        usvg::Node::Text(t) => emit_text(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth),
+        usvg::Node::Text(t) if complex_glyphs(t) => {
+            emit_text_image(node, t, s, th, grayscale, out, images).is_some()
+        }
+        usvg::Node::Text(t) => emit_text(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth),
     }
 }
 
@@ -447,6 +450,7 @@ struct SubsetResult {
     descent: i16,
     cids: BTreeMap<u16, u16>,
     to_unicode: BTreeMap<u16, String>,
+    widths: BTreeMap<u16, u32>,
 }
 
 fn table_offset(data: &[u8], want: &[u8; 4]) -> Option<usize> {
@@ -467,32 +471,10 @@ fn table_offset(data: &[u8], want: &[u8; 4]) -> Option<usize> {
     None
 }
 
-fn font_tables(data: &[u8]) -> Option<Vec<[u8; 4]>> {
-    if data.len() < 12 {
-        return None;
-    }
-    let num = u16::from_be_bytes([data[4], data[5]]) as usize;
-    let mut tags = Vec::with_capacity(num);
-    let mut i = 12usize;
-    for _ in 0..num {
-        if i + 16 > data.len() {
-            return None;
-        }
-        let mut tag = [0u8; 4];
-        tag.copy_from_slice(&data[i..i + 4]);
-        tags.push(tag);
-        i += 16;
-    }
-    Some(tags)
-}
-
-fn is_color_font(data: &[u8]) -> bool {
-    match font_tables(data) {
-        Some(tags) => tags.iter().any(|t| {
-            t == b"COLR" || t == b"sbix" || t == b"CBDT" || t == b"CBLC" || t == b"SVG "
-        }),
-        None => true,
-    }
+fn is_color_font(font: &skrifa::FontRef<'_>) -> bool {
+    [b"COLR", b"sbix", b"CBDT", b"CBLC", b"SVG "]
+        .iter()
+        .any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
 }
 
 fn font_head(data: &[u8]) -> Option<(u16, [i16; 4], i16, i16)> {
@@ -541,34 +523,35 @@ fn extract_cff_table(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn subset_font(
-    fontdb: &Arc<fontdb::Database>,
-    font_id: fontdb::ID,
+    face: &usvg::FontData,
     texts: &BTreeMap<u16, String>,
 ) -> Option<SubsetResult> {
-    fontdb.with_face_data(font_id, |data, index| {
-        if is_color_font(data) {
-            return None;
-        }
-        let glyphs: Vec<u16> = texts.keys().copied().collect();
-        let remapper = subsetter::GlyphRemapper::new_from_glyphs_sorted(&glyphs);
-        let subset = subsetter::subset(data, index, &remapper).ok()?;
-        let is_cff = subset.len() >= 4 && &subset[0..4] == b"OTTO";
-        let (upem, bbox, ascent, descent) = font_head(&subset)?;
-        let subset = if is_cff {
-            extract_cff_table(&subset)?
-        } else {
-            subset
-        };
-        let mut cids = BTreeMap::new();
-        let mut to_unicode = BTreeMap::new();
-        for (gid, text) in texts {
-            let cid = remapper.get(*gid)?;
-            cids.insert(*gid, cid);
-            let u = if text.is_empty() { "\u{FFFD}".to_string() } else { text.clone() };
-            to_unicode.insert(cid, u);
-        }
-        Some(SubsetResult { subset, is_cff, upem, bbox, ascent, descent, cids, to_unicode })
-    })?
+    let data = face.as_bytes();
+    if is_color_font(&skrifa::FontRef::from_index(data, face.index).ok()?) {
+        return None;
+    }
+    let glyphs: Vec<u16> = texts.keys().copied().collect();
+    let remapper = subsetter::GlyphRemapper::new_from_glyphs_sorted(&glyphs);
+    let subset = subsetter::subset(data, face.index, &remapper).ok()?;
+    let is_cff = subset.starts_with(b"OTTO");
+    let (upem, bbox, ascent, descent) = font_head(&subset)?;
+    // All PDF metrics must use remapped CIDs, including the space glyph.
+    let embedded = skrifa::FontRef::from_index(&subset, 0).ok()?;
+    let metrics = embedded.hmtx().ok()?;
+    let mut cids = BTreeMap::new();
+    let mut to_unicode = BTreeMap::new();
+    let mut widths = BTreeMap::new();
+    for (gid, text) in texts {
+        let cid = remapper.get(*gid)?;
+        let advance = metrics.advance(skrifa::GlyphId::new(cid.into()))?;
+        let em = u32::from(upem);
+        widths.insert(cid, (u32::from(advance) * 1000 + em / 2) / em);
+        cids.insert(*gid, cid);
+        let u = if text.is_empty() { "\u{FFFD}".to_string() } else { text.clone() };
+        to_unicode.insert(cid, u);
+    }
+    let subset = if is_cff { extract_cff_table(&subset)? } else { subset };
+    Some(SubsetResult { subset, is_cff, upem, bbox, ascent, descent, cids, to_unicode, widths })
 }
 
 fn span_native_paint(span: &usvg::layout::Span) -> bool {
@@ -599,10 +582,35 @@ fn span_native_paint(span: &usvg::layout::Span) -> bool {
     true
 }
 
+#[derive(Default)]
+struct TextPlan {
+    glyphs: BTreeMap<usvg::FontKey, BTreeMap<u16, String>>,
+    raster_bytes: u64,
+}
+
+fn complex_glyphs(t: &usvg::Text) -> bool {
+    // usvg keeps COLR, SVG and bitmap glyphs as groups with local transforms
+    // and clips. Treating their paths as page coordinates corrupts the glyph.
+    t.flattened().children().iter().any(|n| !matches!(n, usvg::Node::Path(_)))
+}
+
+fn text_rect(t: &usvg::Text, s: f32) -> Option<usvg::tiny_skia_path::IntRect> {
+    let b = t.abs_stroke_bounding_box();
+    let x = (b.left() * s).floor() - 2.0;
+    let y = (b.top() * s).floor() - 2.0;
+    let r = (b.right() * s).ceil() + 2.0;
+    let bottom = (b.bottom() * s).ceil() + 2.0;
+    if [x, y, r, bottom].iter().any(|v| !v.is_finite() || v.abs() > 8_388_608.0) {
+        return None;
+    }
+    usvg::tiny_skia_path::IntRect::from_ltrb(x as i32, y as i32, r as i32, bottom as i32)
+}
+
 fn collect_texts(
     node: &usvg::Node,
     depth: usize,
-    acc: &mut BTreeMap<fontdb::ID, BTreeMap<u16, String>>,
+    s: f32,
+    plan: &mut TextPlan,
 ) -> bool {
     if depth > MAX_SVG_DEPTH {
         return false;
@@ -610,13 +618,22 @@ fn collect_texts(
     match node {
         usvg::Node::Group(g) => {
             for child in g.children() {
-                if !collect_texts(child, depth + 1, acc) {
+                if !collect_texts(child, depth + 1, s, plan) {
                     return false;
                 }
             }
             true
         }
         usvg::Node::Text(t) => {
+            if complex_glyphs(t) {
+                let Some(rect) = text_rect(t, s) else { return false };
+                let pixels = u64::from(rect.width()) * u64::from(rect.height());
+                // Pixmap, straight RGB/alpha, zlib buffers and PDF image resources.
+                let Some(bytes) = pixels.checked_mul(20).and_then(|n| n.checked_add(4096))
+                    .and_then(|n| n.checked_add(plan.raster_bytes)) else { return false };
+                plan.raster_bytes = bytes;
+                return bytes <= vector_peak_cap();
+            }
             let spans = t.layouted();
             if spans.is_empty() {
                 return true;
@@ -646,7 +663,7 @@ fn collect_texts(
                         continue;
                     }
                     for pg in &span.positioned_glyphs {
-                        acc.entry(pg.font)
+                        plan.glyphs.entry(pg.font)
                             .or_default()
                             .entry(pg.id.0 as u16)
                             .or_insert_with(|| pg.text.clone());
@@ -703,7 +720,6 @@ fn emit_text_flattened(
     patterns: &mut Vec<PatternRes>,
     images: &mut Vec<ImageRes>,
     fonts: &mut Vec<FontRes>,
-    fontdb: &Arc<fontdb::Database>,
     depth: usize,
 ) -> bool {
     let mut stack: Vec<usvg::Node> = t.flattened().children().to_vec();
@@ -718,7 +734,7 @@ fn emit_text_flattened(
         if !matches!(node, usvg::Node::Path(_)) {
             return false;
         }
-        if !emit_node(&node, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth + 1) {
+        if !emit_node(&node, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
             return false;
         }
     }
@@ -738,7 +754,6 @@ fn emit_text(
     patterns: &mut Vec<PatternRes>,
     images: &mut Vec<ImageRes>,
     fonts: &mut Vec<FontRes>,
-    fontdb: &Arc<fontdb::Database>,
     depth: usize,
 ) -> bool {
     if depth > MAX_SVG_DEPTH {
@@ -754,25 +769,25 @@ fn emit_text(
             continue;
         }
         if !span_native_paint(span) {
-            return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth);
+            return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth);
         }
     }
 
-    let mut idx_by_font: HashMap<fontdb::ID, usize> = HashMap::new();
+    let mut idx_by_font: HashMap<usvg::FontKey, usize> = HashMap::new();
     for span in spans {
         if !span.visible {
             continue;
         }
         for pg in &span.positioned_glyphs {
             if pg.id.0 > u16::MAX as u32 {
-                return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth);
+                return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth);
             }
             if let std::collections::hash_map::Entry::Vacant(e) = idx_by_font.entry(pg.font) {
                 match fonts.iter().position(|f| f.font_id == pg.font) {
                     Some(pos) => {
                         e.insert(pos);
                     }
-                    None => return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, fontdb, depth),
+                    None => return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth),
                 }
             }
         }
@@ -1123,6 +1138,47 @@ fn alpha_key(a: f32) -> u16 {
     (a.clamp(0.0, 1.0) * 255.0).round() as u16
 }
 
+fn emit_text_image(
+    node: &usvg::Node,
+    t: &usvg::Text,
+    s: f32,
+    th: f32,
+    grayscale: bool,
+    out: &mut String,
+    images: &mut Vec<ImageRes>,
+) -> Option<()> {
+    let bounds = text_rect(t, s)?;
+    let bbox = node.abs_layer_bounding_box()?;
+    let (w, h) = (bounds.width(), bounds.height());
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    // render_node translates by -bbox.origin internally. Cancel that shift,
+    // retain the parent transform, and align to the page's output pixel grid.
+    let m = usvg::Transform::from_row(
+        s, 0.0, 0.0, s, -(bounds.x() as f32), -(bounds.y() as f32),
+    ).pre_concat(t.abs_transform()).pre_translate(bbox.x(), bbox.y());
+    resvg::render_node(node, m, &mut pixmap.as_mut())?;
+    crate::decode::unpremultiply_rgba(pixmap.data_mut());
+    let rgba = image::RgbaImage::from_raw(w, h, pixmap.take())?;
+    // A clipped glyph or invalid local render must defer to the full renderer.
+    if !rgba.pixels().any(|p| p[3] != 0)
+        || (0..w).any(|x| rgba[(x, 0)][3] != 0 || rgba[(x, h - 1)][3] != 0)
+        || (0..h).any(|y| rgba[(0, y)][3] != 0 || rgba[(w - 1, y)][3] != 0)
+    {
+        return None;
+    }
+    let (colorspace, (data, smask)) = if grayscale {
+        (ImageColorSpace::Gray, gray_streams(&rgba)?)
+    } else {
+        (ImageColorSpace::Rgb, rgba_streams(&rgba, None)?)
+    };
+    let name = format!("Im{}", images.len());
+    out.push_str(&format!("q\n{w} 0 0 {h} {} {} cm\n/{name} Do\nQ\n",
+        bounds.x(), fmt_num(th - bounds.bottom() as f32)));
+    images.push(ImageRes { name, width: w, height: h, colorspace, dct: false, data,
+        smask, cmyk_inverted: false, icc: None });
+    Some(())
+}
+
 fn emit_image(
     img: &usvg::Image,
     s: f32,
@@ -1471,6 +1527,10 @@ fn webp_icc(raw: &[u8]) -> Option<Vec<u8>> {
 fn decode_image_rgba(raw: &[u8], lut: Option<&[u8; 256]>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let img = crate::decode::decode_with_limits(raw).ok().map(|(img, _)| img)?;
     let rgba = img.to_rgba8();
+    rgba_streams(&rgba, lut)
+}
+
+fn rgba_streams(rgba: &image::RgbaImage, lut: Option<&[u8; 256]>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let mut rgb = Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize) * 3);
     let mut alpha = Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize));
     let mut has_alpha = false;
@@ -1521,6 +1581,10 @@ fn decode_image_gray_raw(raw: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
 fn decode_image_gray(raw: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let img = crate::decode::decode_with_limits(raw).ok().map(|(img, _)| img)?;
     let rgba = img.to_rgba8();
+    gray_streams(&rgba)
+}
+
+fn gray_streams(rgba: &image::RgbaImage) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let mut gray = Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize));
     let mut alpha = Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize));
     let mut has_alpha = false;
@@ -1544,6 +1608,34 @@ fn decode_image_gray(raw: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn missing_font_keeps_searchable_vector_text() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="140">
+          <text x="12" y="34" font-family="Arial" font-size="24">Search here</text>
+          <g transform="translate(30 12) rotate(5)">
+           <text x="5" y="82" font-family="UnavailableFixtureFamilyXYZ, Arial" font-size="24">Fallback</text>
+          </g>
+        </svg>"#;
+        let parsed = crate::decode::parse_svg(svg, None).expect("fixture parses");
+        let page = build_vector_page(&parsed.tree, 360, 140, false).expect("mixed page");
+        assert!(page.images.is_empty());
+        assert!(!page.fonts.is_empty());
+        assert!(page.content.windows(2).filter(|v| *v == b"Tj").count() > "Search here".len());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn oversized_text_rect_is_refused() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">
+          <text x="0" y="50" font-family="Arial" font-size="40">Reject oversized tile</text>
+        </svg>"#;
+        let parsed = crate::decode::parse_svg(svg, None).expect("fixture parses");
+        let usvg::Node::Text(t) = &parsed.tree.root().children()[0] else { panic!("expected text") };
+        assert!(text_rect(t, 1.0).is_some());
+        assert!(text_rect(t, 1_000_000.0).is_none());
+    }
 
     #[test]
     fn a_non_finite_number_never_reaches_the_pdf_stream() {
@@ -1676,7 +1768,7 @@ mod tests {
             let svg = format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><image width="16" height="12" href="data:image/jpeg;base64,{b64}"/></svg>"#
             );
-            let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+            let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default(), &usvg::Resolvers::default()).unwrap();
             let vp = build_vector_page(&tree, 16, 12, false)
                 .unwrap_or_else(|| panic!("{label} JPEG in SVG must stay vector"));
             assert_eq!(vp.images.len(), 1);
@@ -1712,7 +1804,7 @@ mod tests {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><image width="16" height="12" href="data:image/jpeg;base64,{b64}"/></svg>"#
         );
-        let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).unwrap();
+        let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default(), &usvg::Resolvers::default()).unwrap();
         assert!(
             build_vector_page(&tree, 16, 12, false).is_none(),
             "truncated embedded JPEG must fall back to raster instead of embedding broken DCT bytes"

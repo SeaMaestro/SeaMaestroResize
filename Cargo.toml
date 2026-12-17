@@ -39,9 +39,9 @@ zune-core = "0.5"
 jwalk = "0.8"
 tiff = "0.11"
 mimalloc = "0.1"
-resvg = "0.48.1"
+resvg = "=0.51.0"
 subsetter = { version = "0.2.6", default-features = false }
-fontdb = { version = "0.24.0", features = ["fs"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["std", "api-24", "directml", "half", "load-dynamic"] }
 half = { version = "2.7", optional = true }
 

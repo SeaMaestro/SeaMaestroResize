@@ -13,6 +13,30 @@ use crate::util::{fmt_num, fmt_num3, fmt_num6};
 
 const SRGB_CALRGB: &str = "[/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] /Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505] >>]";
 
+// Group contiguous CIDs, leaving unused gaps at the default width.
+fn cid_widths(widths: &BTreeMap<u16, u32>) -> String {
+    use std::fmt::Write as _;
+    let mut result = String::from("[");
+    let mut next = None;
+    for (&cid, &width) in widths {
+        if next != Some(cid) {
+            if result.len() > 1 {
+                result.push_str("] ");
+            }
+            write!(result, "{cid} [").unwrap();
+        } else {
+            result.push(' ');
+        }
+        write!(result, "{width}").unwrap();
+        next = cid.checked_add(1);
+    }
+    if result.len() > 1 {
+        result.push(']');
+    }
+    result.push(']');
+    result
+}
+
 fn document_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
@@ -543,15 +567,16 @@ impl<W: Write> PdfSink<W> {
         }
         self.end_obj()?;
 
+        let widths = cid_widths(&font.widths);
         self.begin_obj(cidfont_id)?;
         if font.is_cff {
             self.raw(&format!(
-                "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 >>\n",
+                "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /W {widths} >>\n",
                 base, desc_id
             ))?;
         } else {
             self.raw(&format!(
-                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /CIDToGIDMap /Identity >>\n",
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /W {widths} /CIDToGIDMap /Identity >>\n",
                 base, desc_id
             ))?;
         }
@@ -690,6 +715,13 @@ impl PdfSink<BufWriter<File>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_widths_use_subset_cids_and_preserve_gaps() {
+        let widths = std::collections::BTreeMap::from([(1, 278), (2, 0), (5, 556)]);
+        assert_eq!(super::cid_widths(&widths), "[1 [278 0] 5 [556]]");
+        assert_eq!(super::cid_widths(&Default::default()), "[]");
+    }
+
     use super::{page_pdf, page_points, scale_pattern_matrix, single_page_pdf, PdfPage};
     use crate::config_default;
 
@@ -736,7 +768,7 @@ mod tests {
     #[test]
     fn vector_pdf_scales_patterns_and_content() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs><rect width="100" height="50" fill="url(#g)"/></svg>"##;
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default())
             .expect("svg");
         let vp = crate::svg_pdf::build_vector_page(&tree, 2362, 1181, false).expect("vector");
         let c = cfg(Some(20.0), Some(10.0));
@@ -816,7 +848,7 @@ mod tests {
             data: payload.clone(),
         };
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#00aa00"/></svg>"##;
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default())
             .expect("svg");
         let vector = PdfPage::Vector(
             crate::svg_pdf::build_vector_page(&tree, 40, 20, false).expect("vector"),
