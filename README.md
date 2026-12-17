@@ -263,6 +263,11 @@ Usage:
 SeaMaestro [OPTIONS] <FILES...>
 ```
 
+For transparent images, the detector uses a dark backdrop when most of the
+outer border is clear. Otherwise it treats transparent areas as white.
+Deskew preserves transparency in PNG and other alpha-capable outputs when
+the other selected operations retain alpha. A solid background still flattens it.
+
 **Auto-crop shooting advice.** `--crop` looks for the edge of the sheet, so it
 works best when the paper lies on a plain, contrasting surface. Two cases are
 outside what the detector can promise:

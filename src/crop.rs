@@ -203,15 +203,59 @@ fn env_u32(key: &str, default: u32) -> u32 {
     }
 }
 
+// Inspect coverage before resampling. An isolated page on a clear canvas
+// needs contrast at its outer edge. On an opaque desk, render holes white.
+// Neither matte is used in the actual warp.
+struct PaperLuma<'a>(&'a image::DynamicImage, u16);
+
+fn detector_matte(img: &image::DynamicImage) -> u16 {
+    use image::GenericImageView;
+    let (w, h) = (img.width() - 1, img.height() - 1);
+    let mut clear = 0;
+    for i in 0..16 {
+        let x = w * (2 * i + 1) / 32;
+        let y = h * (2 * i + 1) / 32;
+        for (u, v) in [(x, 0), (x, h), (0, y), (w, y)] {
+            if img.get_pixel(u, v)[3] < 128 {
+                clear += 1;
+            }
+        }
+    }
+    if clear >= 48 { 0 } else { 255 }
+}
+
+impl image::GenericImageView for PaperLuma<'_> {
+    type Pixel = image::Luma<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        use image::Pixel;
+        let px = self.0.get_pixel(x, y);
+        let y = u16::from(px.to_luma().0[0]);
+        let a = u16::from(px.0[3]);
+        image::Luma([((y * a + self.1 * (255 - a) + 127) / 255) as u8])
+    }
+}
+
+fn detector_luma(img: &image::DynamicImage, w: u32, h: u32) -> image::GrayImage {
+    let filter = image::imageops::FilterType::Triangle;
+    if img.color().has_alpha() {
+        image::imageops::resize(&PaperLuma(img, detector_matte(img)), w, h, filter)
+    } else {
+        img.resize_exact(w, h, filter).to_luma8()
+    }
+}
+
 fn detect_corners(img: &image::DynamicImage, w: u32, h: u32) -> Option<[(f32, f32); 4]> {
     let long = w.max(h);
     let scale = (DETECT_LONG_EDGE as f32 / long as f32).min(1.0);
     let dw = ((w as f32 * scale).round() as u32).max(2);
     let dh = ((h as f32 * scale).round() as u32).max(2);
 
-    let small = img
-        .resize_exact(dw, dh, image::imageops::FilterType::Triangle)
-        .to_luma8();
+    let small = detector_luma(img, dw, dh);
     let (dwi, dhi) = (dw as usize, dh as usize);
     let n = dwi * dhi;
     let luma = small.as_raw();
@@ -263,7 +307,7 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32) -> Option<[(f32, f3
         .map(|p| p.iter().filter(|&&v| v != 0).count())
         .unwrap_or(0);
     let dbg_full = if crop_debug() {
-        Some(img.to_luma8())
+        Some(detector_luma(img, w, h))
     } else {
         None
     };
@@ -454,9 +498,7 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32) -> Option<[(f32, f3
             let s = (eres as f32 / long as f32).min(1.0);
             let ew = ((w as f32 * s).round() as u32).max(2);
             let eh = ((h as f32 * s).round() as u32).max(2);
-            let g = img
-                .resize_exact(ew, eh, image::imageops::FilterType::Triangle)
-                .to_luma8();
+            let g = detector_luma(img, ew, eh);
             (Some(g), ew as usize, eh as usize, ew as f32 / dwi as f32, eh as f32 / dhi as f32)
         } else {
             (None, dwi, dhi, 1.0, 1.0)
@@ -3047,7 +3089,8 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
     }
 
     let budget = crate::decode::mem_budget();
-    let need = ((dw as u64) * (dh as u64) + (img.width() as u64) * (img.height() as u64)) * 3;
+    let channels = if img.color().has_alpha() { 4 } else { 3 };
+    let need = ((dw as u64) * (dh as u64) + (img.width() as u64) * (img.height() as u64)) * channels;
     if !budget.try_acquire(need) {
         if crop_debug() {
             eprintln!("  [crop] warp fallback reason=budget need={} MiB -> original", need / (1024 * 1024));
@@ -3056,6 +3099,20 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
     }
     let _permit = crate::decode::MemPermit { budget, need };
 
+    if channels == 4 {
+        let owned;
+        let rgba = match img {
+            image::DynamicImage::ImageRgba8(buf) => buf,
+            other => {
+                owned = other.to_rgba8();
+                &owned
+            }
+        };
+        let out = sample_warp::<4>(rgba.as_raw(), rgba.dimensions(), dw, dh, &h);
+        return Some(image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(dw, dh, out)?,
+        ));
+    }
     let src_owned;
     let src_rgb: &image::RgbImage = match img {
         image::DynamicImage::ImageRgb8(inner) => inner,
@@ -3064,12 +3121,23 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
             &src_owned
         }
     };
-    let (sw, sh) = (src_rgb.width() as i32, src_rgb.height() as i32);
-    let src = src_rgb.as_raw();
-    let stride3 = 3 * (sw as usize);
+    let out = sample_warp::<3>(src_rgb.as_raw(), src_rgb.dimensions(), dw, dh, &h);
+    Some(image::DynamicImage::ImageRgb8(
+        image::RgbImage::from_raw(dw, dh, out)?,
+    ))
+}
 
-    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 3];
-    out.par_chunks_mut((dw as usize) * 3).enumerate().for_each(|(y, row)| {
+fn sample_warp<const N: usize>(
+    src: &[u8],
+    (sw, sh): (u32, u32),
+    dw: u32,
+    dh: u32,
+    h: &[f32; 9],
+) -> Vec<u8> {
+    let (sw, sh) = (sw as i32, sh as i32);
+    let stride = N * sw as usize;
+    let mut out = vec![0u8; dw as usize * dh as usize * N];
+    out.par_chunks_mut(dw as usize * N).enumerate().for_each(|(y, row)| {
         let fy = y as f32;
         let row_nx = h[1] * fy + h[2];
         let row_ny = h[4] * fy + h[5];
@@ -3088,21 +3156,37 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
             let tx1 = 1.0 - tx;
             let ty1 = 1.0 - ty;
 
-            let i00 = ((yi * sw + xi) * 3) as usize;
-            let i01 = i00 + stride3;
-            for c in 0..3 {
-                let v = src[i00 + c] as f32 * tx1 * ty1
-                    + src[i00 + 3 + c] as f32 * tx * ty1
-                    + src[i01 + c] as f32 * tx1 * ty
-                    + src[i01 + 3 + c] as f32 * tx * ty;
-                row[x * 3 + c] = v.round() as u8;
+            let i = (yi * sw + xi) as usize * N;
+            let j = i + stride;
+            let dst = &mut row[x * N..][..N];
+            if N == 4 {
+                // Premultiply only the four neighbours. Hidden RGB must never
+                // bleed through a partially transparent boundary.
+                let a = src[i + 3] as f32 * tx1 * ty1;
+                let b = src[i + N + 3] as f32 * tx * ty1;
+                let c = src[j + 3] as f32 * tx1 * ty;
+                let d = src[j + N + 3] as f32 * tx * ty;
+                let alpha = a + b + c + d;
+                dst[3] = alpha.round() as u8;
+                if dst[3] != 0 {
+                    for k in 0..3 {
+                        let color = a * src[i + k] as f32 + b * src[i + N + k] as f32
+                            + c * src[j + k] as f32 + d * src[j + N + k] as f32;
+                        dst[k] = (color / alpha).round() as u8;
+                    }
+                }
+            } else {
+                for k in 0..3 {
+                    let v = src[i + k] as f32 * tx1 * ty1
+                        + src[i + N + k] as f32 * tx * ty1
+                        + src[j + k] as f32 * tx1 * ty
+                        + src[j + N + k] as f32 * tx * ty;
+                    dst[k] = v.round() as u8;
+                }
             }
         }
     });
-
-    Some(image::DynamicImage::ImageRgb8(
-        image::RgbImage::from_raw(dw, dh, out)?,
-    ))
+    out
 }
 
 // G2 entry gate for 2.6: privacy-safe unit tests for the deskew geometry core.
@@ -3117,6 +3201,42 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4]) -> Option<image::D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detector_ignores_hidden_gray_before_resampling() {
+        let make = |value| image::DynamicImage::ImageLumaA8(
+            image::GrayAlphaImage::from_fn(8, 8, |x, _| {
+                if x < 4 { image::LumaA([value, 0]) } else { image::LumaA([10, 128]) }
+            }),
+        );
+        assert_eq!(detector_luma(&make(0), 3, 3), detector_luma(&make(255), 3, 3));
+        assert_eq!(detector_luma(&make(0), 8, 8).get_pixel(0, 0)[0], 255);
+    }
+
+    #[test]
+    fn detector_keeps_a_white_page_visible_on_a_clear_canvas() {
+        let make = |red| image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_fn(64, 48, |x, y| {
+                if (8..56).contains(&x) && (6..42).contains(&y) {
+                    image::Rgba([255; 4])
+                } else {
+                    image::Rgba([red, 0, 0, 0])
+                }
+            }),
+        );
+        let proxy = detector_luma(&make(0), 32, 24);
+        assert_eq!(proxy, detector_luma(&make(255), 32, 24));
+        assert_eq!(proxy.get_pixel(0, 0)[0], 0);
+        assert_eq!(proxy.get_pixel(16, 12)[0], 255);
+    }
+
+    #[test]
+    fn transparent_red_cannot_contaminate_the_blue_edge() {
+        let src = [255, 0, 0, 0, 0, 0, 240, 255].repeat(2);
+        let h = [1., 0., 0.5, 0., 1., 0., 0., 0., 1.];
+        assert_eq!(sample_warp::<4>(&src, (2, 2), 1, 1, &h), [0, 0, 240, 128]);
+        assert_eq!(sample_warp::<4>(&[0; 16], (2, 2), 1, 1, &h), [0; 4]);
+    }
 
     type Case = ([(f32, f32); 4], f32, f32);
 
