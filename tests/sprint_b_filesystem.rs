@@ -457,3 +457,48 @@ fn f05_f11_help_version_lang_fallback_and_separator() {
         "after --, --lang must be treated as positional input in EN, not Russian switch: {err_sep}"
     );
 }
+
+#[test]
+fn jpeg_streams_gray_and_rgb_with_an_exact_byte_limit() {
+    let dir = TempDir::new("jpeg_limit");
+    for gray in [false, true] {
+        let input = if gray { "gray.png" } else { "rgb.png" };
+        let mut seed = 42u32;
+        let rgb = image::RgbImage::from_fn(1025, 747, |_, _| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let file = dir.path().join(input);
+        if gray {
+            image::DynamicImage::ImageRgb8(rgb).into_luma8().save(file).unwrap();
+        } else {
+            rgb.save(file).unwrap();
+        }
+        let encode = |name: &str, extra: &[&str]| {
+            let mut args = vec![input, "--format", "jpg", "--size", "0", "--output", name, "--nopause"];
+            if gray { args.push("--bw"); }
+            args.extend_from_slice(extra);
+            let (rc, _, err) = run_in(dir.path(), &args);
+            assert_eq!(rc, 0, "{err}");
+            let data = fs::read(dir.path().join(name)).unwrap();
+            assert!(data.starts_with(b"\xff\xd8\xff\xe0") && data.ends_with(b"\xff\xd9"));
+            assert!(data.windows(2).any(|p| p == b"\xff\xc2"));
+            let img = image::load_from_memory(&data).unwrap();
+            assert_eq!(img.color().channel_count(), if gray { 1 } else { 3 });
+            (data, (img.width(), img.height()))
+        };
+        let reference = encode(if gray { "g.jpg" } else { "r.jpg" }, &[]);
+        assert!(reference.0.len() > 65536);
+        assert_eq!(reference.1, (1025, 747));
+        let exact = format!("{}.{:03}KB", reference.0.len() / 1000, reference.0.len() % 1000);
+        let same = encode(if gray { "gp.jpg" } else { "rp.jpg" },
+            &["--quality", "85", "--progressive", "--max", &exact]);
+        assert_eq!(same.1, reference.1);
+        assert!(same.0 == reference.0);
+        let reduced = encode(if gray { "gs.jpg" } else { "rs.jpg" },
+            &["--quality", "85", "--max", "180KB"]);
+        assert!(reduced.0.len() <= 180000);
+        assert!(reduced.1.0 < 1025);
+    }
+}

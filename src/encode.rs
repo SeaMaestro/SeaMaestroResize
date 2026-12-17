@@ -9,7 +9,7 @@ use crate::metadata::{encode_tiff, minimal_dpi_exif, normalize_exif, webp_embed_
 use crate::pdf::single_page_pdf;
 
 /// JPEG marker length is u16 (max 65535) including the 2-byte length field -> max 65533 payload bytes
-/// (`mozjpeg-sys` `jcmarker.c:620`). With the 6-byte `Exif\0\0` header, a single APP1 holds up to 65527 TIFF bytes.
+/// With the 6-byte `Exif\0\0` header, a single APP1 holds up to 65527 TIFF bytes.
 const MAX_JPEG_APP1_PAYLOAD: usize = 65533;
 const JPEG_EXIF_HEADER: &[u8; 6] = b"Exif\0\0";
 const MAX_JPEG_EXIF_BLOB: usize = MAX_JPEG_APP1_PAYLOAD - JPEG_EXIF_HEADER.len();
@@ -21,35 +21,6 @@ const JPEG_ICC_HEADER: &[u8; 12] = b"ICC_PROFILE\0";
 const MAX_JPEG_ICC_CHUNK: usize = MAX_JPEG_APP1_PAYLOAD - JPEG_ICC_HEADER.len() - 2;
 const MAX_JPEG_ICC_CHUNKS: usize = u8::MAX as usize;
 const MAX_JPEG_ICC_PROFILE: usize = MAX_JPEG_ICC_CHUNK * MAX_JPEG_ICC_CHUNKS;
-
-fn write_jpeg_icc(comp: &mut mozjpeg::compress::CompressStarted<Vec<u8>>, profile: &[u8]) {
-    if profile.is_empty() || profile.len() > MAX_JPEG_ICC_PROFILE {
-        return;
-    }
-    let total_chunks = profile.len().div_ceil(MAX_JPEG_ICC_CHUNK);
-    debug_assert!((1..=MAX_JPEG_ICC_CHUNKS).contains(&total_chunks));
-    let total_u8 = total_chunks as u8;
-    let first_len = profile.len().min(MAX_JPEG_ICC_CHUNK);
-    let mut buf = Vec::with_capacity(JPEG_ICC_HEADER.len() + 2 + first_len);
-    for (idx, chunk) in profile.chunks(MAX_JPEG_ICC_CHUNK).enumerate() {
-        buf.clear();
-        buf.extend_from_slice(JPEG_ICC_HEADER);
-        buf.push((idx + 1) as u8);
-        buf.push(total_u8);
-        buf.extend_from_slice(chunk);
-        comp.write_marker(mozjpeg::Marker::APP(2), &buf);
-    }
-}
-
-fn write_jpeg_exif(comp: &mut mozjpeg::compress::CompressStarted<Vec<u8>>, blob: &[u8]) {
-    if blob.is_empty() || blob.len() > MAX_JPEG_EXIF_BLOB {
-        return;
-    }
-    let mut data = Vec::with_capacity(blob.len() + JPEG_EXIF_HEADER.len());
-    data.extend_from_slice(JPEG_EXIF_HEADER);
-    data.extend_from_slice(blob);
-    comp.write_marker(mozjpeg::Marker::APP(1), &data);
-}
 
 fn png_embed_exif(png: Vec<u8>, exif: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(png.len() + exif.len() + 12);
@@ -286,61 +257,65 @@ fn bmp_with_ppm(mut bytes: Vec<u8>, dpi: u32) -> Vec<u8> {
     bytes
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_mozjpeg(
-    color_space: mozjpeg::ColorSpace,
-    w: usize,
-    h: usize,
-    raw: &[u8],
-    channels: usize,
-    quality: u8,
-    progressive: bool,
-    chroma: Option<((u8, u8), (u8, u8))>,
-    icc: Option<&[u8]>,
-    exif: Option<&[u8]>,
+type AppendJpeg = unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize) -> i32;
+
+extern "C" {
+    fn sm_jpegli(
+        data: *const u8, width: u32, height: u32, channels: u32, quality: u32,
+        icc: *const u8, icc_len: usize, exif: *const u8, exif_len: usize,
+        output: *mut std::ffi::c_void, append: AppendJpeg,
+    ) -> i32;
+}
+
+// Return on allocation failure. No panic or unwinding across the C ABI.
+unsafe extern "C" fn append_jpeg(out: *mut std::ffi::c_void, data: *const u8, len: usize) -> i32 {
+    // SAFETY: sm_jpegli calls this synchronously with a live exclusive Vec
+    // and at most one initialized block of its own disjoint destination buffer.
+    let bytes = unsafe { &mut *out.cast::<Vec<u8>>() };
+    if bytes.try_reserve(len).is_err() {
+        return 0;
+    }
+    bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    1
+}
+
+fn encode_jpeg_to_vec(
+    img: &image::DynamicImage, quality: u8, _progressive: bool,
+    icc: Option<&[u8]>, exif: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let mut comp = mozjpeg::Compress::new(color_space);
-    comp.set_size(w, h);
-    if progressive {
-        comp.set_progressive_mode();
-    }
-    comp.set_quality(quality.clamp(1, 100) as f32);
-    if let Some((cb, cr)) = chroma {
-        comp.set_chroma_sampling_pixel_sizes(cb, cr);
-    }
-    let mut comp = comp.start_compress(Vec::new())?;
-    if let Some(profile) = icc {
-        write_jpeg_icc(&mut comp, profile);
-    }
-    if let Some(blob) = exif {
-        write_jpeg_exif(&mut comp, blob);
-    }
-    for line in 0..h {
-        let start = line * w * channels;
-        let end = (line + 1) * w * channels;
-        comp.write_scanlines(&raw[start..end])?;
-    }
-    Ok(comp.finish()?)
-}
-
-fn encode_jpeg_to_vec(img: &image::DynamicImage, quality: u8, progressive: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
-    if let Some(gray) = img.as_luma8() {
-        return encode_jpeg_gray(gray, quality, progressive, icc, exif);
-    }
+    // As before, default and explicitly progressive JPEG both emit SOF2.
     let owned;
-    let rgb: &image::RgbImage = if let Some(rgb) = img.as_rgb8() {
-        rgb
+    let (data, channels, profile) = if let Some(gray) = img.as_luma8() {
+        (gray.as_raw(), 1, gray_compatible_icc(icc))
     } else {
-        owned = img.to_rgb8();
-        &owned
+        let rgb = if let Some(rgb) = img.as_rgb8() {
+            rgb
+        } else {
+            owned = img.to_rgb8();
+            &owned
+        };
+        (rgb.as_raw(), 3, icc)
     };
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    run_mozjpeg(mozjpeg::ColorSpace::JCS_RGB, w, h, rgb.as_raw(), 3, quality, progressive, None, icc, exif)
-}
-
-fn encode_jpeg_gray(gray: &image::GrayImage, quality: u8, progressive: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
-    let (w, h) = (gray.width() as usize, gray.height() as usize);
-    run_mozjpeg(mozjpeg::ColorSpace::JCS_GRAYSCALE, w, h, gray.as_raw(), 1, quality, progressive, None, gray_compatible_icc(icc), exif)
+    let (w, h) = (img.width(), img.height());
+    anyhow::ensure!((1..=65535).contains(&w) && (1..=65535).contains(&h), "invalid JPEG dimensions");
+    let profile = profile.filter(|p| p.len() <= MAX_JPEG_ICC_PROFILE).unwrap_or_default();
+    let mut app1 = Vec::new();
+    if let Some(blob) = exif.filter(|b| !b.is_empty() && b.len() <= MAX_JPEG_EXIF_BLOB) {
+        app1.extend_from_slice(JPEG_EXIF_HEADER);
+        app1.extend_from_slice(blob);
+    }
+    let mut bytes = Vec::<u8>::new();
+    // SAFETY: packed L8/RGB8 covers w*h*channels bytes. All inputs live for
+    // the synchronous call. The native side never retains pointers on return.
+    let ok = unsafe {
+        sm_jpegli(
+            data.as_ptr(), w, h, channels, quality.clamp(1, 100).into(),
+            profile.as_ptr(), profile.len(), app1.as_ptr(), app1.len(),
+            std::ptr::addr_of_mut!(bytes).cast(), append_jpeg,
+        )
+    };
+    anyhow::ensure!(ok == 1 && !bytes.is_empty(), "JPEG encoding failed");
+    Ok(bytes)
 }
 
 fn webp_encode(enc: webp::Encoder<'_>, quality: f32, lossless: bool) -> Result<webp::WebPMemory> {
@@ -784,18 +759,7 @@ fn encode_jxl_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, icc
 }
 
 pub(crate) fn encode_pdf_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    if let Some(gray) = img.as_luma8() {
-        return encode_jpeg_gray(gray, quality, false, None, None);
-    }
-    let owned;
-    let rgb: &image::RgbImage = if let Some(rgb) = img.as_rgb8() {
-        rgb
-    } else {
-        owned = img.to_rgb8();
-        &owned
-    };
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    run_mozjpeg(mozjpeg::ColorSpace::JCS_RGB, w, h, rgb.as_raw(), 3, quality, false, Some(((2, 2), (2, 2))), None, None)
+    encode_jpeg_to_vec(img, quality, false, None, None)
 }
 
 #[cfg(test)]
@@ -1763,7 +1727,7 @@ mod dpi_tests {
             .windows(12)
             .any(|w| w.starts_with(b"JFIF\0") && w[7] == 1 && u16::from_be_bytes([w[8], w[9]]) == 300));
 
-        // SVG embedded JPEG ICC extraction -> PDF /ICCBased, vs raster PDF (passes no ICC to run_mozjpeg).
+        // SVG embedded JPEG ICC extraction -> PDF /ICCBased, vs raster PDF (passes no ICC to the JPEG writer).
         let rgb_icc = synthetic_icc(b"RGB ", 548);
         let embedded_jpg = super::encode_to_vec(&img, &c, Some(&rgb_icc), None).expect("embedded jpg");
         use std::fmt::Write as _;
@@ -1799,7 +1763,7 @@ mod dpi_tests {
         let raster_pdf = super::encode_to_vec(&img, &pdf_cfg, Some(&rgb_icc), None).expect("raster pdf");
         assert!(
             !raster_pdf.windows(b"/ICCBased".len()).any(|w| w == b"/ICCBased"),
-            "raster PDF encoding passes no ICC to run_mozjpeg and must stay unchanged"
+            "raster PDF encoding passes no ICC to the JPEG writer and must stay unchanged"
         );
     }
 

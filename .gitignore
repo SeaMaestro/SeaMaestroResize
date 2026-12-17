@@ -12,6 +12,7 @@ vcpkg_installed/
 !/vendor/libz-ng-sys/
 !/vendor/libavif-sys/
 !/vendor/libjxl-sys/
+!/vendor/jpegli/
 /releases/
 /.cargo/config.toml
 vector_tests/

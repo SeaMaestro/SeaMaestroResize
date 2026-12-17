@@ -7,6 +7,7 @@ name = "SeaMaestro"
 version = "2.5.9"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "crc32fast",
  "fast_image_resize",
@@ -24,7 +25,6 @@ dependencies = [
  "libheif-rs",
  "libjxl-sys",
  "mimalloc",
- "mozjpeg",
  "mozjpeg-sys",
  "ort",
  "oxipng",
@@ -36,6 +36,7 @@ dependencies = [
  "subsetter",
  "tiff",
  "unicode-width",
+ "vcpkg",
  "webp",
  "winres",
  "zune-core",
@@ -1337,19 +1338,6 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
-]
-
-[[package]]
-name = "mozjpeg"
-version = "0.10.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7891b80aaa86097d38d276eb98b3805d6280708c4e0a1e6f6aed9380c51fec9"
-dependencies = [
- "arrayvec",
- "bytemuck",
- "libc",
- "mozjpeg-sys",
- "rgb",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 fn main() {
+    jpegli_encoder();
     #[cfg(windows)]
     windows_resources();
 }
@@ -61,4 +62,47 @@ fn windows_resources() {
     res.compile().unwrap();
 
     println!("cargo:rustc-link-lib=advapi32");
+}
+// Build only the encoder and its shared helpers. Highway selects SIMD at runtime.
+// Never compile the whole executable for the build host's instruction set.
+fn jpegli_encoder() {
+    println!("cargo:rerun-if-changed=vendor/jpegli");
+    println!("cargo:rerun-if-changed=src/jpegli.cpp");
+    let highway = vcpkg::Config::new()
+        .find_package("highway")
+        .expect("static Highway is required for JPEG encoding");
+    let mut build = cc::Build::new();
+    build.cpp(true)
+        .std("c++17")
+        .include("vendor/jpegli")
+        .include("vendor/jpegli/include")
+        .includes(highway.include_paths)
+        .define("HWY_STATIC_DEFINE", None)
+        .define("_CRT_SECURE_NO_WARNINGS", None)
+        .define("HWY_DISABLED_TARGETS",
+            "(HWY_AVX3|HWY_AVX3_SPR|HWY_AVX3_ZEN4|HWY_RVV|HWY_SSSE3|HWY_SVE|HWY_SVE_256|HWY_SVE2|HWY_SVE2_128)")
+        .flag_if_supported("/EHsc")
+        .file("src/jpegli.cpp");
+    for name in [
+        "adaptive_quantization.cc",
+        "bit_writer.cc",
+        "bitstream.cc",
+        "color_transform.cc",
+        "common.cc",
+        "destination_manager.cc",
+        "downsample.cc",
+        "encode.cc",
+        "encode_finish.cc",
+        "encode_streaming.cc",
+        "entropy_coding.cc",
+        "error.cc",
+        "huffman.cc",
+        "input.cc",
+        "memory_manager.cc",
+        "quant.cc",
+        "simd.cc",
+    ] {
+        build.file(format!("vendor/jpegli/lib/jpegli/{name}"));
+    }
+    build.compile("seamaestro_jpegli");
 }

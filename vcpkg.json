@@ -13,6 +13,7 @@
       "default-features": false,
       "features": ["svt", "dav1d"]
     },
+    "highway",
     "libjxl"
   ],
   "overrides": [

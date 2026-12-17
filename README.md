@@ -491,8 +491,12 @@ the very first run (see [Code signing policy](#code-signing-policy)).
 - The background cut uses the GPU through DirectML when available and falls back
   to the CPU automatically. On the CPU expect several seconds per frame; a
   DirectML-capable GPU (Intel HD 5000+, any 2015+ NVIDIA/AMD) is far faster.
-- AVIF encoding needs a CPU with AVX2 (Intel 2011+, AMD 2015+); on older CPUs the
+- AVIF encoding needs a CPU with AVX2. On older CPUs the
   tool says so instead of failing with a codec error.
+- JPEG encoding uses Jpegli with runtime SIMD selection, including SSE2 on x64.
+  Scaled JPEG reads use MozJPEG, while full-size reads retain Zune. Ordinary
+  JPEGs, JPEG-compressed PDF pages and `--max` use the same encoder. Quality
+  still defaults to 85. File sizes can change, especially for fine text.
 - **Intel UHD and DirectML.** The built-in Intel UHD graphics is the least stable
   DirectML backend: on some drivers the GPU backend runs out of memory
   (`8007000E`) or the driver itself fails (`887A0020`, `887A0005`). SeaMaestro
@@ -518,7 +522,8 @@ Requirements:
 - Rust (MSVC toolchain on Windows)
 - Windows 10/11
 - [vcpkg](https://github.com/microsoft/vcpkg) (manifest deps: HEIC/HEIF,
-  AVIF, pkgconf)
+  AVIF, libjxl, Highway, pkgconf)
+- Visual C++ with C++17 support for the bundled Jpegli encoder
 - [NASM](https://www.nasm.us/) 2.14+ on `PATH` (dav1d/aom AV1 assembly)
 
 ```powershell
@@ -603,7 +608,7 @@ Release binaries are currently unsigned. Each release is built locally or by the
 
 This project links several codec libraries, each under its own license
 (mostly permissive BSD/MIT/Apache): libjxl, libavif, libheif, libde265,
-libwebp, mozjpeg (libjpeg-turbo), dav1d, svt-av1, oxipng, zune-jpeg,
+libwebp, Jpegli, mozjpeg (libjpeg-turbo), dav1d, svt-av1, oxipng, zune-jpeg,
 and others.
 
 HEIC/HEIF support uses libheif and libde265, both licensed under LGPL-3.0.
