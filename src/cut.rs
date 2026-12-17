@@ -104,11 +104,11 @@ fn create_session(use_dml: bool, threads: usize) -> Result<Session> {
     if threads > 0 {
         builder = builder.with_intra_threads(threads).map_err(ort_err)?;
     }
+    // DirectML requires this. On CPU, replaying the BEN2 memory pattern grows
+    // the ORT arena by 4 GiB on the second frame.
+    builder = builder.with_memory_pattern(false).map_err(ort_err)?;
     if use_dml {
-        // DirectML requires disabling ORT's memory pattern planner and parallel execution mode.
         builder = builder
-            .with_memory_pattern(false)
-            .map_err(ort_err)?
             .with_parallel_execution(false)
             .map_err(ort_err)?
             .with_execution_providers([ep::DirectML::default().build()])
