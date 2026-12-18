@@ -369,15 +369,27 @@ fn file_info(path: &Path) -> Result<Option<Info>> {
 // CLI and renamed EXEs share the same decisions. A named WebP target means
 // still frames unless the user also asks for an animation.
 pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bool> {
-    let infos = inputs
-        .entries
-        .iter()
-        .map(|entry| file_info(&entry.file).with_context(|| entry.file.display().to_string()))
-        .collect::<Result<Vec<_>>>()?;
+    // A bad path cannot turn a batch into a single-file replacement.
+    let directory = inputs.directory_output();
+    let original_count = inputs.entries.len();
+    let mut infos = Vec::with_capacity(original_count);
+    inputs.entries.retain(|entry| match file_info(&entry.file) {
+        Ok(info) => {
+            infos.push(info);
+            true
+        }
+        Err(err) => {
+            eprintln!("  {} {} — {err:#}", msg().mayday_captain, entry.file.display());
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            inputs.error_count += 1;
+            false
+        }
+    });
     let animated = infos.iter().filter(|i| i.is_some()).count();
     let out = base.output.as_deref().map(Path::new);
-    let file_target =
-        out.filter(|p| !fs_path(p).is_dir() && !has_trailing_dir_sep(&p.to_string_lossy()));
+    let probe = base.output.as_deref().map(probe_output_destination).transpose()?;
+    let file_target = out.filter(|p| !matches!(probe, Some(DestProbe::Dir))
+        && !has_trailing_dir_sep(&p.to_string_lossy()));
     let extension = file_target.and_then(|p| p.extension()?.to_str());
     let output_format = extension.and_then(|e| ImageFormat::from_str(&e.to_ascii_lowercase()));
     let mut resolved = base.clone();
@@ -391,7 +403,10 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
     if base.motion.animate && (base.motion.frames || (animated > 0 && animated != infos.len())) {
         return Err(conflict(base, "--animate · --frames / GIF / APNG / WebP"));
     }
-    let assemble = animated == 0 && (base.motion.animate || (infos.len() >= 2 && (gif || apng)));
+    let assemble = animated == 0 && (base.motion.animate || (original_count >= 2 && (gif || apng)));
+    if assemble && (infos.len() < 2 || inputs.error_count > 0) {
+        return Err(conflict(base, "--animate · ≥ 2"));
+    }
     if animated == 0 && !assemble && !requested(base) {
         return Ok(false);
     }
@@ -414,7 +429,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
     {
         resolved.motion.frames = true;
     }
-    let many = !assemble && (inputs.entries.len() > 1 || inputs.any_dir_supplied);
+    let many = !assemble && directory;
     let explicit = !many && !resolved.motion.frames && file_target.is_some();
     if let Some(fmt) = output_format.filter(|_| explicit && !base.motion.named) {
         resolved.format = fmt;
@@ -430,19 +445,19 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
     if jobs.is_empty() {
         return Ok(false);
     }
-    if assemble && (jobs.len() < 2 || inputs.had_errors) {
-        return Err(conflict(base, "--animate · ≥ 2"));
-    }
     if assemble && inputs.any_dir_supplied {
         jobs.sort_by(|x, y| natural(&path_key(&x.0.file), &path_key(&y.0.file)));
     }
     if let Some(p) = out {
+        if matches!(probe, Some(DestProbe::Other)) {
+            bail!("{}", msg().err_output_unresolved.replacen("{}", &p.display().to_string(), 1))
+        }
         if explicit {
-            check_target_against_originals(p, fs_path(p).exists(), &inputs.entries)?;
+            check_target_against_originals(p, matches!(probe, Some(DestProbe::File)), &inputs.entries)?;
             if output_format.is_some_and(|fmt| fmt != jobs[0].2.format) {
                 return Err(conflict(base, "--format / --output"));
             }
-        } else if fs_path(p).is_file() {
+        } else if matches!(probe, Some(DestProbe::File)) {
             bail!(
                 "{}",
                 msg()
@@ -452,6 +467,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
         }
     }
     let m = msg();
+    let mut errors = inputs.error_count;
     let mut before = 0u64;
     let mut after = 0u64;
     let mut previous = None;
@@ -518,15 +534,15 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             #[cfg(feature = "bg")]
             if c.cut { cut::init_ort()?; }
         }
-        before += photos.iter().filter_map(|p| fs::metadata(fs_path(p)).ok()).map(|m| m.len()).sum::<u64>();
+        let input_size = photos.iter().filter_map(|p| fs::metadata(fs_path(p)).ok()).map(|m| m.len()).sum::<u64>();
         let input = if assemble { m.slideshow.to_string() } else {
             entry.file.file_name().unwrap_or_default().to_string_lossy().into_owned()
         };
         eprintln!("  ⚓ {input} · {} {count}", m.label_frames);
-        ensure_dir(&target)?;
         let pb = make_progress_bar(count as usize, c.cut);
         if let Some(bar) = &pb { bar.set_message(mode); }
         let result = run_safely(|| {
+            ensure_dir(&target)?;
             if c.motion.frames {
                 extract(&photos, c, *info, &target, &pb)
             } else {
@@ -536,9 +552,9 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
                     let mut sink = Some(&mut stream);
                     let mut encoder = None;
                     let mut canvas = None;
-                    process(&photos, c, *info, &pb, |_, img, delay| {
+                    process(&photos, c, *info, &pb, |_, img, delay, budget| {
                         let dims = *canvas.get_or_insert((img.width(), img.height()));
-                        let rgba = fit(img, dims, c)?;
+                        let rgba = fit(img, dims, c, budget)?;
                         if encoder.is_none() {
                             encoder =
                                 Some(Writer::new(sink.take().unwrap(), dims, c, count, plays)?)
@@ -560,7 +576,17 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             }
         });
         if let Some(bar) = pb { bar.finish_and_clear(); }
-        let (path, len) = result?;
+        let (path, len) = match result {
+            Ok(output) => output,
+            Err(err) if !assemble => {
+                eprintln!("  {} {input} — {err:#}", m.mayday_captain);
+                HAD_ERRORS.store(true, Ordering::Relaxed);
+                errors += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        before += input_size;
         after += len;
         eprintln!("  [{count}/{count}] {input} → {} · {}", path.file_name().unwrap_or_default().to_string_lossy(), human_size(len));
         eprintln!("  {}", m.output_label.replacen("{}", &path.display().to_string(), 1));
@@ -575,7 +601,8 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             start.elapsed().as_secs_f64()
         )
     }
-    voyage_summary(jobs.len(), start.elapsed(), 0, before, after, jobs[0].2.cut);
+    voyage_summary(jobs.len(), start.elapsed(), errors, before, after, jobs[0].2.cut);
+    inputs.error_count = 0; // Already reported, even if ordinary files are still queued.
     if jobs.len() == inputs.entries.len() {
         finish_voyage(jobs[0].2.cut, true);
         return Ok(true);
@@ -611,7 +638,7 @@ fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path,
         }
     };
     let result = (|| -> Result<()> {
-        process(paths, c, info, pb, |i, img, _| {
+        process(paths, c, info, pb, |i, img, _, _| {
             let path = dir.join(format!("{:06}.{}", i + 1, c.format.extension()));
             let (guard, mut f) = create_exclusive_temp_near(&path)?;
             let data = encode_to_vec(&img, c, None, None)?;
@@ -637,9 +664,28 @@ fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path,
     result.map(|_| (dir, bytes))
 }
 
-fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config) -> Result<RgbaImage> {
-    if img.width() == w && img.height() == h {
-        return Ok(img.into_rgba8());
+fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config, budget: &mut StageBudget<'_>) -> Result<RgbaImage> {
+    ensure!(w > 0 && h > 0 && w <= 32768 && h <= 32768, "{w}×{h}");
+    check_running_memory()?;
+    // The first slide fixes the canvas for every subsequent photo. Its
+    // encoder and RGBA buffers cannot be sized from a smaller input.
+    let pixels = u64::from(w) * u64::from(h);
+    let writer = encode_need_for(w, h, c.format).max(pixels * 20);
+    let (tw, th) = contain_fit_dims(img.width(), img.height(), w, h);
+    let color = img.color();
+    let conversion = u64::from(tw) * u64::from(th) * (u64::from(color.bytes_per_pixel()) + 4);
+    budget.ensure_peak(writer.max(conversion))?;
+    let frame = if (img.width(), img.height()) == (tw, th) {
+        img.into_rgba8()
+    } else {
+        check_resize_target(img.width(), img.height(), tw, th,
+            color.bytes_per_pixel().into(), color.has_alpha(), &mut Some(budget))?;
+        let resized = resize_for_canvas(&img, tw, th)?;
+        drop(img);
+        resized.into_rgba8()
+    };
+    if (tw, th) == (w, h) {
+        return Ok(frame);
     }
     let bg = c
         .bg_color
@@ -649,7 +695,6 @@ fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config) -> Result<RgbaImage> {
         .flatten()
         .map_or([0, 0, 0, 0], |[r, g, b]| [r, g, b, 255]);
     let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba(bg));
-    let frame = img.resize(w, h, FilterType::Lanczos3).into_rgba8();
     image::imageops::replace(
         &mut canvas,
         &frame,
@@ -664,7 +709,7 @@ fn process(
     c: &Config,
     info: Option<Info>,
     pb: &Option<ProgressBar>,
-    mut accept: impl FnMut(usize, DynamicImage, Delay) -> Result<()>,
+    mut accept: impl FnMut(usize, DynamicImage, Delay, &mut StageBudget<'_>) -> Result<()>,
 ) -> Result<()> {
     let Some(info) = info else {
         for (i, &path) in paths.iter().enumerate() {
@@ -686,8 +731,13 @@ fn process(
             let frame = cut_frame_config(c, pb, i);
             #[cfg(feature = "bg")]
             let c = frame.as_ref().unwrap_or(c);
-            let (d, _) = run_pipeline_owned_with_evict(raw, c, path, svg, render, permit, None)?;
-            accept(i, d.img, Delay::from_numer_denom_ms(1000, 1))?;
+            let (mut d, _) = run_pipeline_owned_with_evict(raw, c, path, svg, render, permit, None)?;
+            let mut budget = StageBudget {
+                permit: d.permit.as_mut().context("missing slideshow memory permit")?,
+                held_already: 0,
+                evictor: None,
+            };
+            accept(i, d.img, Delay::from_numer_denom_ms(1000, 1), &mut budget)?;
             if let Some(bar) = pb { bar.inc(1); }
         }
         return Ok(());
@@ -771,7 +821,7 @@ fn process(
             std::time::Duration::ZERO,
             &mut budget,
         )?;
-        accept(n as usize, d.img, delay)?;
+        accept(n as usize, d.img, delay, &mut budget)?;
         if let Some(bar) = pb { bar.inc(1); }
         n += 1;
     }

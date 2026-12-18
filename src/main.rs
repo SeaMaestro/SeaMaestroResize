@@ -1186,6 +1186,9 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
     }
     if vs("cut") || vs("nocut") {
         config.cut = cli.cut && !cli.nocut;
+        if cli.nocut {
+            config.motion.explicit_cut = false;
+        }
     }
     if vs("tile") {
         config.tile = cli.tile;
@@ -1308,7 +1311,7 @@ fn run() -> Result<Config> {
         validate_max_config(&config)?;
 
         let mut collected = collect_input_files(&cli.files);
-        if collected.had_errors {
+        if collected.error_count != 0 {
             HAD_ERRORS.store(true, Ordering::Relaxed);
         }
         let mut stdin_buf: Option<Vec<u8>> = None;
@@ -1404,7 +1407,7 @@ fn run() -> Result<Config> {
                 atomic_write(&out, &bytes)?;
             }
         } else {
-            process_all(collected.entries, &config);
+            process_all(collected.entries, &config, collected.error_count);
         }
         return Ok(config);
     }
@@ -1433,7 +1436,7 @@ fn run() -> Result<Config> {
     animation::resolve_merge(&mut config)?;
     validate_max_config(&config)?;
     let mut collected = collect_input_files(&args[1..]);
-    if collected.had_errors {
+    if collected.error_count != 0 {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
     let unknown = rename::ignored_tokens();
@@ -1480,7 +1483,7 @@ fn run() -> Result<Config> {
         return Ok(config);
     }
 
-    process_all(collected.entries, &config);
+    process_all(collected.entries, &config, collected.error_count);
     Ok(config)
 }
 
@@ -1490,7 +1493,13 @@ struct CollectedInputs {
     entries: Vec<InputEntry>,
     supplied_count: usize,
     any_dir_supplied: bool,
-    had_errors: bool,
+    error_count: usize,
+}
+
+impl CollectedInputs {
+    fn directory_output(&self) -> bool {
+        self.supplied_count > 1 || self.any_dir_supplied || self.entries.len() > 1
+    }
 }
 
 fn has_trailing_dir_sep(raw: &str) -> bool {
@@ -1634,9 +1643,7 @@ fn resolve_invocation_output(config: &mut Config, collected: &CollectedInputs) -
         return Ok(());
     };
     let trailing_sep = has_trailing_dir_sep(raw);
-    let dir_workflow = collected.supplied_count > 1
-        || collected.any_dir_supplied
-        || collected.entries.len() > 1;
+    let dir_workflow = collected.directory_output();
     let probe = probe_output_destination(raw)?;
 
     if dir_workflow || trailing_sep || matches!(probe, DestProbe::Dir) {
@@ -1701,7 +1708,7 @@ fn collect_jwalk_entries<I>(
     items: I,
     exts: &[&str],
     result: &mut Vec<InputEntry>,
-    had_errors: &mut bool,
+    error_count: &mut usize,
 ) where
     I: IntoIterator<Item = jwalk::Result<jwalk::DirEntry<((), ())>>>,
 {
@@ -1720,7 +1727,7 @@ fn collect_jwalk_entries<I>(
         match item {
             Ok(entry) => {
                 if let Some(err) = entry.read_children_error.as_ref() {
-                    *had_errors = true;
+                    *error_count += 1;
                     let err_path = err
                         .path()
                         .map(|p| rebase(p.to_path_buf()).display().to_string())
@@ -1745,7 +1752,7 @@ fn collect_jwalk_entries<I>(
                 }
             }
             Err(err) => {
-                *had_errors = true;
+                *error_count += 1;
                 let err_path = err
                     .path()
                     .map(|p| rebase(p.to_path_buf()).display().to_string())
@@ -1763,7 +1770,7 @@ fn collect_jwalk_entries<I>(
 fn collect_input_files(paths: &[String]) -> CollectedInputs {
     let mut result = Vec::new();
     let mut any_dir_supplied = false;
-    let mut had_errors = false;
+    let mut error_count = 0;
     for raw in paths {
         let path = Path::new(raw);
         let meta_path = fs_path(path);
@@ -1782,18 +1789,18 @@ fn collect_input_files(paths: &[String]) -> CollectedInputs {
                     jwalk::WalkDir::new(&meta_path).skip_hidden(false),
                     SUPPORTED_INPUT_EXTS,
                     &mut result,
-                    &mut had_errors,
+                    &mut error_count,
                 );
             }
             Ok(_) => {
-                had_errors = true;
+                error_count += 1;
                 eprintln!(
                     "  {}",
                     msg().err_input_access.replacen("{}", raw, 1)
                 );
             }
             Err(err) => {
-                had_errors = true;
+                error_count += 1;
                 eprintln!(
                     "  {} — {}",
                     msg().err_input_access.replacen("{}", raw, 1),
@@ -1806,7 +1813,7 @@ fn collect_input_files(paths: &[String]) -> CollectedInputs {
         entries: result,
         supplied_count: paths.len(),
         any_dir_supplied,
-        had_errors,
+        error_count,
     }
 }
 
@@ -2502,7 +2509,7 @@ fn make_progress_bar(total: usize, is_cut: bool) -> Option<ProgressBar> {
     Some(pb)
 }
 
-fn process_all(entries: Vec<InputEntry>, config: &Config) {
+fn process_all(entries: Vec<InputEntry>, config: &Config, mut input_errors: usize) {
     #[cfg(all(feature = "bg", target_os = "windows"))]
     if config.cut {
         if let Err(err) = cut::init_ort() {
@@ -2549,6 +2556,7 @@ fn process_all(entries: Vec<InputEntry>, config: &Config) {
         process_files_with_shared(
             &pool.entries,
             config,
+            std::mem::take(&mut input_errors),
             &mut shared_used_paths,
             &mut shared_used_out_dirs,
         );
@@ -2869,6 +2877,7 @@ fn plan_multi_pool_tasks(
 fn process_files_with_shared(
     entries: &[InputEntry],
     config: &Config,
+    input_errors: usize,
     shared_used_paths: &mut HashSet<String>,
     shared_used_out_dirs: &mut HashSet<String>,
 ) {
@@ -3061,7 +3070,7 @@ fn process_files_with_shared(
 
     let in_total = stat_in.load(Ordering::Relaxed);
     let out_total = stat_out.load(Ordering::Relaxed);
-    let mut errors = 0usize;
+    let mut errors = input_errors;
 
     for (_, (input, result, _)) in &results {
         let fl = input.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -5197,6 +5206,23 @@ fn encode_need_for(w: u32, h: u32, format: ImageFormat) -> u64 {
     target_raster.saturating_mul(out_mult).saturating_add(out_oh * 1024 * 1024)
 }
 
+fn output_encode_need(img: &image::DynamicImage, format: ImageFormat) -> u64 {
+    let (w, h) = (img.width(), img.height());
+    let base = encode_need_for(w, h, format);
+    if format != ImageFormat::Ico {
+        return base;
+    }
+    let (tw, th) = contain_fit_dims(w, h, 256, 256);
+    // Source remains borrowed while writing the small layers. The first
+    // resize is a separate peak and includes the source already.
+    let storage = (img.as_bytes().len() as u64).saturating_add(16 * 1024 * 1024);
+    if w.max(h) <= 256 {
+        return storage;
+    }
+    let color = img.color();
+    storage.max(trim::resize_peak_bytes(w, h, tw, th, color.bytes_per_pixel().into(), color.has_alpha()))
+}
+
 fn probe_resize_pixel_info(raw: &[u8], is_svg: bool, config: &Config) -> (u64, u64, bool) {
     if is_svg {
         return (4, 4, true);
@@ -6000,7 +6026,7 @@ fn run_pipeline(
         decode_secs,
         &mut stage_budget,
     )?;
-    let encode_need = encode_need_for(decoded.img.width(), decoded.img.height(), config.format);
+    let encode_need = output_encode_need(&decoded.img, config.format);
     let full_encode = encode_need.saturating_add(raw.len() as u64);
     adjust_permit_for_encode(&mut permit, full_encode, held.map_or(0, |p| p.need), None)?;
     decoded.permit = Some(permit);
@@ -6191,7 +6217,7 @@ fn run_pipeline_owned_with_evict(
         decode_secs,
         &mut stage_budget,
     )?;
-    let encode_need = encode_need_for(decoded.img.width(), decoded.img.height(), config.format);
+    let encode_need = output_encode_need(&decoded.img, config.format);
     adjust_permit_for_encode(&mut permit, encode_need, 0, evictor)?;
     decoded.permit = Some(permit);
     Ok((decoded, upscale))
@@ -6345,25 +6371,20 @@ fn process_image(
         .map(|s| svg_render_dims((s.width, s.height), config));
 
     let auto_named = !config.allows_explicit_replace();
-    if !config.sharpen && !config.scan && !config.crop && !config.cut && config.trim.is_none() && matches!(config.format, ImageFormat::Pdf) {
-        if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
-            if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
-                apply_vector_bg(&mut vp, config);
-                ensure_dir(&out_path)?;
-                let mut page = crate::pdf::PdfPage::Vector(vp);
-                page.apply_print_page(config);
-                let bytes = crate::pdf::page_pdf(page)?;
-                let published = if auto_named {
-                    atomic_write_no_replace(&out_path, &bytes)?
-                } else {
-                    atomic_write(&out_path, &bytes)?;
-                    out_path
-                };
-                if config.profile {
-                    eprintln!("  ⏱ vector-pdf {:.2} s", t_total.elapsed().as_secs_f64());
-                }
-                return Ok((published, None));
+    if config.format == ImageFormat::Pdf {
+        if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
+            ensure_dir(&out_path)?;
+            let bytes = crate::pdf::page_pdf(page)?;
+            let published = if auto_named {
+                atomic_write_no_replace(&out_path, &bytes)?
+            } else {
+                atomic_write(&out_path, &bytes)?;
+                out_path
+            };
+            if config.profile {
+                eprintln!("  ⏱ vector-pdf {:.2} s", t_total.elapsed().as_secs_f64());
             }
+            return Ok((published, None));
         }
     }
 
@@ -6760,6 +6781,14 @@ fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
     ((rw, rh), false)
 }
 
+// Both ICO and slideshow output require premultiplied filtering. Borrow the
+// source so a large original isn't cloned for the first icon downsample.
+fn resize_for_canvas(img: &image::DynamicImage, w: u32, h: u32) -> Result<image::DynamicImage> {
+    let mut dst = image::DynamicImage::new(w, h, img.color());
+    Resizer::new().resize(img, &mut dst, &ResizeOptions::new().use_alpha(true))?;
+    Ok(dst)
+}
+
 fn resize_dynamic(
     img: image::DynamicImage,
     w: u32,
@@ -7013,6 +7042,22 @@ fn apply_vector_bg(page: &mut crate::svg_pdf::VectorPage, config: &Config) {
     page.content = prefixed;
 }
 
+fn vector_pdf_page(
+    svg: Option<&crate::decode::ParsedSvg>,
+    render: Option<((u32, u32), bool)>,
+    config: &Config,
+) -> Option<crate::pdf::PdfPage> {
+    if config.sharpen || config.scan || config.crop || config.cut || config.trim.is_some() {
+        return None;
+    }
+    let ((w, h), true) = render? else { return None };
+    let mut vector = crate::svg_pdf::build_vector_page(&svg?.tree, w, h, config.grayscale)?;
+    apply_vector_bg(&mut vector, config);
+    let mut page = crate::pdf::PdfPage::Vector(vector);
+    page.apply_print_page(config);
+    Some(page)
+}
+
 fn process_bytes(raw: &[u8], config: &Config, held: Option<&MemPermit<'_>>) -> Result<Vec<u8>> {
     let svg = if looks_like_svg(raw) {
         Some(parse_svg(raw, None)?)
@@ -7021,6 +7066,11 @@ fn process_bytes(raw: &[u8], config: &Config, held: Option<&MemPermit<'_>>) -> R
         .as_ref()
         .map(|s| svg_render_dims((s.width, s.height), config));
 
+    if config.format == ImageFormat::Pdf {
+        if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
+            return crate::pdf::page_pdf(page);
+        }
+    }
     let (decoded, _) = run_pipeline(raw, config, None, svg.as_ref(), svg_render, held)?;
     let exif = if config.keep_exif { decoded.exif.as_deref() } else { None };
     encode_to_vec(&decoded.img, config, decoded.icc.as_deref(), exif)
@@ -8140,15 +8190,8 @@ fn process_one_to_pdf_path_with_cache(
         .as_ref()
         .map(|s| svg_render_dims((s.width, s.height), config));
 
-    if !config.sharpen && !config.scan && !config.crop && !config.cut && config.trim.is_none() {
-        if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
-            if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
-                apply_vector_bg(&mut vp, config);
-                let mut page = crate::pdf::PdfPage::Vector(vp);
-                page.apply_print_page(config);
-                return Ok((page, None));
-            }
-        }
+    if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
+        return Ok((page, None));
     }
 
     let (mut decoded, upscale) = run_pipeline_owned_with_evict(
@@ -12629,7 +12672,7 @@ mod max_tests {
             &jpeg[pos..]
         }
 
-        // Encode a baseline SOF0 JPEG (mozjpeg emits progressive SOF2 by default).
+        // Encode a baseline SOF0 JPEG (the JPEG encoder emits progressive SOF2 by default).
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(32, 24, |x, y| {
             image::Rgb([(x * 7) as u8, (y * 9) as u8, 128])
         }));
@@ -14347,7 +14390,7 @@ mod sprint_b_tests {
             ],
             supplied_count: 2,
             any_dir_supplied: false,
-            had_errors: false,
+            error_count: 0,
         };
         let mut cfg = config_default();
         cfg.merge = true;
@@ -14367,7 +14410,7 @@ mod sprint_b_tests {
             }],
             supplied_count: 1,
             any_dir_supplied: false,
-            had_errors: false,
+            error_count: 0,
         };
         let mut c1 = config_default();
         c1.output = Some(existing_dir.to_string_lossy().into_owned());
@@ -14404,7 +14447,7 @@ mod sprint_b_tests {
             }],
             supplied_count: 1,
             any_dir_supplied: true,
-            had_errors: false,
+            error_count: 0,
         };
         let mut cd = config_default();
         cd.output = Some(dir.path().join("new_dir_single").to_string_lossy().into_owned());
@@ -14420,7 +14463,7 @@ mod sprint_b_tests {
             }],
             supplied_count: 2,
             any_dir_supplied: false,
-            had_errors: true,
+            error_count: 1,
         };
         let mut c2 = config_default();
         c2.output = Some(dir.path().join("new_dir_two").to_string_lossy().into_owned());
@@ -15153,7 +15196,7 @@ mod sprint_b_tests {
         fs::write(sub.join("notes.txt"), b"ignore me").unwrap();
 
         let ok = collect_input_files(&[sub.to_string_lossy().into_owned()]);
-        assert!(!ok.had_errors, "unsupported files inside dir must not flag errors");
+        assert!(ok.error_count == 0, "unsupported files inside dir must not flag errors");
         assert!(ok.any_dir_supplied);
         assert_eq!(ok.entries.len(), 1);
 
@@ -15161,7 +15204,7 @@ mod sprint_b_tests {
             sub.join("good.png").to_string_lossy().into_owned(),
             dir.path().join("does_not_exist.jpg").to_string_lossy().into_owned(),
         ]);
-        assert!(mixed.had_errors, "missing explicit path must set had_errors");
+        assert!(mixed.error_count == 1, "missing explicit path must set had_errors");
         assert_eq!(mixed.supplied_count, 2);
         assert_eq!(mixed.entries.len(), 1);
     }
@@ -15188,7 +15231,7 @@ mod sprint_b_tests {
                 }
             });
         let mut entries = Vec::new();
-        let mut had_errors = false;
+        let mut errors = 0;
         collect_jwalk_entries(
             &root,
             &root,
@@ -15196,10 +15239,10 @@ mod sprint_b_tests {
             walk,
             SUPPORTED_INPUT_EXTS,
             &mut entries,
-            &mut had_errors,
+            &mut errors,
         );
         assert!(
-            had_errors,
+            errors == 1,
             "jwalk Ok(entry) with read_children_error must set had_errors"
         );
         assert_eq!(entries.len(), 1, "valid sibling image must still be collected");
@@ -15208,7 +15251,7 @@ mod sprint_b_tests {
         // 2. Trigger jwalk's Err(err) channel deterministically.
         let missing_root = dir.path().join("missing_walk_root");
         let mut err_entries = Vec::new();
-        let mut had_walk_err = false;
+        let mut had_walk_err = 0;
         collect_jwalk_entries(
             &missing_root,
             &missing_root,
@@ -15218,7 +15261,7 @@ mod sprint_b_tests {
             &mut err_entries,
             &mut had_walk_err,
         );
-        assert!(had_walk_err, "jwalk Err item must set had_errors");
+        assert!(had_walk_err == 1, "jwalk Err item must set had_errors");
         assert!(err_entries.is_empty());
     }
 

@@ -352,3 +352,116 @@ fn animation_uses_the_same_banner_and_defaults_to_numbered_jpegs() {
     assert!(resized.contains("Keep animation") && !resized.contains("Quality:"));
     assert_eq!(read(&s.0.join("album_animated.gif")).len(), 3);
 }
+
+#[test]
+fn missing_or_broken_inputs_cannot_authorize_replacement_or_abort_other_clips() {
+    let s = Sandbox::new();
+    s.run(&["photos", "--animate", "--output", "one.gif"], true);
+    let gif = fs::read(s.0.join("one.gif")).unwrap();
+    let target = s.0.join("previous.gif");
+    fs::write(&target, b"preserve").unwrap();
+    for args in [
+        vec!["one.gif", "missing.gif", "--format", "gif", "--output", "previous.gif"],
+        vec!["one.gif", "--format", "gif", "--output", "previous.gif/"],
+    ] {
+        let log = s.run(&args, false);
+        assert!(!log.contains("[3/3]"));
+        assert_eq!(fs::read(&target).unwrap(), b"preserve");
+    }
+    fs::write(s.0.join("bad.gif"), &gif[..16]).unwrap();
+    let log = s.run(&["one.gif", "bad.gif", "missing.gif", "--format", "gif", "--output", "out"], false);
+    assert!(log.contains("MAYDAY! 2 file(s)"), "{log}");
+    assert_eq!(read(&s.0.join("out/one_animated.gif")).len(), 3);
+    s.run(&["photos", "bad.gif", "--animate", "--output", "previous.gif"], false);
+    assert_eq!(fs::read(&target).unwrap(), b"preserve");
+    s.run(&["one.gif", "--format", "gif", "--output", "previous.gif"], true);
+    assert_eq!(read(&target).len(), 3);
+    assert_eq!(fs::read(s.0.join("one.gif")).unwrap(), gif);
+}
+
+#[test]
+fn nocut_overrides_renamed_cut_for_animation() {
+    let s = Sandbox::new();
+    s.run(&["photos", "--animate", "--output", "clip.gif"], true);
+    let exe = s.0.join("SeaMaestro_cut_nopause.exe");
+    fs::hard_link(env!("CARGO_BIN_EXE_SeaMaestro"), &exe)
+        .or_else(|_| fs::copy(env!("CARGO_BIN_EXE_SeaMaestro"), &exe).map(|_| ()))
+        .unwrap();
+    let out = Command::new(exe).current_dir(&s.0).args(["--nocut", "clip.gif"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(s.0.join("clip_frames/000003.jpg").exists());
+    assert!(!s.0.join("clip_animated.gif").exists());
+}
+
+#[test]
+fn resize_ignores_hidden_rgb_in_slides_and_icons() {
+    let s = Sandbox::new();
+    RgbaImage::new(41, 23).save(s.0.join("canvas.png")).unwrap();
+    for (name, hidden) in [("a", 0), ("b", 255)] {
+        let pic = RgbaImage::from_fn(301, 301, |x, y| {
+            if (60..240).contains(&x) && (60..240).contains(&y) {
+                Rgba([200, 200, 200, 255])
+            } else {
+                Rgba([0, hidden, 0, 0])
+            }
+        });
+        pic.save(s.0.join(format!("{name}.png"))).unwrap();
+        s.run(&[&format!("{name}.png"), "--format", "ico", "--output", &format!("{name}.ico")], true);
+    }
+    s.run(&["canvas.png", "a.png", "b.png", "--animate", "--format", "apng", "--output", "show.png"], true);
+    let frames = read(&s.0.join("show.png"));
+    assert_eq!(frames[1].buffer(), frames[2].buffer());
+    let icon = |name| ico::IconDir::read(fs::File::open(s.0.join(name)).unwrap()).unwrap();
+    let (a, b) = (icon("a.ico"), icon("b.ico"));
+    for (left, right) in a.entries().iter().zip(b.entries()) {
+        assert_eq!(left.decode().unwrap().rgba_data(), right.decode().unwrap().rgba_data());
+    }
+}
+
+#[test]
+fn late_apng_failure_is_atomic_and_does_not_cancel_the_next_clip() {
+    let s = Sandbox::new();
+    s.run(&["photos", "--format", "apng", "--output", "a.png"], true);
+    let bytes = fs::read(s.0.join("a.png")).unwrap();
+    let data = bytes.windows(4).position(|w| w == b"fdAT").unwrap();
+    fs::write(s.0.join("bad.png"), &bytes[..data + 9]).unwrap();
+    fs::write(s.0.join("b.png"), bytes).unwrap();
+    let log = s.run(&["a.png", "bad.png", "b.png", "--format", "apng", "--output", "batch"], false);
+    assert!(log.contains("MAYDAY! 1 file(s)"), "{log}");
+    let out = s.0.join("batch");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    for clip in ["a_animated.png", "b_animated.png"] {
+        assert_eq!(read(&out.join(clip)).len(), 3);
+    }
+    fs::write(s.0.join("previous.png"), b"keep").unwrap();
+    s.run(&["bad.png", "--format", "apng", "--output", "previous.png"], false);
+    assert_eq!(fs::read(s.0.join("previous.png")).unwrap(), b"keep");
+}
+
+#[test]
+fn slideshow_and_icon_respect_the_resize_budget_before_replacement() {
+    let s = Sandbox::new();
+    for (name, side) in [("large", 3700), ("small", 64), ("art", 5800)] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}"><circle cx="23" cy="23" r="20" fill="red" fill-opacity="0.6"/></svg>"#);
+        fs::write(s.0.join(format!("{name}.svg")), svg).unwrap();
+    }
+    // A 256 MiB budget fits decoding but neither the 261 MiB writer/canvas
+    // estimate nor the 262 MiB RGBA downsample including premultiplication.
+    for (args, file) in [
+        (vec!["large.svg", "small.svg", "--animate", "--format", "apng"], "show.png"),
+        (vec!["art.svg", "--format", "ico"], "icon.ico"),
+    ] {
+        let target = s.0.join(file);
+        fs::write(&target, b"keep").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_SeaMaestro"))
+            .current_dir(&s.0)
+            .env("SEAMAESTRO_RAM_MB", "400")
+            .args(args)
+            .args(["--output", file, "--nopause", "--lang", "en"])
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("256 MB"), "{log}");
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+    }
+}

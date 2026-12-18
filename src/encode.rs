@@ -37,7 +37,6 @@ fn png_embed_exif(png: Vec<u8>, exif: &[u8]) -> Vec<u8> {
 }
 
 
-use image::imageops::FilterType;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -294,7 +293,7 @@ fn encode_jpeg_to_vec(
             owned = img.to_rgb8();
             &owned
         };
-        (rgb.as_raw(), 3, icc)
+        (rgb.as_raw(), 3, rgb_compatible_icc(icc))
     };
     let (w, h) = (img.width(), img.height());
     anyhow::ensure!((1..=65535).contains(&w) && (1..=65535).contains(&h), "invalid JPEG dimensions");
@@ -346,7 +345,8 @@ fn encode_webp_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, ic
         webp_encode(webp::Encoder::from_rgb(&rgb, w, h), q, lossless)?
     };
     let bytes = data.to_vec();
-    let has_icc = icc.is_some_and(|p| !p.is_empty());
+    let icc = rgb_compatible_icc(icc);
+    let has_icc = icc.is_some();
     let has_exif = exif.is_some_and(|e| !e.is_empty());
     if has_icc || has_exif {
         webp_embed_metadata(bytes, icc, exif, w, h)
@@ -466,7 +466,7 @@ fn encode_avif_raw(
         (*image.0).transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB as u16;
         (*image.0).matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601 as u16;
 
-        if let Some(profile) = icc.filter(|p| !p.is_empty()) {
+        if let Some(profile) = rgb_compatible_icc(icc) {
             let res = avifImageSetProfileICC(image.0, profile.as_ptr(), profile.len());
             if res != avifResult_AVIF_RESULT_OK {
                 anyhow::bail!("{}", msg().err_avif.replacen("{}", &format!("avifImageSetProfileICC: {}", res), 1));
@@ -527,7 +527,7 @@ fn encode_png_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, exif: Option
     ) {
         gray_compatible_icc(icc)
     } else {
-        icc
+        rgb_compatible_icc(icc)
     };
     if let Some(profile) = icc {
         if !profile.is_empty() {
@@ -551,19 +551,30 @@ fn encode_ico_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
     use image::codecs::ico::{IcoEncoder, IcoFrame};
     let side = img.width().max(img.height()).clamp(1, 256);
     // Downsample a large source once. Preserve the aspect ratio on a transparent square.
+    let (w, h) = crate::contain_fit_dims(img.width(), img.height(), side, side);
+    let fitted = if (w, h) == (img.width(), img.height()) {
+        img.to_rgba8()
+    } else {
+        // The pipeline grew the source permit via output_encode_need.
+        let color = img.color();
+        crate::check_resize_target(img.width(), img.height(), w, h,
+            color.bytes_per_pixel().into(), color.has_alpha(), &mut None)?;
+        crate::resize_for_canvas(img, w, h)?.into_rgba8()
+    };
     let mut square = image::RgbaImage::new(side, side);
-    let fitted = img.resize(side, side, FilterType::Lanczos3).into_rgba8();
     let x = i64::from((side - fitted.width()) / 2);
     let y = i64::from((side - fitted.height()) / 2);
     image::imageops::replace(&mut square, &fitted, x, y);
+    drop(fitted);
+    let square = image::DynamicImage::ImageRgba8(square);
     let mut frames = Vec::new();
     for size in ICO_SIZES.iter().copied().take_while(|&s| s < side).chain([side]) {
         let smaller;
         let pixels = if size == side {
-            &square
+            square.as_bytes()
         } else {
-            smaller = image::imageops::resize(&square, size, size, FilterType::Lanczos3);
-            &smaller
+            smaller = crate::resize_for_canvas(&square, size, size)?;
+            smaller.as_bytes()
         };
         // Even opaque PNG entries must be RGBA32 for strict Windows ICO readers.
         frames.push(IcoFrame::as_png(pixels, size, size, image::ExtendedColorType::Rgba8)
@@ -777,7 +788,7 @@ fn encode_jxl_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, icc
         return encode_jxl_raw(gray.as_raw(), gray.width(), gray.height(), 1, quality, lossless, gray_compatible_icc(icc), exif);
     }
     if let Some(rgb) = img.as_rgb8() {
-        return encode_jxl_raw(rgb.as_raw(), rgb.width(), rgb.height(), 3, quality, lossless, icc, exif);
+        return encode_jxl_raw(rgb.as_raw(), rgb.width(), rgb.height(), 3, quality, lossless, rgb_compatible_icc(icc), exif);
     }
     let owned;
     let rgba_img: &image::RgbaImage = if let Some(rgba) = img.as_rgba8() {
@@ -786,7 +797,7 @@ fn encode_jxl_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, icc
         owned = img.to_rgba8();
         &owned
     };
-    encode_jxl_raw(rgba_img.as_raw(), rgba_img.width(), rgba_img.height(), 4, quality, lossless, icc, exif)
+    encode_jxl_raw(rgba_img.as_raw(), rgba_img.width(), rgba_img.height(), 4, quality, lossless, rgb_compatible_icc(icc), exif)
 }
 
 pub(crate) fn encode_pdf_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
@@ -1162,13 +1173,25 @@ mod dpi_tests {
     }
 
     #[test]
-    fn gray_icc_is_dropped_when_converting_luma_alpha_to_rgba() {
-        let mut gray = vec![0u8; 128];
-        gray[16..20].copy_from_slice(b"GRAY");
-        assert!(super::rgb_compatible_icc(Some(&gray)).is_none());
-        let mut rgb = vec![0u8; 128];
-        rgb[16..20].copy_from_slice(b"RGB ");
-        assert!(super::rgb_compatible_icc(Some(&rgb)).is_some());
+    fn color_encoders_discard_incompatible_gray_profiles() {
+        use crate::ImageFormat::*;
+        use image::DynamicImage;
+        let mut c = config_default();
+        c.format = Jxl;
+        let gray = DynamicImage::new_luma8(16, 16);
+        let seed = super::encode_to_vec(&gray, &c, None, None).unwrap();
+        let (_, profile, _) = crate::decode::JxlPrepared::prepare(&seed).unwrap().decode(false).unwrap();
+        let profile = profile.unwrap();
+        assert_eq!(&profile[16..20], b"GRAY");
+        for img in [sample_rgb(), DynamicImage::new_rgba8(16, 16), DynamicImage::new_luma_a8(16, 16)] {
+            for format in [Jxl, Png, Tiff, Jpeg, WebP, Avif] {
+                c.format = format;
+                let tagged = super::encode_to_vec(&img, &c, Some(&profile), None).unwrap();
+                let plain = super::encode_to_vec(&img, &c, None, None).unwrap();
+                let keep = format == Png && img.as_luma_alpha8().is_some();
+                assert_eq!(tagged != plain, keep, "{format:?} {:?}", img.color());
+            }
+        }
     }
 
     #[test]
