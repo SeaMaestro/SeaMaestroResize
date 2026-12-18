@@ -231,5 +231,21 @@ pub(crate) fn print_help_table() {
         eprintln!("  ╠{}╣", mid);
         print_rows(m.help_table, W);
     }
+    let lang = *crate::LANG.read().unwrap();
+    let rows = crate::animation::help(lang);
+    eprintln!("  ╠{}╣", mid);
+    print_rows(&[
+        HelpRow::Title(crate::animation::label(lang)),
+        HelpRow::Pair("gif / apng", rows[4]),
+        HelpRow::Pair("png / jpg / webp", rows[5]),
+        HelpRow::Pair("animate / --animate", rows[0]),
+        HelpRow::Pair("delay500 / --delay 500", rows[1]),
+        HelpRow::Pair("loop0 / --loop 0", rows[2]),
+        HelpRow::Pair("frames / --frames", rows[3]),
+        HelpRow::Text("SeaMaestro_gif.exe   SeaMaestro_png.exe   SeaMaestro_animate_webp.exe"),
+    ], W);
+    if cfg!(feature = "bg") {
+        print_rows(&[HelpRow::Pair("cut / --cut", rows[6])], W);
+    }
     eprintln!("  ╚{}╝", top);
 }

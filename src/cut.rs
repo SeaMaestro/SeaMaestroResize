@@ -1698,9 +1698,11 @@ fn ort_logger() -> ort::logging::LoggerFunction {
     )
 }
 
-fn init_from(path: &Path) -> Result<()> {
-    crate::ort_runtime::prepare(path)?;
-    ort::init_from(path)
+fn init_from(path: &Path, bundled: bool) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    let _module = crate::ort_runtime::prepare(&path, bundled)
+        .with_context(|| crate::msg().err_cut_load.replacen("{}", &path.display().to_string(), 1))?;
+    ort::init_from(&path)
         .map_err(|err| {
             anyhow::anyhow!(
                 "{}: {err}",
@@ -1714,15 +1716,15 @@ fn init_from(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn init_ort() -> Result<()> {
+pub(crate) fn init_ort() -> Result<()> {
     let mut failures: Vec<String> = Vec::new();
     if let Some(path) = env_runtime() {
-        match init_from(&path) {
+        match init_from(&path, false) {
             Ok(()) => return Ok(()),
             Err(err) => failures.push(format!("ONNXRUNTIME_DLL: {err:#}")),
         }
     }
-    match crate::ort_runtime::ensure_runtime().and_then(|path| init_from(&path)) {
+    match crate::ort_runtime::ensure_runtime().and_then(|path| init_from(&path, true)) {
         Ok(()) => return Ok(()),
         Err(err) => failures.push(format!("unpacked runtime: {err:#}")),
     }
@@ -1736,7 +1738,7 @@ fn init_ort() -> Result<()> {
                 eprintln!("{}", crate::msg().note_directml_missing);
             }
         }
-        match init_from(&path) {
+        match init_from(&path, false) {
             Ok(()) => return Ok(()),
             Err(err) => failures.push(format!("{}: {err:#}", path.display())),
         }
@@ -1842,7 +1844,6 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
             }
         };
         if guard.is_none() {
-            init_ort()?;
             let mut ep = config.ep;
             if ep == EP_AUTO && crate::usable_ram() < CUT_MIN_FREE_RAM {
                 note(config, crate::msg().note_cut_low_ram);

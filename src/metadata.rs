@@ -91,46 +91,31 @@ pub(crate) fn webp_embed_metadata(webp: Vec<u8>, icc: Option<&[u8]>, exif: Optio
     Ok(out)
 }
 
-pub(crate) fn encode_tiff(
+pub(crate) fn encode_tiff<C: tiff::encoder::colortype::ColorType>(
     width: u32,
     height: u32,
-    pixels: &[u8],
-    channels: u8,
+    pixels: &[C::Inner],
     icc: Option<&[u8]>,
     dpi: Option<u32>,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>>
+where
+    [C::Inner]: tiff::encoder::TiffValue,
+{
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut encoder = tiff::encoder::TiffEncoder::new(&mut buf)?.with_compression(
             tiff::encoder::Compression::Deflate(tiff::encoder::DeflateLevel::Balanced),
         );
-        match channels {
-            1 => {
-                let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(width, height)?;
-                if let Some(profile) = icc.filter(|p| !p.is_empty()) {
-                    image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
-                }
-                write_tiff_dpi(image.encoder(), dpi)?;
-                image.write_data(pixels)?;
-            }
-            3 => {
-                let mut image = encoder.new_image::<tiff::encoder::colortype::RGB8>(width, height)?;
-                if let Some(profile) = icc.filter(|p| !p.is_empty()) {
-                    image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
-                }
-                write_tiff_dpi(image.encoder(), dpi)?;
-                image.write_data(pixels)?;
-            }
-            4 => {
-                let mut image = encoder.new_image::<tiff::encoder::colortype::RGBA8>(width, height)?;
-                if let Some(profile) = icc.filter(|p| !p.is_empty()) {
-                    image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
-                }
-                write_tiff_dpi(image.encoder(), dpi)?;
-                image.write_data(pixels)?;
-            }
-            _ => return Err(anyhow::anyhow!("unsupported TIFF channel count: {}", channels)),
+        let mut image = encoder.new_image::<C>(width, height)?;
+        if let Some(profile) = icc.filter(|p| !p.is_empty()) {
+            image.encoder().write_tag(tiff::tags::Tag::IccProfile, profile)?;
         }
+        if C::BITS_PER_SAMPLE.len() == 4 {
+            let alpha = [tiff::tags::ExtraSamples::UnassociatedAlpha];
+            image.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &alpha[..])?;
+        }
+        write_tiff_dpi(image.encoder(), dpi)?;
+        image.write_data(pixels)?;
     }
     Ok(buf.into_inner())
 }

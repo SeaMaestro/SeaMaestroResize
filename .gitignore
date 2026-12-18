@@ -13,6 +13,7 @@ vcpkg_installed/
 !/vendor/libavif-sys/
 !/vendor/libjxl-sys/
 !/vendor/jpegli/
+!/vendor/libraw/
 /releases/
 /.cargo/config.toml
 vector_tests/

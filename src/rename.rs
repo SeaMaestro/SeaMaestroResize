@@ -18,6 +18,23 @@ pub(crate) fn ignored_tokens() -> Vec<String> {
 
 pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
     let t = token.to_lowercase();
+    if let Some(value) = t.strip_prefix("delay") {
+        if let Ok(ms @ 1..=655350) = value.parse::<u32>() {
+            config.motion.delay = Some(ms);
+            return true;
+        }
+        return false;
+    }
+    if let Some(value) = t.strip_prefix("loop") {
+        if let Ok(n) = value.parse::<u16>() {
+            config.motion.plays = Some(n);
+            return true;
+        }
+        return false;
+    }
+    if matches!(t.as_str(), "hard" | "soft" | "tile" | "norefine" | "plain" | "epauto" | "epcpu" | "epdml") {
+        config.motion.cut_options = true;
+    }
 
     if let Some(cap) = get_q_re().captures(&t) {
         let m = cap.get(0).unwrap();
@@ -144,6 +161,7 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
         if let Ok(n) = rest.parse::<usize>() {
             if n > 0 {
                 config.threads = n;
+                config.motion.cut_options = true;
                 return true;
             }
         }
@@ -153,6 +171,7 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
         if let Ok(d) = rest.parse::<u32>() {
             if (1..=10000).contains(&d) {
                 config.dpi = d;
+                config.motion.dpi = true;
                 return true;
             }
         }
@@ -192,6 +211,8 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
     }
 
     if let Some(fmt) = ImageFormat::from_str(&t) {
+        config.motion.named = true;
+        config.motion.apng = t == "apng";
         config.format = fmt;
         return true;
     }
@@ -229,11 +250,20 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
             config.crop = true;
             return true;
         }
+        "animate" => {
+            config.motion.animate = true;
+            return true;
+        }
+        "frames" => {
+            config.motion.frames = true;
+            return true;
+        }
         "merge" => {
             config.merge = true;
             return true;
         }
         "cut" | "cutout" => {
+            config.motion.explicit_cut = true;
             config.cut = true;
             return true;
         }
@@ -270,6 +300,7 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
             return true;
         }
         "nocut" => {
+            config.motion.explicit_cut = false;
             config.cut = false;
             return true;
         }
@@ -286,11 +317,12 @@ impl Config {
         let tokens = stem_tokens(stem);
 
         let mut ignored: Vec<String> = Vec::new();
-        for token in &tokens {
-            if try_apply_single(&mut config, token) {
-                continue;
-            }
-            if decompose_and_apply(&mut config, token) {
+        for (i, token) in tokens.iter().enumerate() {
+            if apply_token(&mut config, token)? {
+                // The Cut edition name alone must never trigger inference on an animation.
+                if i == 0 && stem.to_ascii_lowercase().starts_with("seamaestrocut") && !token.starts_with("cutout") && !token[3..].contains("cut") {
+                    config.motion.explicit_cut = false;
+                }
                 continue;
             }
             ignored.push(token.clone());
@@ -354,11 +386,9 @@ fn stem_tokens(stem: &str) -> Vec<String> {
 }
 
 pub(crate) fn apply_cut_format_default(config: &mut Config) {
-    let stem = env::current_exe()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .unwrap_or_default();
-    cut_format_default(config, names_format(&stem_tokens(&stem)));
+    // Use the accepted parse, including the CLI override. Never re-interpret
+    // a prefix of a rejected token as a format.
+    cut_format_default(config, config.motion.named);
 }
 
 pub(crate) fn lang_from_glued_stem(stem: &str) -> Option<Lang> {
@@ -385,29 +415,6 @@ fn cut_format_default(config: &mut Config, format_named: bool) {
     if config.cut && !format_named {
         config.format = ImageFormat::Png;
     }
-}
-
-fn names_format(tokens: &[String]) -> bool {
-    let mut scratch = crate::config_default();
-    for token in tokens {
-        let mut single = scratch.clone();
-        if try_apply_single(&mut single, token) {
-            if ImageFormat::from_str(&token.to_lowercase()).is_some() {
-                return true;
-            }
-            scratch = single;
-            continue;
-        }
-        let mut branch = scratch.clone();
-        let mut saw_format = false;
-        if apply_parts_with_format(&mut branch, token, &mut saw_format) {
-            if saw_format {
-                return true;
-            }
-            scratch = branch;
-        }
-    }
-    false
 }
 
 pub(crate) const MIN_PRINT_CM: f64 = 0.1;
@@ -443,33 +450,60 @@ pub(crate) fn parse_mm_to_cm(num: &str) -> Option<f64> {
     (MIN_PRINT_MM..=MAX_PRINT_MM).contains(&mm).then_some(mm / 10.0)
 }
 
-pub(crate) fn decompose_and_apply(config: &mut Config, token: &str) -> bool {
-    let mut scratch = config.clone();
-    if !apply_parts(&mut scratch, token) {
-        return false;
+fn apply_token(config: &mut Config, token: &str) -> Result<bool> {
+    if try_apply_single(config, token) {
+        return Ok(true);
     }
-    *config = scratch;
-    true
-}
-
-fn apply_parts(config: &mut Config, token: &str) -> bool {
-    let mut saw_format = false;
-    apply_parts_with_format(config, token, &mut saw_format)
-}
-
-fn apply_parts_with_format(config: &mut Config, token: &str, saw_format: &mut bool) -> bool {
-    if token.is_empty() {
-        return false;
-    }
+    let mut invalid_timing = false;
     let mut failed = HashSet::new();
-    apply_parts_rec(config, token, &mut failed, saw_format)
+    if !token.is_empty() && apply_parts_rec(config, token, &mut failed, &mut invalid_timing) {
+        return Ok(true);
+    }
+    if invalid_timing {
+        return Err(crate::animation::conflict(
+            config,
+            &format!("{token} · delay 1–655350 ms (GIF 10, 20, …) / loop 0–65535"),
+        ));
+    }
+    Ok(false)
+}
+
+// Prefer the longest match but only accept a complete parse. A shorter
+// spelling can leave a valid suffix (100 + png, en + gif, ru + sharp).
+fn match_candidates(s: &str) -> Vec<(&str, &str)> {
+    if let Some(matches) = max_match_candidates(s).or_else(|| trim_match_candidates(s)) {
+        return matches;
+    }
+    let Some((first, rest)) = try_match_at_start(s) else {
+        return Vec::new();
+    };
+    // Never cut a numeric argument in two to make an invalid value fit.
+    if first.ends_with(|c: char| c.is_ascii_digit()) && rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let mut matches = vec![(first, rest)];
+    if rest.is_empty() {
+        return matches;
+    }
+    if first.as_bytes()[0].is_ascii_digit() && first.ends_with(['p', 'P']) {
+        matches.push(s.split_at(first.len() - 1));
+    } else if first.len() == 9 && first.as_bytes()[..3].eq_ignore_ascii_case(b"bg#") {
+        matches.push(s.split_at(6));
+    } else {
+        for kw in KEYWORDS_ORDERED.iter().chain(LANG_KEYWORDS_ORDERED) {
+            if kw.len() < first.len() && first.get(..kw.len()).is_some_and(|p| p.eq_ignore_ascii_case(kw)) {
+                matches.push(s.split_at(kw.len()));
+            }
+        }
+    }
+    matches
 }
 
 fn apply_parts_rec(
     config: &mut Config,
     remaining: &str,
     failed: &mut HashSet<usize>,
-    saw_format: &mut bool,
+    invalid_timing: &mut bool,
 ) -> bool {
     if remaining.is_empty() {
         return true;
@@ -477,56 +511,22 @@ fn apply_parts_rec(
     if failed.contains(&remaining.len()) {
         return false;
     }
-    if let Some(candidates) = max_match_candidates(remaining).or_else(|| trim_match_candidates(remaining)) {
-        for (matched, rest) in candidates {
-            if rest.len() == remaining.len() {
-                continue;
-            }
-            let mut branch = config.clone();
-            let mut branch_fmt = *saw_format;
-            if try_apply_single(&mut branch, matched) {
-                if ImageFormat::from_str(&matched.to_lowercase()).is_some() {
-                    branch_fmt = true;
-                }
-                if apply_parts_rec(&mut branch, rest, failed, &mut branch_fmt) {
-                    *config = branch;
-                    *saw_format = branch_fmt;
-                    return true;
-                }
-            }
+    let timing = remaining.starts_with("delay") || remaining.starts_with("loop");
+    for (matched, rest) in match_candidates(remaining) {
+        let mut branch = config.clone();
+        if let Some(l) = Lang::from_code(matched) {
+            branch.lang = l;
+        } else if !try_apply_single(&mut branch, matched) {
+            continue;
         }
-        failed.insert(remaining.len());
-        return false;
-    }
-    let Some((matched, rest)) = try_match_at_start(remaining) else {
-        failed.insert(remaining.len());
-        return false;
-    };
-    if rest.len() == remaining.len() {
-        failed.insert(remaining.len());
-        return false;
-    }
-    if let Some(l) = Lang::from_code(matched) {
-        config.lang = l;
-        if apply_parts_rec(config, rest, failed, saw_format) {
+        if apply_parts_rec(&mut branch, rest, failed, invalid_timing) {
+            *config = branch;
             return true;
         }
-        failed.insert(remaining.len());
-        return false;
     }
-    if !try_apply_single(config, matched) {
-        failed.insert(remaining.len());
-        return false;
-    }
-    if ImageFormat::from_str(&matched.to_lowercase()).is_some() {
-        *saw_format = true;
-    }
-    if apply_parts_rec(config, rest, failed, saw_format) {
-        true
-    } else {
-        failed.insert(remaining.len());
-        false
-    }
+    *invalid_timing |= timing;
+    failed.insert(remaining.len());
+    false
 }
 
 static Q_RE: OnceLock<Regex> = OnceLock::new();
@@ -662,18 +662,19 @@ fn get_threads_re() -> &'static Regex {
 fn get_bg_re() -> &'static Regex {
     BG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^bg(?:white|black|red|green|blue|yellow|cyan|magenta|gray|grey|none|transparent|#[0-9a-f]{6})",
+            r"(?i)^bg(?:white|black|red|green|blue|yellow|cyan|magenta|gray|grey|none|transparent|#[0-9a-f]{6}|#[0-9a-f]{3})",
         )
         .unwrap()
     })
 }
 fn get_bare_re() -> &'static Regex {
-    BARE_RE.get_or_init(|| Regex::new(r"^(\d{2,4})").unwrap())
+    BARE_RE.get_or_init(|| Regex::new(r"^(\d{1,5})").unwrap())
 }
 
 pub(crate) const SOFT_ALPHA_DEFAULT: bool = true;
 
 const KEYWORDS_ORDERED: &[&str] = &[
+    "animate", "frames", "apng",
     "jpeg", "jxl", "webp", "avif", "png", "ico", "tiff", "qoi", "bmp", "gif", "jpg", "tif", "pdf", "grayscale", "gray", "grey", "mono", "bw", "lossless", "progressive", "profile", "prog", "shanty", "sharp", "scan", "crop", "trim", "exif", "merge", "cutout", "cut", "tile", "soft", "hard", "plain", "nopause", "norefine", "name", "nocut", "epcpu", "epdml", "epauto",
 ];
 
@@ -688,6 +689,12 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
         return None;
     }
 
+    for prefix in ["delay", "loop"] {
+        if let Some(value) = s.strip_prefix(prefix) {
+            let n = value.bytes().take_while(u8::is_ascii_digit).count();
+            return (n > 0).then(|| s.split_at(prefix.len() + n));
+        }
+    }
     if let Some(cap) = get_cm_re().captures(s) {
         let m = cap.get(0).unwrap();
         return Some((&s[..m.end()], &s[m.end()..]));
@@ -778,8 +785,21 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    fn names_format(tokens: &[String]) -> bool {
+        let mut c = config();
+        for token in tokens {
+            apply_token(&mut c, token).unwrap();
+        }
+        c.motion.named
+    }
+
+    fn decompose_and_apply(c: &mut Config, token: &str) -> bool {
+        apply_token(c, token).unwrap()
+    }
+
     fn config() -> Config {
         Config {
+            motion: crate::animation::Options::default(),
             lang: Lang::En,
             target_size: None,
             quality: 85,
@@ -839,6 +859,56 @@ mod tests {
         let mut c = config();
         assert!(decompose_and_apply(&mut c, "DE1920jpgq85"));
         assert!(matches!(c.lang, Lang::De));
+    }
+
+    #[test]
+    fn animation_presets_match_with_all_separators_and_mixed_case() {
+        for sep in ["", " ", "-", "_"] {
+            for lang in ["ru", "en", "de", "fr", "uk", "fil", "es", "el"] {
+                let stem = ["SeaMaestro", lang, "GiF", "delay500", "loop3", "w128", "bw"].join(sep);
+                let c = Config::from_stem(&stem).unwrap();
+                assert_eq!(Some(c.lang), Lang::from_code(lang), "{stem}");
+                assert!(c.motion.named && c.format == ImageFormat::Gif && c.grayscale, "{stem}");
+                assert_eq!((c.motion.delay, c.motion.plays), (Some(500), Some(3)));
+                assert!(matches!(c.target_size, Some(Size::Width(128))));
+            }
+            for (fmt, expected) in [("png", ImageFormat::Png), ("jpeg", ImageFormat::Jpeg), ("webp", ImageFormat::WebP)] {
+                let stem = ["SeaMaestroCut", "ru", "sharp", "100", fmt, "profile"].join(sep);
+                let mut c = Config::from_stem(&stem).unwrap();
+                apply_cut_format_default(&mut c);
+                assert!(c.cut && !c.motion.explicit_cut && c.sharpen && c.profile, "{stem}");
+                assert!(c.motion.named && c.format == expected, "{stem}");
+                assert_eq!(c.lang, Lang::Ru);
+                assert!(matches!(c.target_size, Some(Size::LongEdge(100))));
+            }
+        }
+        let c = Config::from_stem("SeaMaestroCut-animateWebP_losslessDelay500 Loop3-cut").unwrap();
+        assert!(c.motion.animate && c.lossless && c.motion.explicit_cut && c.format == ImageFormat::WebP);
+        assert_eq!((c.motion.delay, c.motion.plays), (Some(500), Some(3)));
+    }
+
+    #[test]
+    fn glued_presets_resolve_prefixes_without_partial_changes() {
+        let c = Config::from_stem("SeaMaestro50ppng").unwrap();
+        assert!(matches!(c.target_size, Some(Size::Percent(x)) if x == 0.5));
+        assert!(c.motion.named && c.format == ImageFormat::Png);
+        let c = Config::from_stem("SeaMaestro8profilepng").unwrap();
+        assert!(matches!(c.target_size, Some(Size::LongEdge(8))) && c.profile);
+        let c = Config::from_stem("SeaMaestroBg#abcDElay500GIF").unwrap();
+        assert_eq!(c.bg_color.as_deref(), Some("#abc"));
+        assert_eq!(c.motion.delay, Some(500));
+        assert!(c.format == ImageFormat::Gif);
+        let c = Config::from_stem("SeaMaestroBG#abcdefframesPNG").unwrap();
+        assert_eq!(c.bg_color.as_deref(), Some("#abcdef"));
+        assert!(c.motion.frames && c.format == ImageFormat::Png);
+        for bad in ["gifdelay0", "GIF-loop65536", "animatewebpdelay655351", "gifLoop", "CutapngDelay0loop2"] {
+            assert!(Config::from_stem(&format!("SeaMaestro{bad}")).is_err(), "{bad}");
+        }
+        let mut c = config();
+        for bad in ["enGIFblah", "100pngjunk", "q1001gif"] {
+            assert!(!apply_token(&mut c, bad).unwrap());
+            assert!(!c.motion.named && c.target_size.is_none() && !c.quality_explicit);
+        }
     }
 
     #[test]

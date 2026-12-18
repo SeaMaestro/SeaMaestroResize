@@ -4,6 +4,48 @@ fn exe() -> &'static str {
     env!("CARGO_BIN_EXE_SeaMaestro")
 }
 
+#[cfg(all(windows, feature = "bg"))]
+#[test]
+fn cut_cpu_fails_promptly_if_no_runtime_can_load() {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("sm_cut_load_{:016x}", fastrand::u64(..)));
+    fs::create_dir(&dir).unwrap();
+    let input = dir.join("in.png");
+    let output = dir.join("out.png");
+    let log = dir.join("error.txt");
+    fs::write(&input, include_bytes!("fixtures/8x8.png")).unwrap();
+    fs::write(&output, b"original").unwrap();
+    // Both routes must fail. A regular file cannot hold the embedded runtime.
+    let mut child = Command::new(exe())
+        .env("ONNXRUNTIME_DLL", &input)
+        .env("SEAMAESTRO_RUNTIME_DIR", &input)
+        .arg(&input)
+        .args(["--cut", "--ep", "cpu", "--lang", "en", "--no-pause", "--output"])
+        .arg(&output)
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Cut stalled while reporting an unavailable inference runtime");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let message = fs::read_to_string(log).unwrap();
+    assert_eq!(status.code(), Some(1), "{message}");
+    assert!(message.contains("cannot load the inference runtime"), "{message}");
+    assert_eq!(fs::read(output).unwrap(), b"original");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn smoke_png_to_jpeg() {
     let dir = std::env::temp_dir().join("smr_smoke");

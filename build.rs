@@ -1,7 +1,32 @@
 fn main() {
+    raw_decoder();
     jpegli_encoder();
     #[cfg(windows)]
     windows_resources();
+}
+
+// Use the pinned static source set with the same CRT as the application.
+fn raw_decoder() {
+    let root = std::path::Path::new("vendor/libraw");
+    println!("cargo:rerun-if-changed=vendor/libraw");
+    println!("cargo:rerun-if-changed=src/libraw.cpp");
+    let sources = include_str!("vendor/libraw/sources.txt");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include(root)
+        .define("LIBRAW_NODLL", None)
+        .define("LIBRAW_BUILDLIB", None)
+        .define("USE_X3FTOOLS", None)
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("/utf-8")
+        .warnings(false)
+        .files(sources.lines().map(|name| root.join(name)))
+        .file("src/libraw.cpp")
+        .compile("seamaestro_libraw");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=ws2_32");
+    }
 }
 
 #[cfg(windows)]
@@ -23,6 +48,7 @@ fn windows_resources() {
     let cut = std::env::var_os("CARGO_FEATURE_BG").is_some();
 
     if cut {
+        cut_redist();
         res.set("FileDescription", "SeaMaestro Multiformat Image Resizer + Background Cut");
         res.set("ProductName", "SeaMaestro Image Resizer + Background Cut");
         res.set("InternalName", "SeaMaestroCut");
@@ -62,6 +88,44 @@ fn windows_resources() {
     res.compile().unwrap();
 
     println!("cargo:rustc-link-lib=advapi32");
+}
+
+// Use the x64 redistributable shipped with the build tools, never DLLs from
+// System32, PATH or a download made by the application.
+#[cfg(windows)]
+fn cut_redist() {
+    use std::{env, path::PathBuf, process::Command};
+
+    println!("cargo:rerun-if-env-changed=VCToolsRedistDir");
+    let redist = env::var_os("VCToolsRedistDir").map(PathBuf::from).unwrap_or_else(|| {
+        let cl = cc::windows_registry::find("x64", "cl.exe").expect("MSVC x64 required");
+        let vc = std::path::Path::new(cl.get_program()).ancestors()
+            .find(|p| p.ends_with("VC")).expect("Run from an x64 Developer Command Prompt");
+        let version = vc.join("Auxiliary/Build/Microsoft.VCRedistVersion.default.txt");
+        println!("cargo:rerun-if-changed={}", version.display());
+        vc.join("Redist/MSVC").join(std::fs::read_to_string(version).expect("MSVC redist version").trim())
+    });
+    let dir = ["Microsoft.VC145.CRT", "Microsoft.VC143.CRT"].into_iter()
+        .map(|name| redist.join("x64").join(name))
+        .find(|p| p.is_dir()).expect("Install the x64 MSVC 2022 or 2026 redistributable build files");
+    let ps = PathBuf::from(env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0");
+    let status = Command::new(ps.join("powershell.exe"))
+        .env("PSModulePath", ps.join("Modules"))
+        .env("SM_CRT", &dir)
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            foreach ($name in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll','msvcp140_1.dll') {
+                $file = Join-Path $env:SM_CRT $name
+                $sig = Get-AuthenticodeSignature -LiteralPath $file
+                if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*O=Microsoft Corporation,*') {
+                    throw "Invalid Microsoft signature on $file"
+                }
+            }
+        "#]).status().expect("verify MSVC redistributable signatures");
+    assert!(status.success(), "Cannot verify x64 Visual C++ redistributable");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rustc-env=SEAMAESTRO_CRT_DIR={}", dir.display());
 }
 // Build only the encoder and its shared helpers. Highway selects SIMD at runtime.
 // Never compile the whole executable for the build host's instruction set.

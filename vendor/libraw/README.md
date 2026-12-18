@@ -1,0 +1,14 @@
+# LibRaw in SeaMaestro
+
+This directory contains unmodified files from [LibRaw 81b02b2d1a20fccdf6cc957fe4a689671be37554](https://github.com/LibRaw/LibRaw/tree/81b02b2d1a20fccdf6cc957fe4a689671be37554).
+The development snapshot reports version 0.23.0. The archive used to import it
+has SHA-256 `0390fdb411af022a47110c422989d9beaa4784dd31a9dd943c00ea028e0c6a53`.
+
+The upstream `LIB_OBJECTS` list in `Makefile.msvc` defines the 81 translation
+units listed in `sources.txt`. The headers from `internal/` and `libraw/` are
+included unchanged. SeaMaestro's `build.rs` builds them statically with
+`LIBRAW_NODLL`, `LIBRAW_BUILDLIB` and `USE_X3FTOOLS`. The C++ bridge is
+in `src/libraw.cpp` at the repository root. No runtime download is involved.
+
+See `COPYRIGHT`, `LICENSE.CDDL`, `LICENSE.LGPL` and the repository's
+`THIRD_PARTY_LICENSES.md` for notices.

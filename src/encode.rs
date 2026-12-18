@@ -542,24 +542,36 @@ fn encode_png_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, exif: Option
         return Ok(png_embed_exif(optimized, blob));
     }
     Ok(optimized)
-}fn encode_ico_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
-    let rgba = img.to_rgba8();
-    let (w, h) = (rgba.width(), rgba.height());
-    let sizes = &[16u32, 32, 48, 64, 128, 256];
-    let mut ico_dir = ico::IconDir::new(ico::ResourceType::Icon);
-    for &size in sizes {
-        if size > w || size > h { continue; }
-        let resized = image::imageops::resize(&rgba, size, size, FilterType::Lanczos3);
-        let image = ico::IconImage::from_rgba_data(size, size, resized.into_raw());
-        ico_dir.add_entry(ico::IconDirEntry::encode(&image).context(msg().err_ico_entry)?);
+}
+
+// Native Windows display scales, plus tiny icons and intermediate high-DPI sizes.
+const ICO_SIZES: &[u32] = &[8, 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 192, 256];
+
+fn encode_ico_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
+    use image::codecs::ico::{IcoEncoder, IcoFrame};
+    let side = img.width().max(img.height()).clamp(1, 256);
+    // Downsample a large source once. Preserve the aspect ratio on a transparent square.
+    let mut square = image::RgbaImage::new(side, side);
+    let fitted = img.resize(side, side, FilterType::Lanczos3).into_rgba8();
+    let x = i64::from((side - fitted.width()) / 2);
+    let y = i64::from((side - fitted.height()) / 2);
+    image::imageops::replace(&mut square, &fitted, x, y);
+    let mut frames = Vec::new();
+    for size in ICO_SIZES.iter().copied().take_while(|&s| s < side).chain([side]) {
+        let smaller;
+        let pixels = if size == side {
+            &square
+        } else {
+            smaller = image::imageops::resize(&square, size, size, FilterType::Lanczos3);
+            &smaller
+        };
+        // Even opaque PNG entries must be RGBA32 for strict Windows ICO readers.
+        frames.push(IcoFrame::as_png(pixels, size, size, image::ExtendedColorType::Rgba8)
+            .context(msg().err_ico_entry)?);
     }
-    if ico_dir.entries().is_empty() {
-        let image = ico::IconImage::from_rgba_data(w, h, rgba.into_raw());
-        ico_dir.add_entry(ico::IconDirEntry::encode(&image).context(msg().err_ico_entry)?);
-    }
-    let mut buf = std::io::Cursor::new(Vec::new());
-    ico_dir.write(&mut buf).context(msg().err_ico_write)?;
-    Ok(buf.into_inner())
+    let mut buf = Vec::new();
+    IcoEncoder::new(&mut buf).encode_images(&frames).context(msg().err_ico_write)?;
+    Ok(buf)
 }
 
 fn rgb_compatible_icc(icc: Option<&[u8]>) -> Option<&[u8]> {
@@ -571,22 +583,21 @@ fn gray_compatible_icc(icc: Option<&[u8]>) -> Option<&[u8]> {
 }
 
 fn encode_tiff_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, dpi: Option<u32>) -> Result<Vec<u8>> {
-    if let Some(gray) = img.as_luma8() {
-        return encode_tiff(gray.width(), gray.height(), gray.as_raw(), 1, gray_compatible_icc(icc), dpi);
+    use image::DynamicImage::*;
+    use tiff::encoder::colortype::{Gray8, Gray16, RGB8, RGB16, RGBA8, RGBA16};
+
+    let (w, h) = (img.width(), img.height());
+    let rgb = rgb_compatible_icc(icc);
+    match img {
+        ImageLuma8(g) => encode_tiff::<Gray8>(w, h, g, gray_compatible_icc(icc), dpi),
+        ImageLuma16(g) => encode_tiff::<Gray16>(w, h, g, gray_compatible_icc(icc), dpi),
+        ImageRgb8(p) => encode_tiff::<RGB8>(w, h, p, rgb, dpi),
+        ImageRgb16(p) => encode_tiff::<RGB16>(w, h, p, rgb, dpi),
+        ImageRgba8(p) => encode_tiff::<RGBA8>(w, h, p, rgb, dpi),
+        ImageRgba16(p) => encode_tiff::<RGBA16>(w, h, p, rgb, dpi),
+        ImageLumaA8(_) => encode_tiff::<RGBA8>(w, h, &img.to_rgba8(), rgb, dpi),
+        _ => encode_tiff::<RGBA16>(w, h, &img.to_rgba16(), rgb, dpi),
     }
-    if img.as_luma_alpha8().is_some() {
-        let rgba = img.to_rgba8();
-        return encode_tiff(rgba.width(), rgba.height(), rgba.as_raw(), 4, rgb_compatible_icc(icc), dpi);
-    }
-    if let Some(rgb) = img.as_rgb8() {
-        return encode_tiff(rgb.width(), rgb.height(), rgb.as_raw(), 3, icc, dpi);
-    }
-    if let Some(rgba) = img.as_rgba8() {
-        return encode_tiff(rgba.width(), rgba.height(), rgba.as_raw(), 4, icc, dpi);
-    }
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Tiff)?;
-    Ok(buf.into_inner())
 }
 
 fn encode_qoi_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
@@ -603,9 +614,16 @@ fn encode_bmp_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
 }
 
 fn encode_gif_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Gif)?;
-    Ok(buf.into_inner())
+    let mut buf = Vec::new();
+    // GIF needs RGB/RGBA even when --bw or a grayscale input produces L8/LA8.
+    let mut encoder = image::codecs::gif::GifEncoder::new(&mut buf);
+    if let Some(rgb) = img.as_rgb8() {
+        encoder.encode(rgb, img.width(), img.height(), image::ExtendedColorType::Rgb8)?;
+    } else {
+        encoder.encode_frame(image::Frame::new(img.to_rgba8()))?;
+    }
+    drop(encoder);
+    Ok(buf)
 }
 
 struct JxlEncoderGuard(*mut JxlEncoder);
@@ -780,6 +798,56 @@ mod tests {
     use super::{avifCodecVersions, avx2_available, encode_avif_to_vec};
     use crate::decode::{decode_avif, is_avif};
     use image::{DynamicImage, Rgba, RgbaImage};
+
+    #[test]
+    fn gif_accepts_grayscale_with_and_without_transparency() {
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![25, 200]).unwrap());
+        let alpha = DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(2, 1, vec![25, 0, 200, 255]).unwrap());
+        for src in [gray, alpha] {
+            let bytes = super::encode_gif_to_vec(&src).unwrap();
+            let got = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(got.get_pixel(1, 0).0, [200, 200, 200, 255]);
+            assert_eq!(got.get_pixel(0, 0)[3], src.to_rgba8().get_pixel(0, 0)[3]);
+        }
+    }
+
+    #[test]
+    fn icon_layers_are_individually_readable_without_stretching() {
+        for (w, h) in [(300, 300), (256, 128), (19, 13), (3, 3)] {
+            let src = DynamicImage::ImageRgba8(RgbaImage::from_pixel(w, h, Rgba([22, 33, 99, 255])));
+            let bytes = super::encode_ico_to_vec(&src).unwrap();
+            let dir = ico::IconDir::read(std::io::Cursor::new(&bytes)).unwrap();
+            let sizes: Vec<_> = dir.entries().iter().map(|e| e.width()).collect();
+            if w >= 256 {
+                assert_eq!(sizes, [8, 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 192, 256]);
+            }
+            assert_eq!(sizes.last(), Some(&w.min(256)));
+            for entry in dir.entries() {
+                assert_eq!(entry.bits_per_pixel(), 32);
+                assert_eq!(entry.decode().unwrap().height(), entry.width());
+            }
+            let got = crate::decode::decode_with_limits(&bytes).unwrap().0.to_rgba8();
+            assert_eq!(got.dimensions(), (w.min(256), w.min(256)));
+            assert_eq!(got.get_pixel(0, 0)[3], if w == h { 255 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn tiff_keeps_16bit_samples_alpha_profile_and_print_resolution() {
+        use tiff::decoder::{Decoder, DecodingResult};
+        use tiff::tags::Tag;
+        let mut icc = [0; 128];
+        icc[16..20].copy_from_slice(b"RGB ");
+        let pixels = vec![1u16, 304, 500, 3000, 65534, 65535, 32767, 12345];
+        let src = DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(2, 1, pixels.clone()).unwrap());
+        let bytes = super::encode_tiff_to_vec(&src, Some(&icc), Some(300)).unwrap();
+        let mut t = Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(t.get_tag_u8_vec(Tag::IccProfile).unwrap(), icc);
+        assert_eq!(t.get_tag_u16_vec(Tag::BitsPerSample).unwrap(), [16; 4]);
+        assert_eq!(t.get_tag_u16_vec(Tag::ExtraSamples).unwrap(), [2]);
+        assert_eq!(t.get_tag_u32_vec(Tag::XResolution).unwrap(), [300, 1]);
+        assert!(matches!(t.read_image().unwrap(), DecodingResult::U16(p) if p == pixels));
+    }
 
     fn sample_rgba(w: u32, h: u32) -> RgbaImage {
         let mut img = RgbaImage::new(w, h);

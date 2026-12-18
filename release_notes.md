@@ -1,5 +1,112 @@
 <!-- The first block (before the first ---) is published; create a separate Discussion for every release and put its URL in the Discussion section. -->
 
+## SeaMaestro v2.5.9
+
+### What's new
+
+1. **Faster JPEG export with Jpegli.** Ordinary JPEG files, JPEG-compressed PDF
+   pages and `--max` retries use the new encoder. Scaled reads keep MozJPEG's
+   fast inverse DCT. Full-size reads use Zune. The default quality is still 85.
+   Expect different file sizes, especially on pages with fine print.
+
+2. **Better document cropping.** `--crop` looks for the paper and printed detail
+   as well as straight edges. This helps it find a small sheet on a large desk
+   and avoid cropping to a table inside the document. Open spreads stay together.
+   EXIF orientation is applied first. When the camera supplies a usable 35 mm
+   equivalent focal length, it helps correct perspective. With no lens data,
+   the visible page guides the proportions. Check clipped corners and faint edges.
+
+3. **Lower memory peaks in Cut.** Repeated CPU cuts avoid a large allocation
+   seen on the second image. DirectML startup and reuse of the local runtime
+   cache have also improved. Three BEN2 normalization blocks now use FP32.
+   Smoother edge protection and background cleanup reduce haze and isolated
+   specks while preserving fine foreground detail. The console now shows the
+   active device, elapsed time and progress through edge regions. If Cut
+   switches to the CPU, it explains why.
+
+4. **Two built-in RAW decoders.** Rawler and LibRaw work together to open
+   more camera files, including Sigma X3F and additional Sony ARW modes.
+   Recognized RAW files report an error if full development fails. The
+   converter avoids quietly enlarging an embedded thumbnail. Use `--profile`
+   to see the selected decoder and image dimensions. Colour and detail may
+   differ from 2.5.8. Support depends on the camera and recording mode.
+
+5. **More usable SVG text in PDF.** Embedded font widths improve selection
+   and phrase search across spaces. Missing fonts or styles trigger a file-specific
+   warning. A text element with complex colour glyphs can be rasterized while
+   other labels stay searchable. Unsupported effects can still require a
+   rasterized page. Install the original font for the closest match.
+
+6. **Transparent documents.** Hidden colours in fully transparent pixels
+   no longer steer page detection. Deskew preserves transparency when the
+   output format and remaining operations allow it.
+
+7. **Safer batch jobs and updated codecs.** Improved protection for original
+   files, destination collisions and removable drives. Updated AVIF, HEIF and
+   JPEG XL processing, corrected JPEG ICC chunk numbering and fixed metadata,
+   orientation and alpha handling in several conversion paths.
+
+8. **Faster WebP reads and JPEG XL exports.** Still WebP images decode directly
+   into the output pixel buffer. Lossy JPEG XL uses a faster encoding preset at
+   the requested quality. File sizes and pixel values can change slightly.
+   JPEG XL at quality 100 now uses the lossless path instead of failing.
+   Lossless JPEG XL and PNG keep their existing compression settings.
+
+9. **16-bit TIFF and multi-size icons.** TIFF retains 16-bit samples from
+   compatible sources, including developed RAW images. Icon export supports
+   17 sizes from 8 to 256 px and preserves rectangular artwork without stretching.
+   The reader also opens opaque icons written by earlier versions.
+
+10. **Conversion fixes.** Grayscale GIF export and HDR/EXR to PNG now work.
+    JPEG resizing uses the original proportions when decoding at reduced
+    resolution. The CLI rejects quality values outside 1–100 before conversion.
+
+11. **Animated GIF, WebP and PNG.** Drop photos on `SeaMaestro_gif.exe` to
+    create a slideshow. The default is 1000 ms (one second) per photo.
+    Drop an animation on `SeaMaestro_png.exe`, `SeaMaestro_jpg.exe` or
+    `SeaMaestro_webp.exe` to extract its frames. Use `animate_webp` for one
+    animated WebP, or `apng` for animated PNG. Both `--delay` (milliseconds)
+    and `--loop` are optional. Cut can remove each frame's background when
+    explicitly requested.
+
+### Measurements
+
+In a same-machine Windows comparison against the earlier optimized 2.5.9
+development build, median time for five full-size JPEG exports fell from
+2.26 s to 0.61 s. Merging ten scanned documents with `--scan --max 3MB`
+fell from 11.42 s to 7.97 s. These results depend on the files and hardware.
+
+On 450 development frames from [SmartDoc](https://sites.google.com/site/icdar15smartdoc/challenge-1/dataset)
+(Burie et al., ICDAR 2015), crops containing more background than paper fell
+from 103 to 8. Cases missing over 5% of the sheet fell from 10 to 3.
+These figures compare two Crop prototypes on the same scenes.
+
+### Downloads and compatibility
+
+- **SeaMaestro.exe** covers conversion, document processing and PDF creation.
+- **SeaMaestroCut.exe** adds background removal. The model and inference
+  libraries are included. First use of Cut extracts the runtime to
+  `%LOCALAPPDATA%\SeaMaestro\ort\`. If the system's Visual C++ x64 libraries
+  are missing or incompatible, Cut extracts its own copy there without an
+  installer. If the engine still cannot load, Cut reports the error and stops.
+- Windows 10 (1903+) or 11, x64. JPEG can run without AVX2. AVIF encoding
+  requires AVX2. Building from source requires Rust 1.89 or later.
+
+### Verification
+
+Both downloads are unsigned. Compare the hashes below with your downloads.
+
+SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
+SHA-256 (cut build, SeaMaestroCut.exe): TO_BE_FILLED
+Size: TO_BE_FILLED MB (PE executable, 64-bit)
+VirusTotal (light build): TO_BE_FILLED
+VirusTotal (cut build): TO_BE_FILLED
+
+[Discussion and feedback](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+· [MIT license](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/LICENSE)
+
+---
+
 ## SeaMaestro v2.5.8
 
 ## ✨ What's New

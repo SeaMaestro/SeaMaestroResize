@@ -83,7 +83,7 @@ fn index(side: usize, x: usize, y: usize, w: usize, h: usize) -> usize {
     }
 }
 fn axes(side: usize, w: usize, h: usize) -> (usize, usize) {
-    if side % 2 == 0 {
+    if side.is_multiple_of(2) {
         (w, h)
     } else {
         (h, w)

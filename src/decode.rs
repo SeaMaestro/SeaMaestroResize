@@ -314,7 +314,7 @@ pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
         }
     }
     if raw.len() >= 8 && (raw.starts_with(b"II*\0") || raw.starts_with(b"MM\0*")) {
-        if tiff_has_raw_tags(raw) || (raw.len() >= 10 && &raw[8..10] == b"CR") {
+        if camera_tiff(raw) {
             if let Some(d) = probe_raw_dims(raw).or_else(|| tiff_max_ifd_dims(raw)) {
                 return Some(d);
             }
@@ -325,7 +325,7 @@ pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
         return probe_raw_dims(raw);
     }
     if raw.len() >= 6 && raw[0..4] == [0, 0, 1, 0] {
-        return ico_dims(raw);
+        return largest_icon(raw).map(|entry| entry.dims);
     }
     if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(raw)).with_guessed_format() {
         if let Ok((w, h)) = reader.into_dimensions() {
@@ -396,6 +396,15 @@ fn tiff_dims(raw: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn probe_raw_dims(raw: &[u8]) -> Option<(u32, u32)> {
+    let native = libraw(raw, None).ok();
+    // Rawler's TIFF probe can commit gigabytes on small Foveon files.
+    if raw.starts_with(b"FOVb") || native.is_some_and(|(_, first)| first) {
+        return native.map(|(size, _)| size);
+    }
+    probe_rawler(raw).or_else(|| native.map(|(size, _)| size))
+}
+
+fn probe_rawler(raw: &[u8]) -> Option<(u32, u32)> {
     let source = rawler::rawsource::RawSource::new_from_slice(raw);
     let rawimage = rawler::decode_dummy(&source).ok()?;
     if rawimage.width == 0 || rawimage.height == 0 {
@@ -404,19 +413,50 @@ fn probe_raw_dims(raw: &[u8]) -> Option<(u32, u32)> {
     Some((rawimage.width as u32, rawimage.height as u32))
 }
 
-fn ico_dims(raw: &[u8]) -> Option<(u32, u32)> {
-    let count = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-    let mut mw = 0u32;
-    let mut mh = 0u32;
-    for i in 0..count {
-        let off = 6 + i * 16;
-        if off + 2 > raw.len() { break; }
-        let w = if raw[off] == 0 { 256 } else { raw[off] as u32 };
-        let h = if raw[off + 1] == 0 { 256 } else { raw[off + 1] as u32 };
-        mw = mw.max(w);
-        mh = mh.max(h);
+struct IconEntry<'a> {
+    dims: (u32, u32),
+    header: &'a [u8],
+    data: &'a [u8],
+}
+
+// Select once by area, then color depth. Never allocate from an unchecked ICO offset/length.
+fn largest_icon(raw: &[u8]) -> Option<IconEntry<'_>> {
+    let count = usize::from(read16(raw, 4, true)?);
+    let end = 6 + count * 16;
+    let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+    let header = raw.get(6..end)?.as_chunks::<16>().0.iter().max_by_key(|e| {
+        (side(e[0]) * side(e[1]), u16::from_le_bytes([e[6], e[7]]))
+    })?;
+    let len = read32(header, 8, true)? as usize;
+    let off = read32(header, 12, true)? as usize;
+    if off < end || len < 8 { return None; }
+    Some(IconEntry {
+        dims: (side(header[0]), side(header[1])),
+        header,
+        data: raw.get(off..off.checked_add(len)?)?,
+    })
+}
+
+fn decode_icon(raw: &[u8]) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ICO entry");
+    let entry = largest_icon(raw).ok_or_else(invalid)?;
+    if entry.data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // Older files may contain RGB or indexed PNGs, which the strict ICO decoder rejects.
+        if read32(entry.data, 16, false) != Some(entry.dims.0)
+            || read32(entry.data, 20, false) != Some(entry.dims.1)
+        {
+            return Err(invalid().into());
+        }
+        return decode_with_limits_fmt(entry.data, Some(image::ImageFormat::Png));
     }
-    if mw == 0 || mh == 0 { None } else { Some((mw, mh)) }
+    // Keep the ICO decoder's DIB palette and AND-mask treatment, with only the chosen entry.
+    if entry.data.len() > 1024 * 1024 { return Err(invalid().into()); }
+    let mut single = Vec::with_capacity(22 + entry.data.len());
+    single.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    single.extend_from_slice(&entry.header[..12]);
+    single.extend_from_slice(&22u32.to_le_bytes());
+    single.extend_from_slice(entry.data);
+    decode_with_limits_fmt(&single, Some(image::ImageFormat::Ico))
 }
 
 fn bmff_tkhd_dims(raw: &[u8]) -> Option<(u32, u32)> {
@@ -1059,14 +1099,27 @@ fn looks_like_tga(raw: &[u8]) -> bool {
         && u16::from_le_bytes([raw[14], raw[15]]) > 0
 }
 
-#[allow(clippy::type_complexity)]
+// Pixels, embedded ICC profile and EXIF, in that order.
+type DecodedImage = (image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>);
+
 pub(crate) fn decode_image(
     raw: &[u8],
     path: Option<&Path>,
     target: Option<(u32, u32)>,
     svg: Option<&usvg::Tree>,
     keep_exif: bool,
-) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
+) -> Result<DecodedImage> {
+    decode_image_profiled(raw, path, target, svg, keep_exif, false)
+}
+
+pub(crate) fn decode_image_profiled(
+    raw: &[u8],
+    path: Option<&Path>,
+    target: Option<(u32, u32)>,
+    svg: Option<&usvg::Tree>,
+    keep_exif: bool,
+    profile: bool,
+) -> Result<DecodedImage> {
     if let Some(tree) = svg {
         let (tw, th) = match target {
             Some(d) => d,
@@ -1093,18 +1146,18 @@ pub(crate) fn decode_image(
             return Ok((img, icc, exif));
         }
     }
-    let is_plain_tiff = path.is_some_and(|p| {
-        p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
-    }) && !tiff_has_raw_tags(raw);
-    if is_raw_bytes(raw) && !is_plain_tiff {
-        let raw_img = match path {
-            Some(p) => decode_raw(p).ok().or_else(|| decode_raw_bytes(raw).ok()),
-            None => decode_raw_bytes(raw).ok(),
-        };
-        if let Some(img) = raw_img {
-            return Ok((img, None, exif));
+    // A generic TIFF reader can return the first IFD (an embedded preview).
+    // Only full sensor development counts as success for camera files.
+    let plain_tiff = tiff_endian(raw).is_some() && !camera_tiff(raw)
+        && path.and_then(Path::extension).is_none_or(|e| {
+            e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")
+        });
+    if is_raw_bytes(raw) && !plain_tiff {
+        let (img, engine) = develop_camera(raw)?;
+        if profile {
+            eprintln!("  RAW · {engine} · {}×{}", img.width(), img.height());
         }
+        return Ok((img, None, exif));
     }
     if is_heif(raw) {
         if let Ok(img) = decode_heif_manual(raw, path) {
@@ -1114,8 +1167,8 @@ pub(crate) fn decode_image(
     if let Ok((img, icc)) = decode_with_limits(raw) {
         return Ok((img, icc, exif));
     }
-    if let Some(p) = path {
-        if let Ok(img) = decode_raw(p) {
+    if path.is_some() && !plain_tiff {
+        if let Ok(img) = decode_raw_bytes(raw) {
             return Ok((img, None, exif));
         }
     }
@@ -1135,6 +1188,9 @@ pub(crate) fn decode_image(
 }
 
 pub(crate) fn decode_with_limits(raw: &[u8]) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
+    if raw.starts_with(&[0, 0, 1, 0]) {
+        return decode_icon(raw);
+    }
     decode_with_limits_fmt(raw, None)
 }
 
@@ -1150,8 +1206,9 @@ fn decode_with_limits_fmt(
     };
     let is_webp = reader.format() == Some(image::ImageFormat::WebP);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(32768);
-    limits.max_image_height = Some(32768);
+    let max_side = if reader.format() == Some(image::ImageFormat::Ico) { 256 } else { 32768 };
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(runtime_limits().max_alloc);
     reader.limits(limits);
     let mut decoder = reader.into_decoder()?;
@@ -2223,9 +2280,65 @@ pub(crate) fn is_raw_bytes(raw: &[u8]) -> bool {
     false
 }
 
-fn decode_raw(path: &Path) -> Result<image::DynamicImage> {
-    let rawimage = rawler::decode_file(path).context(msg().err_raw_decode)?;
-    develop_raw(rawimage)
+fn camera_tiff(raw: &[u8]) -> bool {
+    raw.get(8..10) == Some(b"CR")
+        || matches!(raw.get(8..12), Some(b"IIII" | b"MMMM"))
+        || tiff_has_raw_tags(raw)
+}
+
+type RawPixels = Vec<u16>;
+
+extern "C" {
+    fn sm_libraw(
+        data: *const u8, len: usize, limit: u64, pipeline_orientation: i32,
+        width: *mut u32, height: *mut u32,
+        reserve: extern "C" fn(*mut std::ffi::c_void, usize) -> *mut u16,
+        dest: *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+extern "C" fn allocate_raw(dest: *mut std::ffi::c_void, count: usize) -> *mut u16 {
+    // The synchronous C++ call borrows this vector exclusively, once.
+    let data = unsafe { &mut *dest.cast::<RawPixels>() };
+    if count > 125_000_000 * 3 || data.try_reserve_exact(count).is_err() {
+        return std::ptr::null_mut();
+    }
+    data.resize(count, 0);
+    data.as_mut_ptr()
+}
+
+fn libraw(raw: &[u8], pixels: Option<&mut RawPixels>) -> Result<((u32, u32), bool)> {
+    let (mut w, mut h) = (0, 0);
+    let dest = pixels.map_or(std::ptr::null_mut(), |p| (p as *mut RawPixels).cast());
+    let orient = matches!(crate::exif_orientation(raw), Some(2..=8));
+    // Nothing escapes this call. The native bridge bounds sizes, catches
+    // exceptions and writes RGB16 only into the supplied buffer.
+    let rc = unsafe {
+        sm_libraw(raw.as_ptr(), raw.len(), max_alloc(), i32::from(orient),
+                  &mut w, &mut h, allocate_raw, dest)
+    };
+    anyhow::ensure!(rc == 0 || (dest.is_null() && rc == 1), "LibRaw ({rc})");
+    Ok(((w, h), rc == 1))
+}
+
+fn develop_camera(raw: &[u8]) -> Result<(image::DynamicImage, &'static str)> {
+    let native = || -> Result<_> {
+        let mut pixels = Vec::new();
+        let ((w, h), _) = libraw(raw, Some(&mut pixels))?;
+        let rgb = image::ImageBuffer::from_raw(w, h, pixels).context(msg().err_raw_build)?;
+        Ok((image::DynamicImage::ImageRgb16(rgb), "LibRaw"))
+    };
+    let rust = || crate::run_safely(|| decode_raw_bytes(raw)).map(|img| (img, "Rawler"));
+    let result = if raw.starts_with(b"FOVb") {
+        native()
+    } else {
+        match libraw(raw, None) {
+            Ok((_, true)) => native().or_else(|_| rust()),
+            Ok((_, false)) => rust().or_else(|e| native().context(e)),
+            Err(_) => rust(),
+        }
+    };
+    result.context(msg().err_raw_decode)
 }
 
 fn decode_raw_bytes(raw: &[u8]) -> Result<image::DynamicImage> {
@@ -2251,6 +2364,35 @@ mod tests {
         buf[4..8].copy_from_slice(b"ftyp");
         buf[8..8 + brand.len()].copy_from_slice(brand);
         buf
+    }
+
+    #[test]
+    fn legacy_icons_choose_largest_then_deepest_and_reject_bad_offsets() {
+        use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
+        let mut dir = IconDir::new(ResourceType::Icon);
+        let add = |dir: &mut IconDir, size: u32, alpha, png| {
+            let pixels = [17, 40, 80, alpha].repeat((size * size) as usize);
+            let img = IconImage::from_rgba_data(size, size, pixels);
+            dir.add_entry(if png { IconDirEntry::encode_as_png(&img) } else { IconDirEntry::encode_as_bmp(&img) }.unwrap());
+        };
+        let read = |dir: &IconDir| {
+            let mut bytes = Vec::new();
+            dir.write(&mut bytes).unwrap();
+            let got = decode_with_limits(&bytes).unwrap().0.to_rgba8();
+            assert_eq!(probe_dims(&bytes), Some(got.dimensions()));
+            (bytes, got)
+        };
+        add(&mut dir, 16, 120, false);
+        assert_eq!(read(&dir).1.dimensions(), (16, 16));
+        add(&mut dir, 128, 255, true);
+        let (mut bytes, got) = read(&dir);
+        assert_eq!(got.dimensions(), (128, 128));
+        assert_eq!(got.get_pixel(0, 0)[3], 255);
+        bytes[34..38].fill(255);
+        assert!(decode_with_limits(&bytes).is_err());
+        add(&mut dir, 128, 64, true);
+        add(&mut dir, 128, 255, true);
+        assert_eq!(read(&dir).1.get_pixel(0, 0)[3], 64);
     }
 
     #[test]
@@ -2568,7 +2710,7 @@ mod tests {
     #[test]
     fn decode_image_decodes_valid_tiff_directly_and_respects_keep_exif() {
         let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([12, 34, 56]));
-        let tiff_bytes = crate::metadata::encode_tiff(4, 4, rgb.as_raw(), 3, None, None).unwrap();
+        let tiff_bytes = crate::metadata::encode_tiff::<tiff::encoder::colortype::RGB8>(4, 4, rgb.as_raw(), None, None).unwrap();
         let (img, _, exif) = decode_image(
             &tiff_bytes,
             Some(Path::new("nonexistent_in_memory.tiff")),
@@ -2685,9 +2827,23 @@ mod tests {
     }
 
     #[test]
+    fn camera_files_cannot_succeed_by_decoding_an_embedded_tiff_preview() {
+        let rgb = image::RgbImage::from_pixel(12, 8, image::Rgb([17, 15, 20]));
+        let preview = crate::metadata::encode_tiff::<tiff::encoder::colortype::RGB8>(
+            12, 8, rgb.as_raw(), None, None,
+        ).unwrap();
+        assert!(decode_image(&preview, Some(Path::new("ordinary.tif")), None, None, false).is_ok());
+        assert!(decode_image(&preview, None, None, None, false).is_ok());
+        assert!(decode_image(&preview, Some(Path::new("sensor.IIQ")), None, None, false).is_err());
+        let broken = b"FOVb\x02\0\x02\0truncated";
+        assert!(probe_dims(broken).is_none());
+        assert!(decode_image(broken, Some(Path::new("broken.x3f")), None, None, false).is_err());
+    }
+
+    #[test]
     fn tiff_has_raw_tags_distinguishes_plain_tiff_from_dng_and_cfa() {
         let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
-        let plain = crate::metadata::encode_tiff(4, 4, rgb.as_raw(), 3, None, None).unwrap();
+        let plain = crate::metadata::encode_tiff::<tiff::encoder::colortype::RGB8>(4, 4, rgb.as_raw(), None, None).unwrap();
         assert!(!tiff_has_raw_tags(&plain), "plain RGB TIFF must not be flagged as RAW");
 
         // Minimal little-endian TIFF with 1 IFD0 entry carrying a RAW tag.

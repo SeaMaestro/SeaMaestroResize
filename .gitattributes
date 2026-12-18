@@ -1,4 +1,5 @@
 * text=auto
+/vendor/libraw/** -text
 
 *.svgz binary
 *.pdf binary

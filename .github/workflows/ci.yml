@@ -167,20 +167,16 @@ jobs:
             Write-Host "pinned ok: $rel"
           }
 
-      - name: Fetch BEN2_Base.onnx from the pinned upstream revision (MIT)
+      - name: Prepare verified BEN2 fp32norm from the pinned upstream model (MIT)
         shell: pwsh
         run: |
           $url = 'https://huggingface.co/PramaLLC/BEN2/resolve/e48a20765fb421d19dcdb0bf3cc61e802ca5ec8f/BEN2_Base.onnx'
-          $want = '22cea62108ff53b7ccc20f7a008bf30494228d84b1687f29ecbe76936a998101'
           $tmp = Join-Path $env:RUNNER_TEMP 'BEN2_Base.onnx'
           curl.exe -L --fail --retry 3 --retry-delay 5 -o $tmp $url
           if ($LASTEXITCODE -ne 0) { throw "model download failed: $url" }
-          $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $want) { throw "model hash mismatch`nwant $want`ngot  $got" }
-          New-Item -ItemType Directory -Force -Path models | Out-Null
-          Copy-Item -LiteralPath $tmp -Destination 'models\BEN2_Base.onnx' -Force
+          python -I .github/scripts/ben2_fp32norm.py $tmp models/BEN2_Base.onnx
+          if ($LASTEXITCODE -ne 0) { throw 'BEN2 fp32norm verification failed' }
           Remove-Item -LiteralPath $tmp -Force
-          Write-Host "model verified: $((Get-Item 'models\BEN2_Base.onnx').Length) bytes, $got"
 
       - name: Clean the crate so the verified inputs are embedded for real
         run: cargo clean -p SeaMaestro
@@ -188,6 +184,9 @@ jobs:
       - name: Build light and cut executables
         shell: cmd
         run: build_cut.bat
+
+      - name: Verify the actual model embedded in Cut
+        run: python -I .github/scripts/ben2_fp32norm.py models/BEN2_Base.onnx dist/SeaMaestroCut.exe --verify-exe
 
       - name: Assert the two builds are distinguishable
         shell: pwsh

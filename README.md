@@ -1,8 +1,8 @@
 # 🔱 SeaMaestro
 
-Multiformat image resizer and converter + background remover for Windows.
-A single static executable — no installer, no external DLLs, no MSVC runtime.
-Download, run, done.
+Resize photos, straighten document scans, make PDFs and remove backgrounds on
+Windows. Both editions work offline. Download one executable and run it without
+a SeaMaestro installer. [Check the runtime requirements for background removal](#requirements).
 
 > Relax, SeaMaestro is doing the heavy lifting...
 
@@ -22,10 +22,23 @@ Rename the exe (`SeaMaestro_w800_webp.exe`) and those settings are baked in.
 
 | Build | File | Size | What you get |
 |---|---|---|---|
-| Light | [SeaMaestro.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe) | ~35 MB | Resize, convert, print sizes, PDF |
-| Cut | [SeaMaestroCut.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe) | ~285 MB | The same, plus background removal |
+| Light | [SeaMaestro.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe) | ~36 MiB | Resize, convert, straighten documents, scan, print sizes, PDF |
+| Cut | [SeaMaestroCut.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe) | ~290 MiB | All Light features plus background removal |
 
-One static exe. Nothing to install. Windows SmartScreen will warn on the first run: More info, then Run anyway. The binaries are unsigned; hashes and VirusTotal links are on the release page.
+The binaries are unsigned. Windows SmartScreen may show a warning. Compare the
+download's SHA-256 with the checksum on the release page.
+
+### What's new in 2.5.9
+
+- Faster JPEG writing with Jpegli, including JPEG pages in PDFs and size-limited jobs.
+- Faster reading of still WebP images and faster lossy JPEG XL export.
+- Improved document detection for tilted pages, distant sheets and open books.
+- Cut shows the active device and processing stage. Repeated CPU cuts use less peak memory.
+- Updated camera RAW decoding and searchable SVG text with better spacing in PDF.
+- 16-bit TIFF output, multi-size Windows icons and fixes for grayscale GIFs.
+- Resize GIF, WebP and APNG animations, make a slideshow or save the individual frames.
+
+See the [release notes](release_notes.md) for measurements and compatibility details.
 
 Questions, feedback or a print-size result to share? [Open a discussion](https://github.com/SeaMaestro/SeaMaestroResize/discussions).
 
@@ -46,7 +59,7 @@ ImageMagick (`Q8 x64 portable`, libwebp 1.6.0, OpenMP 2.0) runs `mogrify` sequen
 
 - Windows only. No macOS or Linux build.
 - Not code-signed.
-- The Cut build is ~285 MB because the model is inside the exe.
+- The Cut download includes the model and inference libraries.
 - No GUI. Drag-and-drop, a renamed exe, or the command line.
 
 ## Merge to PDF
@@ -68,9 +81,9 @@ SeaMaestro_w20cm_h10cm.exe poster.jpg
 SeaMaestro.exe scan.jpg --size w210mm_h297mm --dpi 300 --format pdf
 ```
 
-One side follows the image ratio; two sides give exactly that physical size with
-a centre crop. Pixel dimensions are rounded to the nearest integer (`round`, as
-in Photoshop/GIMP); if a print shop requires a strict minimum pixel count, check
+One side follows the image ratio. Two sides give exactly that physical size with
+a centre crop. Each specified physical dimension is rounded to the nearest pixel.
+If a print shop requires a strict minimum pixel count, check
 the resulting size or pass exact pixels directly. JPEG, PNG, TIFF and BMP carry
 the DPI in their headers; WebP, AVIF and JXL carry it in EXIF. PDF pages are
 exactly the requested size, and GIF, ICO and QOI have no DPI field — the banner
@@ -78,8 +91,7 @@ says so once.
 
 ## How it works
 
-SeaMaestro is designed to be as simple or as advanced as you need. There are no
-config files, no install, no dependencies. Three ways to use it:
+SeaMaestro needs no configuration file. There are three ways to use it.
 
 **1. Drag and drop.** Drop a photo onto the exe — it is resized in the same
 folder. Drop several photos — they land in a `SeaMaestroResized` folder next to
@@ -96,7 +108,7 @@ an 800px wide WebP at quality 80. Same exe, different name, different output.
 SeaMaestro.exe holiday.jpg --size 1600 --format webp --quality 90
 SeaMaestroCut.exe portrait.jpg --format png        # transparent PNG
 SeaMaestro.exe scans\ --format pdf --scan --merge  # documents -> one PDF
-type photo.jpg | SeaMaestro.exe --format webp > out.webp
+cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
 ```
 
 <details>
@@ -142,9 +154,8 @@ inference runtime is never unpacked from the executable.
 - **Batch & parallel** processing with recursive directory scan (Rayon).
 - **Resize modes**: long edge (`800`), exact width (`w800`), exact height
   (`h600`), cover crop (`800x600`), percentage (`50pct`).
-  - **Fast JPEG downscale**: JPEG→JPEG downscaling uses a scaled-IDCT fast path
-    (no full decode), so percentage/width/height downscales of JPEG run faster,
-    with the ICC profile preserved.
+  - **Fast JPEG downscale** uses a scaled inverse DCT when the requested size
+    and processing steps allow it. Full-resolution processing remains available.
   - **High-quality upscale**: Lanczos3 resampling keeps raster enlargements crisp,
     and SVG/SVGZ are rasterized at the target size, so vector sources scale to
     any size without pixelation.
@@ -155,7 +166,7 @@ inference runtime is never unpacked from the executable.
 - **Convert** between WebP, JPEG, AVIF, JXL, PNG, ICO, TIFF, QOI, BMP, GIF.
 - **PDF output** — `--format pdf` writes one PDF per input; `--merge` writes
   one PDF per folder and rebuilds the tree with **Path Compression**. Pages are
-  sorted, generated chunked and in parallel, so memory stays constant.
+  sorted, processed in parallel in bounded groups, then written in order.
 - **Multi-drive & USB routing** — inputs are grouped by drive/network prefix,
   each disk keeps its own output; removable USB drives are never written back
   (output lands next to the program).
@@ -167,7 +178,9 @@ inference runtime is never unpacked from the executable.
   shadows, smoke and pale watermarks) with equal symmetric padding (`2%`
   default, or `0`, `px`, `%`, `mm`, `cm`) in both Light and Cut builds.
 - **Quality control** for lossy formats, lossless WebP/JXL/PDF, progressive JPEG.
-- **Grayscale** (`--bw`), **sharpen** (`--sharpen`), and **Smart Scan** (`--scan`).
+- **Document crop** (`--crop`) finds and straightens a page. **Smart Scan**
+  (`--scan`) improves readability. Use either on its own or combine them.
+- **Grayscale** (`--bw`) and **sharpen** (`--sharpen`).
 - **Background cut** (`SeaMaestroCut.exe`, `--cut`): AI matting (BEN2) on the GPU
   via DirectML. The inference runtime (~38 MB) is embedded in the executable and
   unpacks once into `%LOCALAPPDATA%\SeaMaestro\ort\` — nothing is installed and
@@ -189,8 +202,8 @@ inference runtime is never unpacked from the executable.
 
 **Input**
 
-- Standard: `JPEG`, `PNG`, `GIF`, `WEBP`, `AVIF`, `JXL`, `HEIC/HEIF/HIF`,
-  `TIFF`, `ICO`, `BMP`, `QOI`
+- Standard: `JPG/JPEG`, `PNG`, `APNG`, `GIF`, `WEBP`, `AVIF`, `JXL`, `HEIC/HEIF/HIF`,
+  `TIF/TIFF`, `ICO`, `BMP`, `QOI`
 - Vector: `SVG`, `SVGZ`
 - Specialized: `TGA`, `HDR`, `EXR`, `DDS`, `PNM/PBM/PGM/PPM/PAM`,
   `Farbfeld (FF)`
@@ -198,14 +211,96 @@ inference runtime is never unpacked from the executable.
   `ORF`, `PEF`, `RW2`, `MRW`, `MEF`, `ERF`, `KDC`, `DCS`, `DCR`, `SRW`, `IIQ`,
   `3FR`, `MOS`, `X3F`, `ARI`
 
+These are the extensions SeaMaestro looks for when scanning a folder. PDF is
+an output format only. For RAW, the camera and recording mode also matter.
+SeaMaestro uses Rawler 0.8.0 for most cameras and a built-in LibRaw decoder
+for additional recording modes and selected cameras. This includes Sigma X3F
+and Sony ILCE-7M5 compressed and compressed HQ samples. The decoder uses the
+file contents to identify the camera. For recognized RAW files, failed
+development returns an error instead of saving an enlarged embedded preview.
+Use `--profile` to see the decoder and developed dimensions. RAW development
+can look darker or have different colours than the camera's processed JPEG.
+Check a few photos from your camera before converting a batch. Keep your originals.
+
 **Output**
 
 `jpeg`/`jpg` (default), `webp`, `avif`, `png`, `jxl`, `ico`, `tiff`/`tif`,
-`qoi`, `bmp`, `gif`, `pdf`.
+`qoi`, `bmp`, `gif`, `apng` (animated PNG), `pdf`.
+
+**Before converting**
+
+- **Icons.** One ICO contains square images at 8, 16, 20, 24, 30, 32, 36, 40,
+  48, 60, 64, 72, 80, 96, 128, 192 and 256 px for a source at least 256 px
+  on its long side. Smaller inputs stop at their actual long side. Rectangular
+  artwork is centered on transparent padding. Reading an ICO selects the
+  largest image, preferring greater color depth at equal area.
+- **High bit depth.** PNG and TIFF keep 16-bit samples when available.
+  An 8-bit source stays 8-bit. Cut, Scan and other operations that convert to
+  8-bit cannot recover the original precision. Floating-point HDR/EXR values
+  are clipped to 0–1 for integer export, without HDR tone mapping.
+- **Animation.** GIF, WebP and APNG keep their frames when resized. Single
+  images still produce a single image. Drop a set of photos on `SeaMaestro_gif.exe`
+  for a slideshow, or a clip on `SeaMaestro_png.exe` to extract its frames.
+
+<details>
+<summary><b>Animation • resize, create and extract frames</b></summary>
+
+Choose the result by renaming the EXE, then drop your files onto it. The
+same choices work from the command line.
+
+| What you drop | EXE name | CLI options | Result |
+|---|---|---|---|
+| Two or more photos | `SeaMaestro_gif.exe` | `--format gif` | One GIF, one second per photo |
+| Two or more photos | `SeaMaestro_apng.exe` | `--format apng` | One animated PNG |
+| A GIF, animated WebP or APNG | `SeaMaestro_png.exe` | `--format png` | Separate PNG frames |
+| An animation | `SeaMaestro_jpg.exe` | `--format jpg` | Separate JPEG frames |
+| An animation | `SeaMaestro_webp.exe` | `--format webp` | Separate WebP frames |
+| Photos or an animation | `SeaMaestro_animate_webp.exe` | `--animate --format webp` | One animated WebP per clip or photo sequence |
+| An animation | `SeaMaestro_640.exe` | `--size 640` | Resize and keep the animation format |
+
+```powershell
+SeaMaestro.exe photos\ --format gif
+SeaMaestro.exe clip.gif --format png --output stills\
+SeaMaestro.exe clip.webp --format apng --size 150pct
+SeaMaestro.exe photos\ --animate --format webp --lossless --delay 500 --loop 3
+SeaMaestroCut.exe clip.gif --cut --format apng --size 320
+```
+
+- **Slideshows.** The default for photos is **1000 milliseconds (1 second)**
+  per image with continuous playback. No delay option is required. A single
+  photo converted to GIF stays a single image. Use `--animate` alone for GIF
+  or add `--format webp` for animated WebP.
+- **Order and size.** A folder uses natural order (1, 2, 10). Files listed
+  individually keep command-line order. The first processed photo sets the
+  canvas. Other photos fit inside with transparent padding or your chosen
+  `--bg`. An explicit width and height use the usual centre crop. A folder
+  creates a slideshow alongside the folder. Both upscaling and downscaling work.
+- **Timing.** Existing animations keep their frame times and play counts
+  unless overridden. `--delay 500` or `delay500` sets half a second per frame.
+  Use 1–655350 ms, in steps of 10 ms for GIF. Conversion rounds timing to
+  the destination's precision. Viewers may slow down very short frames.
+  `--loop 0` repeats forever, `--loop 1` plays once.
+- **Extraction.** PNG, JPEG and WebP export numbered, fully composed frames
+  into a new folder. `--frames` remains an optional shortcut for PNG.
+  Use `--bg` for a JPEG background other than white. To keep a single
+  animated PNG, select `apng` (saved as `.png`).
+- **Cut.** For animation, explicitly add `--cut` or a separate `_cut` token
+  in the Cut edition. Each frame runs through the model independently. Try a
+  short clip first. Edges can flicker. Prefer APNG or lossless WebP for soft
+  edges. GIF has a palette and only fully transparent or fully opaque pixels.
+- **Other controls.** Use `--bw`, `--sharpen`, `--bg`, `--size` and WebP
+  quality or lossless mode. Frame export also accepts JPEG quality and
+  progressive JPEG. Animation uses 8-bit RGBA and does not copy ICC or EXIF.
+  The animation decoder cannot read 16-bit APNG. Still 16-bit PNG is supported.
+  Use files on disk. Pipes, print dimensions, DPI, `--max`, `--merge`,
+  `--trim`, `--scan`, `--crop`, `--exif` and `--preview` are unsupported.
+  Extract frames first for separate document processing.
+
+</details>
 
 **Metadata**
 
-- ICC color profiles are preserved for `JPEG`, `PNG`, `JXL`, `WEBP`, `TIFF`, `AVIF`.
+- Still-image ICC color profiles are preserved for `JPEG`, `PNG`, `JXL`, `WEBP`, `TIFF`, `AVIF`.
 - EXIF is preserved only with `--exif`. It is read from `JPEG`, `PNG`,
   `WEBP`, `JXL`, `AVIF`, `HEIC/HEIF` and written to `JPEG`, `PNG`, `WEBP`,
   `JXL`, `AVIF`.
@@ -218,15 +313,25 @@ inference runtime is never unpacked from the executable.
 
 Every option has two spellings: a CLI flag (`--flag`) and an exe-name token
 (no `--`). Drop the `--` and write the word into the file name — that is all.
-Tokens may be separated by `_`, `-`, or glued together.
+Use spaces, hyphens, underscores or no separator. For example,
+`SeaMaestro GIF delay500.exe`, `SeaMaestro-GIF-delay500.exe`,
+`SeaMaestro_GIF_delay500.exe` and `SeaMaestroGIFdelay500.exe` all set the
+same half-second interval. You can mix styles and letter case.
+Keep adjacent numbers separate. Use `loop3_640` or `loop3w640` to distinguish
+the number of plays from the image size. `100png` means 100 pixels and PNG,
+while `100pctPNG` means 100 percent and PNG.
 
 | CLI flag | EXE token | Description |
 | --- | --- | --- |
 | `--size 800` / `l800` / `w800` / `h600` / `800x600` / `w800_h600` / `50pct` / `w20cm` / `w200mm` / `w210mm_h297mm` / `0` | same tokens (`50p`, `50%` too) | 800/l800 = long edge, w800 = width, h600 = height, 800x600 / w800_h600 = cover crop, 50pct = percentage, 0 = original; w20cm/w200mm/h10cm = one side in cm/mm (the other follows the ratio); w20cm_h10cm / w210mm_h297mm = exact physical size with a centre crop |
 | `--max <SIZE>` | `max17`, `max17mb`, `max500kb`, `max1.5mb` | Max total output size in decimal KB/MB (bare number = MB; also `--max17mb`) — see [Size limit (`--max`)](#size-limit---max) |
 | `--dpi <1..10000>` | `dpi150` | Print resolution used by cm/mm sizes and `--trim` mm/cm margins (default 300) |
-| `--quality <1..100>` | `q85` | Lossy quality, default 85 |
-| `--format webp\|jpg\|png\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token (`jpeg`, `tif` too) | Output format; jpeg by default, png with `cut` |
+| `--quality <1..100>` | `q85` | Quality, default 85. JPEG XL at 100 uses lossless compression. |
+| `--format webp\|jpg\|png\|apng\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token (`jpeg`, `tif` too) | Output format; jpeg by default, png with `cut` |
+| `--animate` | `animate` | Create a slideshow or keep one animated WebP with `--format webp` |
+| `--delay 1000` | `delay1000` | Milliseconds per frame. Photos default to 1000 ms (1 second). GIF step 10 ms |
+| `--loop 3` | `loop3` | Play three times. Use 0 for continuous playback |
+| `--frames` | `frames` | Optional PNG extraction shortcut. Choosing PNG, JPEG or WebP already extracts frames |
 | `--bw` | `bw`, `gray`, `grey`, `mono`, `grayscale` | Grayscale |
 | `--lossless` | `lossless` | Lossless WebP / JXL / PDF (JPEG & AVIF stay lossy) |
 | `--progressive` | `progressive`, `prog` | Progressive JPEG |
@@ -263,23 +368,33 @@ Usage:
 SeaMaestro [OPTIONS] <FILES...>
 ```
 
+### Photographing documents
+
+```text
+SeaMaestro.exe page.jpg --crop --format png
+SeaMaestro.exe scans\ --crop --scan --merge --max 3MB
+```
+
+`--crop` looks for the paper boundary using colour, brightness, printed detail
+and edge continuity. It can pick out a small sheet on a large table and helps
+avoid cutting down to a table printed inside the page. A fully visible spread
+stays together as one image. There is no automatic page splitting.
+
+EXIF orientation is applied before detection. When available, a usable 35 mm
+equivalent focal length helps estimate the page proportions. Without it, the
+visible proportions guide the correction. The page is never forced to A4.
+You can use these corrections without passing `--exif`, which controls what
+is saved to the output.
+
 For transparent images, the detector uses a dark backdrop when most of the
 outer border is clear. Otherwise it treats transparent areas as white.
 Deskew preserves transparency in PNG and other alpha-capable outputs when
 the other selected operations retain alpha. A solid background still flattens it.
 
-**Auto-crop shooting advice.** `--crop` looks for the edge of the sheet, so it
-works best when the paper lies on a plain, contrasting surface. Two cases are
-outside what the detector can promise:
-
-- the sheet fills the whole frame (no background left to detect), and
-- paper and background share the same tone (white sheet on white cloth) — there
-  is no edge to find in brightness, so the crop keeps the full frame or trims
-  inside the sheet.
-
-Sheet orientation is never forced: the output keeps the way the photo was taken
-(EXIF `Orientation` is applied before cropping, so a page shot sideways stays
-sideways).
+Leave a little background visible around all four corners when possible.
+Clipped edges, low contrast, shadows and overlapping sheets can still lead to
+extra background, a missed crop or a clipped margin. Check important documents
+before sharing. To keep the entire photo, omit `--crop`.
 
 ## Size limit (`--max`)
 
@@ -309,12 +424,13 @@ portals, and merged document packs.
      AVIF), jumping straight to resize when far over budget and recovering via a
      midpoint check if a jump overshoots below 80% of the cap.
   3. **Resolution second**: if the batch is still over budget — or when using a
-     lossless format (`PNG`, `TIFF`, `BMP`, `GIF`, `QOI`, `ICO`) or an
+     format without a quality control (`PNG`, `TIFF`, `BMP`, `GIF`, `QOI`, `ICO`) or an
      explicitly locked `--quality` — the long edge is capped uniformly down to a
      minimum of `500 px`.
   4. If even the quality floor and `500 px` long edge cannot reach the limit,
-     SeaMaestro writes the smallest achieved result and prints a clear warning
-     with the overage.
+     SeaMaestro saves the smallest result it reached, warns about the overage
+     and returns exit code 1. In a script, check the exit code before sending
+     the file to a service with a hard size limit.
 - **Restrictions**: `--max` cannot be combined with `--cut`, print sizes in
   `cm`/`mm` (`w20cm`/`w200mm`/`h10cm`), PDF `--lossless` / `--quality 100`, or
   `stdin` pipe input.
@@ -367,7 +483,7 @@ the BEN2 mask are also suppressed at physical frame edges before upscaling.
 
 ```powershell
 SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg
-SeaMaestro.exe --size 1024x768 --format jpeg --progressive *.jpg
+SeaMaestro.exe --size 1024x768 --format jpeg --progressive photo.jpg
 SeaMaestro.exe --size 50pct --format avif photo.heic
 SeaMaestro.exe --max 17MB photos\
 SeaMaestro.exe --merge --max 17MB --scan scans\
@@ -378,7 +494,7 @@ SeaMaestro.exe scan.jpg --size w210mm_h297mm --dpi 300 --format pdf
 SeaMaestro.exe --size 300 --format png --bw --output result.png photo.jpg
 SeaMaestro.exe --format pdf photo.jpg
 SeaMaestro.exe --merge vacation_folder
-type photo.jpg | SeaMaestro.exe --format webp > out.webp
+cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
 SeaMaestro.exe --format pdf logo.svg
 ```
 
@@ -488,38 +604,46 @@ build prints its own stages, the cut build adds the cut stages.
   ⏱ cut infer | refine
 ```
 
-If the cut build refuses to start, check the two usual causes first: the inference
-runtime unpacks itself into `%LOCALAPPDATA%\SeaMaestro\ort\` on first use (an
-unsigned exe that drops DLLs can look suspicious to antivirus — see Windows
-Security → Protection history), and SmartScreen may show "Unknown publisher" on
-the very first run (see [Code signing policy](#code-signing-policy)).
+If ordinary conversion works but a cut fails to start, check [runtime
+requirements](#requirements), available memory and write access to
+`%LOCALAPPDATA%\SeaMaestro\ort\`. Windows Security → Protection history can
+also show whether antivirus blocked a library during extraction.
 
 ## Requirements
 
 - Windows 10 (1903+) or 11, **x64 only** — there is no 32-bit build.
-- ~4 GB RAM minimum, 8 GB comfortable. The tool keeps its own memory budget at
-  60 % of the free RAM (never below 256 MB) and caps a single allocation at 8 GB —
-  a frame that cannot fit is refused instead of silently oversubscribing memory.
-- ~300 MB for `SeaMaestroCut.exe`, plus ~40 MB in
-  `%LOCALAPPDATA%\SeaMaestro\ort\` after the first cut run. The resizer build is
-  ~35 MB and writes nothing to AppData.
-- The background cut uses the GPU through DirectML when available and falls back
-  to the CPU automatically. On the CPU expect several seconds per frame; a
-  DirectML-capable GPU (Intel HD 5000+, any 2015+ NVIDIA/AMD) is far faster.
+- For ordinary resizing, allow about 4 GB of RAM. Large RAW files and background
+  removal can need much more. The resizer budgets its work against available RAM.
+  The inference engine and GPU driver also allocate memory outside that budget.
+- Allow about 290 MiB for Cut and another 40 MiB in
+  `%LOCALAPPDATA%\SeaMaestro\ort\` for the runtime on first use. Light takes
+  about 36 MiB and does not unpack the inference runtime.
+- **Cut runtime.** Cut uses the system's Microsoft Visual C++ x64 libraries
+  when they work with the bundled engine. If they are missing or incompatible,
+  Cut unpacks a private copy (about 0.9 MiB) into its cache and reuses it.
+  No system installation or download is needed.
+  Light and ordinary conversion with `--nocut` do not load ONNX Runtime.
+  For managed PCs with a trusted, compatible runtime already deployed,
+  point `ONNXRUNTIME_DLL` at its full `onnxruntime.dll` path. When it loads
+  successfully, Cut skips extraction of the bundled engine.
+- **Device selection.** Automatic mode tries DirectML first unless the available
+  memory estimate is below 3 GiB. It uses the CPU when memory is low or when
+  DirectML initialization fails. Explicit `--epdml` reports an initialization
+  failure. Performance varies with the GPU, driver and image.
+- **Cut progress.** The console shows elapsed time, the current photo and the
+  active device. During edge refinement it also shows the current region.
+  The first file can take longer while the model loads.
 - AVIF encoding needs a CPU with AVX2. On older CPUs the
   tool says so instead of failing with a codec error.
 - JPEG encoding uses Jpegli with runtime SIMD selection, including SSE2 on x64.
   Scaled JPEG reads use MozJPEG, while full-size reads retain Zune. Ordinary
   JPEGs, JPEG-compressed PDF pages and `--max` use the same encoder. Quality
   still defaults to 85. File sizes can change, especially for fine text.
-- **Intel UHD and DirectML.** The built-in Intel UHD graphics is the least stable
-  DirectML backend: on some drivers the GPU backend runs out of memory
-  (`8007000E`) or the driver itself fails (`887A0020`, `887A0005`). SeaMaestro
-  detects both and continues on the CPU automatically (you will see a note), so
-  the job still finishes — but on the CPU a cut frame takes seconds instead of
-  fractions of a second. Nothing has to be configured for this: the fallback is
-  automatic. If a machine is known to fail on the GPU every single time, the
-  attempt can be skipped altogether with `epcpu` in the exe name or `--epcpu`.
+- If DirectML runs out of memory or reports a recognized device failure during
+  inference, SeaMaestro retries the frame on the CPU. This avoids further GPU
+  allocations, but the CPU can still need several GiB of system RAM.
+  On machines with frequent GPU failures, use `--epcpu` or put
+  `epcpu` in the executable name.
 - **AVIF alpha in viewers.** Some system viewers on Windows (including some
   versions of *Photos* and Explorer thumbnails) draw AVIF on a white or black
   background and do not show the transparency, while the file itself carries a
@@ -538,8 +662,12 @@ Requirements:
 - Windows 10/11
 - [vcpkg](https://github.com/microsoft/vcpkg) (manifest deps: HEIC/HEIF,
   AVIF, libjxl, Highway, pkgconf)
-- Visual C++ with C++17 support for the bundled Jpegli encoder
-- [NASM](https://www.nasm.us/) 2.14+ on `PATH` (dav1d/aom AV1 assembly)
+- Visual C++ with C++17 support for the bundled Jpegli encoder and LibRaw decoder
+- For Cut, the x64 CRT redistributable files from Visual Studio 2022 or 2026
+  Build Tools. The build verifies their Microsoft signatures using Windows
+  PowerShell. Use an x64 Developer Command Prompt to select the toolset.
+- [NASM](https://www.nasm.us/) 2.14+ on `PATH` for native SIMD code
+- Python 3.11+ for the Cut model preparation and verification steps only
 
 ```powershell
 # NASM (if not already installed)
@@ -558,12 +686,13 @@ $env:PKG_CONFIG_PATH = "$vcpkg\installed\x64-windows-static\lib\pkgconfig"
 # pkgconf from the vcpkg manifest must be discoverable
 $env:Path = "$vcpkg\installed\x64-windows-static\tools\pkgconf;$env:Path"
 
-cargo build --release
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --locked --release
 ```
 
-The release binary is built as a single static executable (static CRT). To
-enable static CRT on a fresh clone, create a local `.cargo/config.toml`
-(already gitignored) or export the flag:
+The executables use the static CRT. The separately loaded inference libraries
+have their own requirements. To persist the compiler flag across shells, add
+the following to the ignored `.cargo/config.toml` file.
 
 ```toml
 [target.x86_64-pc-windows-msvc]
@@ -576,8 +705,28 @@ Output: `target/release/SeaMaestro.exe`
 
 `build_cut.bat` builds both executables: it sets the model and calls
 `build_release.bat`, which runs the two cargo builds (light, then the cut build).
-The cut build needs the model and the inference runtime, which are **not** stored
-in the repository:
+The repository includes the inference DLLs. To reproduce the official model
+from a clean checkout, run these commands from the repository root in PowerShell.
+If you keep a custom model at `models\BEN2_Base.onnx`, use a fresh checkout
+for these commands. Preparation replaces the file at the chosen output path.
+
+```powershell
+$source = Join-Path $env:TEMP 'BEN2-upstream.onnx'
+curl.exe -fL 'https://huggingface.co/PramaLLC/BEN2/resolve/e48a20765fb421d19dcdb0bf3cc61e802ca5ec8f/BEN2_Base.onnx' -o $source
+if ($LASTEXITCODE) { throw 'BEN2 download failed' }
+python -I .github/scripts/ben2_fp32norm.py $source models/BEN2_Base.onnx
+if ($LASTEXITCODE) { throw 'BEN2 verification failed' }
+.\build_cut.bat
+if ($LASTEXITCODE) { throw 'Build failed' }
+python -I .github/scripts/ben2_fp32norm.py models/BEN2_Base.onnx dist/SeaMaestroCut.exe --verify-exe
+```
+
+The script checks the original file, converts the three decoder normalization
+blocks to FP32, and checks the result before saving it. The model weights stay
+unchanged. The final command verifies the model bytes inside the executable.
+No model download or Python installation is needed to run the executable.
+
+Local build commands with a prepared model
 
 ```bat
 build_cut.bat                     -> dist\SeaMaestro.exe + dist\SeaMaestroCut.exe
@@ -587,9 +736,10 @@ build_release.bat                 -> the worker: both cargo builds (needs SEAMAE
 
 Pinned inputs (their SHA-256 is verified on every CI build):
 
-- `models\BEN2_Base.onnx` — BEN2 matting model (MIT),
-  <https://huggingface.co/PramaLLC/BEN2> — 222 932 053 B, sha256
+- [Upstream BEN2](https://huggingface.co/PramaLLC/BEN2) (MIT), 222,932,053 bytes, SHA-256
   `22cea62108ff53b7ccc20f7a008bf30494228d84b1687f29ecbe76936a998101`
+- Prepared `models\BEN2_Base.onnx` (fp32norm), 222,932,029 bytes, SHA-256
+  `ef3a7961f4c4013a1fd1c9de39799143e76791e2b778e6a7a9dcc72bbc1af406`
 - `runtime\onnxruntime.dll`, `runtime\DirectML.dll`,
   `runtime\onnxruntime_providers_shared.dll` — the runtime that is embedded into
   the cut build (the `runtime\` folder of this repository)
@@ -610,8 +760,10 @@ SeaMaestro is licensed under the MIT License.
 
 ## Code signing policy
 
-Release binaries are currently unsigned. Each release is built locally or by the GitHub workflow and scanned with VirusTotal before upload; Windows SmartScreen may show an
-"Unknown publisher" warning on first run.
+Release binaries are currently unsigned. Windows SmartScreen may show an
+"Unknown publisher" warning on first run. The release workflow can submit the
+published executables to VirusTotal when a scan key is configured. A link
+based on a checksum alone does not confirm that a scan has completed.
 
 - **Committers and reviewers**: [Volodymyr Gumanyuk](https://github.com/SeaMaestro)
 - **Approvers**: [Volodymyr Gumanyuk](https://github.com/SeaMaestro)
@@ -623,7 +775,7 @@ Release binaries are currently unsigned. Each release is built locally or by the
 
 This project links several codec libraries, each under its own license
 (mostly permissive BSD/MIT/Apache): libjxl, libavif, libheif, libde265,
-libwebp, Jpegli, mozjpeg (libjpeg-turbo), dav1d, svt-av1, oxipng, zune-jpeg,
+libwebp, Jpegli, Rawler, LibRaw, mozjpeg (libjpeg-turbo), dav1d, svt-av1, oxipng, zune-jpeg,
 and others.
 
 HEIC/HEIF support uses libheif and libde265, both licensed under LGPL-3.0.

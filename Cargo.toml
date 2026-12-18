@@ -13,6 +13,8 @@ rust-version = "1.89"
 
 [dependencies]
 crc32fast = "1"
+gif = "0.14"
+png = "0.18"
 clap = { version = "4.6", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff", "bmp", "gif", "ico", "qoi", "tga", "pnm", "dds", "hdr", "exr", "ff"] }
 rayon = "1.12"
@@ -26,7 +28,6 @@ oxipng = "10.2"
 libheif-rs = { version = "2.7", features = ["image"] }
 rawler = "=0.8.0"
 exif = { package = "kamadak-exif", version = "0.6" }
-ico = "0.5"
 qoi = "0.4"
 anyhow = "1.0"
 fastrand = "2.5"
@@ -45,6 +46,9 @@ subsetter = { version = "0.2.6", default-features = false }
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
 ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["std", "api-24", "directml", "half", "load-dynamic"] }
 half = { version = "2.7", optional = true }
+
+[dev-dependencies]
+ico = "0.5"
 
 [features]
 default = []

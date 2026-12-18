@@ -328,6 +328,7 @@ fn exe_dir() -> PathBuf {
 }
 
 mod lang;
+mod animation;
 mod metadata;
 mod encode;
 mod decode;
@@ -423,15 +424,23 @@ fn cli_command() -> clap::Command {
         "{}\n{}\n{} Version: {}\n🖂  seamaestro@proton.me\n⎇  https://github.com/SeaMaestro/SeaMaestroResize",
         title, m.banner_tagline, m.banner_by, env!("CARGO_PKG_VERSION")
     ));
-    #[cfg(feature = "bg")]
-    {
-        cmd = cmd.after_help(format!("{}\n    {}", m.after_help, m.cut_example));
+    let lang = *LANG.read().unwrap();
+    let anim = animation::help(lang);
+    let mut examples = format!(
+        "{}\n\n  {}\n    gif / apng    {}\n    png / jpg / webp    {}\n    SeaMaestro_gif.exe   SeaMaestro_png.exe   SeaMaestro_animate_webp.exe\n    --animate --format webp --delay 500 --loop 0   =   animate_webp_delay500_loop0",
+        m.after_help, animation::label(lang), anim[4], anim[5],
+    );
+    if cfg!(feature = "bg") {
+        examples.push_str(&format!("\n    --cut    {}\n    {}", anim[6], m.cut_example));
+    } else {
+        examples.push_str(&format!("\n\n  {}", m.cut_hint));
     }
-    #[cfg(not(feature = "bg"))]
-    {
-        cmd = cmd.after_help(format!("{}\n\n  {}", m.after_help, m.cut_hint));
-    }
+    cmd = cmd.after_help(examples);
     cmd = cmd
+        .mut_arg("animate", |a| a.help(anim[0]).help_heading(m.h_resize))
+        .mut_arg("delay", |a| a.help(anim[1]).help_heading(m.h_resize))
+        .mut_arg("plays", |a| a.help(anim[2]).help_heading(m.h_resize))
+        .mut_arg("frames", |a| a.help(anim[3]).help_heading(m.h_resize))
         .mut_arg("size", |a| a.help(m.size_help).help_heading(m.h_resize))
         .mut_arg("max", |a| a.help(m.max_help).help_heading(m.h_resize))
         .mut_arg("dpi", |a| a.help(m.dpi_help).help_heading(m.h_print))
@@ -518,14 +527,14 @@ enum EpChoice {
 #[command(
     name = "SeaMaestro",
     version,
-    after_help = "INPUT: JPEG JXL PNG WebP AVIF ICO TIFF QOI BMP GIF SVG SVGZ HEIC HEIF HIF\nTGA PNM PBM PGM PPM PAM DDS HDR EXR FF\nRAW: CR2 CR3 CRW NEF NRW ARW SRF SR2 DNG RAF ORF PEF\nRW2 MRW MEF ERF KDC DCS DCR SRW IIQ 3FR MOS X3F ARI\n\
-    OUTPUT: webp jpeg avif png jxl ico tiff qoi bmp gif pdf\n\n  \
+    after_help = "INPUT: JPEG JXL PNG APNG WebP AVIF ICO TIFF QOI BMP GIF SVG SVGZ HEIC HEIF HIF\nTGA PNM PBM PGM PPM PAM DDS HDR EXR FF\nRAW: CR2 CR3 CRW NEF NRW ARW SRF SR2 DNG RAF ORF PEF\nRW2 MRW MEF ERF KDC DCS DCR SRW IIQ 3FR MOS X3F ARI\n\
+    OUTPUT: webp jpeg avif png apng jxl ico tiff qoi bmp gif pdf\n\n  \
     CLI EXAMPLES:\n    \
     SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg\n    \
-    SeaMaestro.exe --max 17MB *.jpg\n    \
+    SeaMaestro.exe --max 17MB photos\\\n    \
     SeaMaestro.exe --trim 20px --format png logo.png\n    \
     SeaMaestro.exe --merge --scan scans\\\n    \
-    type photo.jpg | SeaMaestro.exe --format webp > out.webp\n\n  \
+    cmd.exe /d /c \"SeaMaestro.exe --format webp < photo.jpg > out.webp\"\n\n  \
     EXE RENAME EXAMPLES (Windows):\n    \
     SeaMaestro_q80_w800_webp.exe      → quality 80, 800px wide, WebP\n    \
     SeaMaestro1920jpgq85.exe          → 1920px long edge, JPEG, quality 85\n    \
@@ -533,6 +542,14 @@ enum EpChoice {
     SeaMaestro_trim5p_png.exe         → trim transparent margins (+5%), PNG"
 )]
 struct Cli {
+    #[arg(long)]
+    animate: bool,
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(1..=655350))]
+    delay: Option<u32>,
+    #[arg(long = "loop", value_name = "N")]
+    plays: Option<u16>,
+    #[arg(long, alias = "extract-frames")]
+    frames: bool,
     #[arg(long, help_heading = "RESIZE")]
     size: Option<String>,
     #[arg(long, value_name = "SIZE", help_heading = "RESIZE")]
@@ -540,7 +557,7 @@ struct Cli {
     #[arg(long, default_value_t = 300, help_heading = "PRINT",
           help = "DPI written into the file when a print size in cm/mm is used: w20cm, w200mm, h10cm (default 300)")]
     dpi: u32,
-    #[arg(long, default_value_t = 85, help_heading = "RESIZE")]
+    #[arg(long, default_value_t = 85, value_parser = clap::value_parser!(u8).range(1..=100), help_heading = "RESIZE")]
     quality: u8,
     #[arg(long, value_enum, help_heading = "RESIZE")]
     format: Option<ImageFormat>,
@@ -612,6 +629,7 @@ struct Cli {
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(crate) struct Config {
+    motion: animation::Options,
     pub(crate) lang: lang::Lang,
     target_size: Option<Size>,
     pub(crate) quality: u8,
@@ -814,7 +832,7 @@ pub(crate) enum ImageFormat {
     #[clap(name = "webp")] WebP,
     #[clap(name = "jpeg", alias = "jpg")] Jpeg,
     #[clap(name = "avif")] Avif,
-    #[clap(name = "png")] Png,
+    #[clap(name = "png", alias = "apng")] Png,
     #[clap(name = "ico")] Ico,
     #[clap(name = "tiff", alias = "tif")] Tiff,
     #[clap(name = "qoi")] Qoi,
@@ -845,7 +863,7 @@ impl ImageFormat {
             "webp" => Some(ImageFormat::WebP),
             "jpeg" | "jpg" => Some(ImageFormat::Jpeg),
             "avif" => Some(ImageFormat::Avif),
-            "png" => Some(ImageFormat::Png),
+            "png" | "apng" => Some(ImageFormat::Png),
             "ico" => Some(ImageFormat::Ico),
             "tiff" | "tif" => Some(ImageFormat::Tiff),
             "qoi" => Some(ImageFormat::Qoi),
@@ -861,6 +879,9 @@ impl ImageFormat {
     }
     fn carries_alpha(&self) -> bool {
         !matches!(self, ImageFormat::Jpeg | ImageFormat::Pdf)
+    }
+    fn preserves_16bit(&self) -> bool {
+        matches!(self, ImageFormat::Png | ImageFormat::Tiff)
     }
 }
 
@@ -973,7 +994,7 @@ fn normalize_oneline_args_with_exists(
         if let Some(body) = a.strip_prefix("--") {
             if !body.is_empty() && !body.contains('=') {
                 let mut matched = None;
-                for key in ["bg", "ep", "threads", "max", "trim"] {
+                for key in ["bg", "ep", "threads", "max", "trim", "delay", "loop"] {
                     if let Some(rest) = body.strip_prefix(key) {
                         if !rest.is_empty() {
                             matched = Some(format!("--{}={}", key, rest));
@@ -996,6 +1017,7 @@ fn normalize_oneline_args_with_exists(
 
 pub(crate) fn config_default() -> Config {
     Config {
+        motion: animation::Options::default(),
         lang: lang::Lang::En,
         target_size: None,
         quality: 85,
@@ -1057,7 +1079,14 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
         matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
     };
 
+    config.motion.animate |= cli.animate;
+    config.motion.frames |= cli.frames;
+    config.motion.delay = cli.delay.or(config.motion.delay);
+    config.motion.plays = cli.plays.or(config.motion.plays);
+    config.motion.explicit_cut |= cli.cut;
+    config.motion.cut_options |= ["soft","hard","de_fringe","ep","threads","tile","no_refine"].into_iter().any(vs);
     if vs("dpi") {
+        config.motion.dpi = true;
         if cli.dpi < 1 || cli.dpi > 10_000 {
             anyhow::bail!("{}", msg().err_dpi_range.replacen("{}", &cli.dpi.to_string(), 1));
         }
@@ -1153,6 +1182,8 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
     }
     let format_set = vs("format");
     if format_set {
+        config.motion.named = true;
+        config.motion.apng = matches.get_raw("format").and_then(|mut it| it.next()).is_some_and(|s| s == "apng");
         if let Some(f) = cli.format {
             config.format = f;
         }
@@ -1233,12 +1264,10 @@ fn run() -> Result<Config> {
             }
         }
         resolve_print(&mut config)?;
-        if config.merge {
-            config.format = ImageFormat::Pdf;
-        }
+        animation::resolve_merge(&mut config)?;
         validate_max_config(&config)?;
 
-        let collected = collect_input_files(&cli.files);
+        let mut collected = collect_input_files(&cli.files);
         if collected.had_errors {
             HAD_ERRORS.store(true, Ordering::Relaxed);
         }
@@ -1277,7 +1306,13 @@ fn run() -> Result<Config> {
                     stdin_buf = Some(buf);
                 }
             }
+        if let Some(data) = &stdin_buf {
+            animation::check_stdin(&config, data)?;
+        }
         if collected.supplied_count > 0 {
+            if animation::dispatch(&mut collected, &config)? {
+                return Ok(config);
+            }
             resolve_invocation_output(&mut config, &collected)?;
         }
         if collected.entries.is_empty() && stdin_buf.is_none() {
@@ -1310,6 +1345,10 @@ fn run() -> Result<Config> {
         }
         banner(&config);
         if let Some(buf) = stdin_buf {
+            #[cfg(feature = "bg")]
+            if config.cut {
+                cut::init_ort()?;
+            }
             let held = stdin_permit.as_ref();
             if config.output.is_none() {
                 run_safely(|| process_and_write_stdout(&buf, &config, held))?;
@@ -1351,10 +1390,15 @@ fn run() -> Result<Config> {
     let mut config = Config::from_exe_name()?;
     rename::apply_cut_format_default(&mut config);
     set_lang(config.lang);
-    if config.merge {
-        config.format = ImageFormat::Pdf;
-    }
+    animation::resolve_merge(&mut config)?;
     validate_max_config(&config)?;
+    let mut collected = collect_input_files(&args[1..]);
+    if collected.had_errors {
+        HAD_ERRORS.store(true, Ordering::Relaxed);
+    }
+    if !collected.entries.is_empty() && animation::dispatch(&mut collected, &config)? {
+        return Ok(config);
+    }
     if config.cut && !config.format.carries_alpha() && config.bg_color.is_none() {
         config.bg_color = Some("white".to_string());
         eprintln!("  {}", msg().note_drop_bg_white);
@@ -1390,10 +1434,6 @@ fn run() -> Result<Config> {
         return Ok(config);
     }
 
-    let collected = collect_input_files(&args[1..]);
-    if collected.had_errors {
-        HAD_ERRORS.store(true, Ordering::Relaxed);
-    }
     if collected.entries.is_empty() {
         eprintln!("  {}", msg().no_valid_files);
         HAD_ERRORS.store(true, Ordering::Relaxed);
@@ -1601,7 +1641,7 @@ fn resolve_invocation_output(config: &mut Config, collected: &CollectedInputs) -
 }
 
 const SUPPORTED_INPUT_EXTS: &[&str] = &[
-    "jpg","jpeg","png","webp","avif","jxl","ico","tiff","tif","qoi","bmp","gif",
+    "jpg","jpeg","png","apng","webp","avif","jxl","ico","tiff","tif","qoi","bmp","gif",
     "heic","heif","hif",
     "cr2","cr3","crw","nef","nrw",
     "arw","srf","sr2","dng",
@@ -2386,10 +2426,10 @@ fn make_progress_bar(total: usize, is_cut: bool) -> Option<ProgressBar> {
 fn process_all(entries: Vec<InputEntry>, config: &Config) {
     #[cfg(all(feature = "bg", target_os = "windows"))]
     if config.cut {
-        if let Err(err) =
-            crate::ort_runtime::ensure_runtime().and_then(|path| crate::ort_runtime::prepare(&path))
-        {
-            eprintln!("{err:#}");
+        if let Err(err) = cut::init_ort() {
+            eprintln!("  {} {err:#}", msg().mayday_captain);
+            HAD_ERRORS.store(true, Ordering::Relaxed);
+            return;
         }
     }
     let total = entries.len();
@@ -5010,7 +5050,7 @@ fn preflight_with_orient(
         native
     };
     let ((tw, th), exact) = svg_target_dims(logical, config.target_size.as_ref());
-    let exact = exact && config.trim.is_none();
+    let exact = exact && config.trim.is_none() && !config.crop;
     let skip_dct = (matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan))
         || (config.cut && config.trim.is_some())
         || (matches!(config.target_size, Some(Size::Percent(_)))
@@ -5037,8 +5077,13 @@ fn preflight(raw: &[u8], config: &Config, is_svg: bool, native: (u32, u32)) -> P
 }
 
 fn downscale_depth(img: image::DynamicImage, config: &Config) -> image::DynamicImage {
-    if config.format == ImageFormat::Png {
-        return img;
+    if config.format.preserves_16bit() {
+        // Integer exports use the normalized 0..1 range. PNG cannot store floats.
+        return match img.color() {
+            image::ColorType::Rgb32F => image::DynamicImage::ImageRgb16(img.into_rgb16()),
+            image::ColorType::Rgba32F => image::DynamicImage::ImageRgba16(img.into_rgba16()),
+            _ => img,
+        };
     }
     match img.color() {
         image::ColorType::L16 => image::DynamicImage::ImageLuma8(img.to_luma8()),
@@ -5081,12 +5126,13 @@ fn smart_decode(
         let (img, icc, exif) = j.decode(config.keep_exif)?;
         return Ok(Decoded { img, icc, exif, permit: None });
     }
-    let (img, icc, exif) = decode_image(
+    let (img, icc, exif) = crate::decode::decode_image_profiled(
         raw,
         path,
         svg_render.map(|((w, h), _)| (w, h)),
         svg.map(|s| &s.tree),
         config.keep_exif,
+        config.profile,
     )?;
     Ok(Decoded { img, icc, exif, permit: None })
 }
@@ -5097,6 +5143,7 @@ fn encode_need_for(w: u32, h: u32, format: ImageFormat) -> u64 {
         ImageFormat::Avif => (4, 128),
         ImageFormat::Jxl => (16, 512),
         ImageFormat::WebP | ImageFormat::Png | ImageFormat::Pdf => (3, 64),
+        ImageFormat::Tiff => (2, 16),
         _ => (1, 16),
     };
     target_raster.saturating_mul(out_mult).saturating_add(out_oh * 1024 * 1024)
@@ -5126,7 +5173,7 @@ fn probe_resize_pixel_info(raw: &[u8], is_svg: bool, config: &Config) -> (u64, u
         };
         let eff_bpp = if config.cut {
             4
-        } else if config.format == ImageFormat::Png {
+        } else if config.format.preserves_16bit() {
             raw_bpp
         } else {
             raw_bpp.min(4)
@@ -5531,8 +5578,8 @@ fn post_decode_stage_need(
     let eff_alpha = has_alpha || config.cut;
     let eff_bpp = if config.cut {
         4
-    } else if config.format == ImageFormat::Png {
-        bpp
+    } else if config.format.preserves_16bit() {
+        bpp.min(8)
     } else {
         bpp.min(4)
     };
@@ -5716,14 +5763,14 @@ fn finish_pipeline_stages(
                     margin,
                     dpi: config.dpi,
                     pad_scale: config.trim_pad_scale,
-                    downscale_to_8bit: config.format != ImageFormat::Png,
+                    downscale_to_8bit: !config.format.preserves_16bit(),
                 },
                 crate::decode::max_alloc(),
                 |peak| stage_budget.ensure_peak(peak),
             )?;
             decoded.img = outcome.img;
             trim_handled_resize = outcome.handled_resize;
-            trim_downscaled_depth = outcome.handled_resize && config.format != ImageFormat::Png;
+            trim_downscaled_depth = outcome.handled_resize && !config.format.preserves_16bit();
             if let Some((w0, h0, tw, th)) = outcome.upscale {
                 if upscale.is_none() {
                     upscale = Some(UpscaleNote { w0, h0, tw, th });
@@ -6441,7 +6488,9 @@ fn apply_stage_resize(
     preflight: &Preflight,
     mut stage_budget: Option<&mut StageBudget<'_>>,
 ) -> Result<(image::DynamicImage, Option<UpscaleNote>)> {
-    if preflight.dct_n.is_some() && matches!(size, Size::Percent(_)) {
+    // Scaled JPEG blocks round up. Reuse the oriented source ratio unless
+    // a crop/trim changed the geometry or a two-sided cover crop is needed.
+    if preflight.dct_n.is_some() && preflight.exact {
         let (tw, th) = preflight.target;
         if img.width() == tw && img.height() == th {
             return Ok((img, None));
@@ -13670,6 +13719,56 @@ mod trim_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quality_range_is_checked_before_encoding() {
+        for value in ["0", "101", "256"] {
+            assert!(cli_command().try_get_matches_from(["SeaMaestro", "--quality", value]).is_err());
+        }
+        for value in ["1", "85", "100"] {
+            assert!(cli_command().try_get_matches_from(["SeaMaestro", "--quality", value]).is_ok());
+        }
+    }
+
+    #[test]
+    fn integer_exports_normalize_hdr_and_preserve_16bit_inputs() {
+        let mut c = config_default();
+        let src = image::DynamicImage::ImageRgb32F(image::Rgb32FImage::from_pixel(
+            1, 1, image::Rgb([-0.5, 0.5, 1.5]),
+        ));
+        for format in [ImageFormat::Png, ImageFormat::Tiff] {
+            c.format = format;
+            let normalized = downscale_depth(src.clone(), &c);
+            assert_eq!(normalized.as_rgb16().unwrap().as_raw(), &[0u16, 32768, 65535]);
+            let bytes = crate::encode::encode_to_vec(&normalized, &c, None, None).unwrap();
+            let decoded = crate::decode::decode_with_limits(&bytes).unwrap().0;
+            assert_eq!(downscale_depth(decoded, &c), normalized);
+        }
+    }
+
+    #[test]
+    fn jpeg_scaled_blocks_do_not_change_aspect_ratio() {
+        let photo = image::DynamicImage::new_rgb8(1500, 1125);
+        let jpeg = crate::encode::encode_to_vec(&photo, &config_default(), None, None).unwrap();
+        let mut c = config_default();
+        c.format = ImageFormat::Png;
+        for (size, target) in [
+            (Size::Width(400), (400, 300)),
+            (Size::Height(600), (800, 600)),
+            (Size::LongEdge(512), (512, 384)),
+            (Size::MaxLongEdge(500), (500, 375)),
+            (Size::Dimensions(400, 400), (400, 400)),
+        ] {
+            c.target_size = Some(size);
+            let (mut d, note) = run_pipeline(&jpeg, &c, None, None, None, None).unwrap();
+            assert_eq!((d.img.width(), d.img.height()), target);
+            assert!(note.is_none());
+            d.release_permit();
+        }
+        c.crop = true;
+        c.target_size = Some(Size::Width(400));
+        assert!(!preflight_with_orient(true, &c, false, (1500, 1125), None).exact);
     }
 
     #[test]
