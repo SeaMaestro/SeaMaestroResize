@@ -23,6 +23,7 @@ dependencies = [
  "libc",
  "libheif-rs",
  "libjxl-sys",
+ "libwebp-sys",
  "mimalloc",
  "mozjpeg-sys",
  "ort",

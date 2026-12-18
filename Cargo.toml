@@ -21,6 +21,7 @@ libc = "0.2"
 libavif-sys = { path = "vendor/libavif-sys" }
 libjxl-sys = { path = "vendor/libjxl-sys" }
 webp = "0.3"
+libwebp-sys = "0.9.6" # Decode into the final image buffer using webp's existing native library.
 oxipng = "10.2"
 libheif-rs = { version = "2.7", features = ["image"] }
 rawler = "=0.8.0"

@@ -1148,6 +1148,7 @@ fn decode_with_limits_fmt(
         Some(f) => image::ImageReader::with_format(std::io::Cursor::new(raw), f),
         None => image::ImageReader::new(std::io::Cursor::new(raw)).with_guessed_format()?,
     };
+    let is_webp = reader.format() == Some(image::ImageFormat::WebP);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
@@ -1166,8 +1167,55 @@ fn decode_with_limits_fmt(
             | image::ExtendedColorType::Bgra8
     );
     let icc = if keep_icc { decoder.icc_profile()? } else { None };
+    if is_webp {
+        if decoder.total_bytes() > runtime_limits().max_alloc {
+            return Err(image::ImageError::Limits(image::error::LimitError::from_kind(
+                image::error::LimitErrorKind::InsufficientMemory,
+            )));
+        }
+        if let Some(img) = decode_static_webp(raw, decoder.dimensions(), decoder.color_type()) {
+            return Ok((img, icc));
+        }
+    }
     let img = image::DynamicImage::from_decoder(decoder)?;
     Ok((img, icc))
+}
+
+// Keep the image reader's limits, metadata and animation handling. Only replace
+// the pixel decode when both readers agree on the exact output layout.
+fn decode_static_webp(
+    raw: &[u8],
+    dims: (u32, u32),
+    color: image::ColorType,
+) -> Option<image::DynamicImage> {
+    let features = webp::BitstreamFeatures::new(raw)?;
+    let (w, h) = dims;
+    if features.has_animation() || (features.width(), features.height()) != dims {
+        return None;
+    }
+    let decode = match (color, features.has_alpha()) {
+        (image::ColorType::Rgb8, false) => libwebp_sys::WebPDecodeRGBInto,
+        (image::ColorType::Rgba8, true) => libwebp_sys::WebPDecodeRGBAInto,
+        _ => return None,
+    };
+    let stride = w.checked_mul(u32::from(color.bytes_per_pixel()))?;
+    let len = usize::try_from(u64::from(stride) * u64::from(h)).ok()?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0);
+    // SAFETY: raw and pixels are disjoint, live for the call, and described by
+    // their exact byte lengths. The checked stride covers one full RGB(A) row.
+    let ptr = unsafe {
+        decode(raw.as_ptr(), raw.len(), pixels.as_mut_ptr(), len, i32::try_from(stride).ok()?)
+    };
+    if ptr != pixels.as_mut_ptr() {
+        return None;
+    }
+    if features.has_alpha() {
+        image::RgbaImage::from_raw(w, h, pixels).map(image::DynamicImage::ImageRgba8)
+    } else {
+        image::RgbImage::from_raw(w, h, pixels).map(image::DynamicImage::ImageRgb8)
+    }
 }
 
 fn decode_jpeg_fast(raw: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
@@ -2403,6 +2451,25 @@ mod tests {
         raw[4..8].copy_from_slice(b"ftyp");
         raw[8..12].copy_from_slice(b"heic");
         assert!(!is_avif(&raw), "heic must not be routed to the avif decoder");
+    }
+
+    #[test]
+    fn static_webp_pixels_match_the_reader_for_odd_rgb_and_rgba() {
+        let rgb: Vec<u8> = (0..17 * 13 * 3).map(|i| (i * 131) as u8).collect();
+        let rgba: Vec<u8> = (0..17 * 13 * 4).map(|i| (i * 137) as u8).collect();
+        for encoder in [
+            webp::Encoder::from_rgb(&rgb, 17, 13),
+            webp::Encoder::from_rgba(&rgba, 17, 13),
+        ] {
+            for raw in [encoder.encode(85.0), encoder.encode_lossless()] {
+                let expected = image::load_from_memory_with_format(&raw, image::ImageFormat::WebP).unwrap();
+                let fast = decode_static_webp(&raw, (17, 13), expected.color()).unwrap();
+                assert_eq!(fast, expected);
+                assert_eq!(decode_with_limits(&raw).unwrap().0, expected);
+                assert!(decode_static_webp(&raw, (13, 17), expected.color()).is_none());
+                assert!(decode_static_webp(&raw[..raw.len() / 2], (17, 13), expected.color()).is_none());
+            }
+        }
     }
 
     #[test]

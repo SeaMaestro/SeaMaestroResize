@@ -630,6 +630,9 @@ impl Drop for JxlRunnerGuard {
 
 #[allow(clippy::too_many_arguments)]
 fn encode_jxl_raw(raw: &[u8], w: u32, h: u32, channels: u32, quality: u8, lossless: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
+    // libjxl maps quality 100 to distance zero. It requires the lossless
+    // frame flag and original profile to be selected together for that case.
+    let lossless = lossless || quality == 100;
     unsafe {
         let enc_ptr = JxlEncoderCreate(std::ptr::null());
         if enc_ptr.is_null() {
@@ -683,6 +686,16 @@ fn encode_jxl_raw(raw: &[u8], w: u32, h: u32, channels: u32, quality: u8, lossle
                 anyhow::bail!("JXL encode failed: JxlEncoderSetFrameLossless: {}", res);
             }
         } else {
+            // Effort controls the search cost independently of the requested
+            // perceptual distance. Leave lossless on its original compression preset.
+            let res = JxlEncoderFrameSettingsSetOption(
+                frame_settings,
+                JxlEncoderFrameSettingId_JXL_ENC_FRAME_SETTING_EFFORT,
+                5,
+            );
+            if res != JxlEncoderStatus_JXL_ENC_SUCCESS {
+                anyhow::bail!("JXL encode failed: setting effort: {}", res);
+            }
             let distance = JxlEncoderDistanceFromQuality(quality.clamp(1, 100) as f32);
             let res = JxlEncoderSetFrameDistance(frame_settings, distance);
             if res != JxlEncoderStatus_JXL_ENC_SUCCESS {
@@ -775,6 +788,21 @@ mod tests {
             *px = Rgba([200, 30, 30, alpha]);
         }
         img
+    }
+
+    #[test]
+    fn jxl_quality_100_uses_the_lossless_stream() {
+        let rgba = sample_rgba(13, 9);
+        let original = image::DynamicImage::ImageRgba8(rgba);
+        for img in [
+            DynamicImage::ImageLuma8(original.to_luma8()),
+            DynamicImage::ImageRgb8(original.to_rgb8()),
+            original,
+        ] {
+            let explicit = super::encode_jxl_to_vec(&img, 85, true, None, None).unwrap();
+            let q100 = super::encode_jxl_to_vec(&img, 100, false, None, None).unwrap();
+            assert_eq!(q100, explicit);
+        }
     }
 
     #[test]
