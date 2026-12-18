@@ -633,6 +633,8 @@ pub(crate) struct Config {
     merge: bool,
     output_is_dir: bool,
     pub(crate) cut: bool,
+    #[cfg(feature = "bg")]
+    cut_progress: Option<(ProgressBar, usize)>,
     pub(crate) ep: u8,
     pub(crate) threads: usize,
     pub(crate) de_fringe: bool,
@@ -1015,6 +1017,8 @@ pub(crate) fn config_default() -> Config {
         merge: false,
         output_is_dir: false,
         cut: false,
+        #[cfg(feature = "bg")]
+        cut_progress: None,
         ep: 0,
         threads: 0,
         de_fringe: true,
@@ -2334,17 +2338,45 @@ fn write_preview_avoiding(
     Ok(())
 }
 
+#[cfg(feature = "bg")]
+fn cut_frame_config(config: &Config, pb: &Option<ProgressBar>, index: usize) -> Option<Config> {
+    let bar = pb.as_ref().filter(|_| config.cut)?;
+    let mut frame = config.clone();
+    frame.cut_progress = Some((bar.clone(), index + 1));
+    Some(frame)
+}
+
+fn finish_voyage(is_cut: bool, success: bool) {
+    if !is_cut {
+        eprintln!("  {}", random_funny_message());
+    } else if success && !HAD_ERRORS.load(Ordering::Relaxed) {
+        eprintln!("  {}", msg().cut_done);
+    }
+}
+
 fn make_progress_bar(total: usize, is_cut: bool) -> Option<ProgressBar> {
     if !std::io::stderr().is_terminal() {
         return None;
     }
     let pb = ProgressBar::new(total as u64);
+    // A file count cannot predict model startup or how many regions need refinement.
+    let template = if is_cut {
+        if pb.is_hidden() {
+            return None;
+        }
+        if total > 1 {
+            pb.set_prefix(msg().cut_processed);
+            "{spinner:.green} [{elapsed}] {msg} · {prefix} {pos}/{len}"
+        } else {
+            "{spinner:.green} [{elapsed}] {msg}"
+        }
+    } else {
+        "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}"
+    };
     pb.set_style(
-        ProgressStyle::with_template(
-            "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}",
-        )
-        .unwrap()
-        .progress_chars("█▓▒░ "),
+        ProgressStyle::with_template(template)
+            .unwrap()
+            .progress_chars("█▓▒░ "),
     );
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
     pb.set_message(if is_cut { msg().progress_cutting } else { msg().progress_resizing });
@@ -2791,6 +2823,10 @@ fn process_files_with_shared(
                     if idx >= final_tasks.len() { break; }
                     let (input, final_path) = &final_tasks[idx];
 
+                    #[cfg(feature = "bg")]
+                    let frame = cut_frame_config(config, pb, idx);
+                    #[cfg(feature = "bg")]
+                    let config = frame.as_ref().unwrap_or(config);
                     let result = run_safely(|| process_image(input, config, final_path, preview_avoid));
 
                     let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2818,11 +2854,11 @@ fn process_files_with_shared(
                             else { m.remark_gain };
                             let change_pct = ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
                             let diff_str = if out_size < in_size {
-                                m.diff_down
+                                (if config.cut { "-{}, -{:.0}%" } else { m.diff_down })
                                     .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
                                     .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
                             } else {
-                                m.diff_up
+                                (if config.cut { "+{}, +{:.0}%" } else { m.diff_up })
                                     .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
                                     .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
                             };
@@ -2934,6 +2970,11 @@ fn process_files_with_shared(
         (String::new(), 0.0, "=")
     };
 
+    let arrow = if config.cut {
+        if in_total > out_total { "-" } else { "+" }
+    } else {
+        arrow
+    };
     if in_total == out_total {
         eprintln!("  {}", m.cargo_line_nochange
             .replacen("{}", &human_size(in_total), 1)
@@ -2947,7 +2988,7 @@ fn process_files_with_shared(
             .replacen("{:.0}", &format!("{:.0}", pct_total), 1));
     }
     eprintln!("  {}", m.output_label.replacen("{}", &output_base.display().to_string(), 1));
-    eprintln!("  {}", random_funny_message());
+    finish_voyage(config.cut, errors == 0);
     if errors > 0 {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -6229,6 +6270,10 @@ fn process_image(
         run_pipeline_owned_with_evict(raw, config, input, svg, svg_render, file_permit, None)?;
     let pipeline_secs = t_pipeline.elapsed();
     ensure_dir(&out_path)?;
+    #[cfg(feature = "bg")]
+    if config.cut {
+        cut::saving(config);
+    }
     let t_encode = std::time::Instant::now();
     let published = save_image(
         &decoded.img,
@@ -7503,6 +7548,10 @@ fn merge_groups_to_pdfs(
         let out_name = planned_groups[item.group_idx].out_name.as_str();
         let name = entry.file.file_name().unwrap_or_default().to_string_lossy();
         let in_size = fs::metadata(fs_path(&entry.file)).map(|mt| mt.len()).unwrap_or(1);
+        #[cfg(feature = "bg")]
+        let frame = cut_frame_config(config, pb, flat_idx);
+        #[cfg(feature = "bg")]
+        let config = frame.as_ref().unwrap_or(config);
         let res = run_safely(|| process_one_to_pdf(entry, config))
             .map_err(|e| format!("{:#}", e));
 
@@ -7529,11 +7578,11 @@ fn merge_groups_to_pdfs(
                 let change_pct =
                     ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
                 let diff_str = if out_size < in_size {
-                    m.diff_down
+                    (if config.cut { "-{}, -{:.0}%" } else { m.diff_down })
                         .replacen("{}", &human_size(in_size.saturating_sub(out_size)), 1)
                         .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
                 } else {
-                    m.diff_up
+                    (if config.cut { "+{}, +{:.0}%" } else { m.diff_up })
                         .replacen("{}", &human_size(out_size.saturating_sub(in_size)), 1)
                         .replacen("{:.0}", &format!("{:.0}", change_pct), 1)
                 };
@@ -7811,22 +7860,10 @@ fn process_merge_with_dirs(
 
     captain_log(total);
 
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let pb: Option<ProgressBar> = if stderr_is_tty {
-        let pb = ProgressBar::new(total as u64);
-        pb.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}",
-            )
-            .unwrap()
-            .progress_chars("█▓▒░ "),
-        );
-        pb.enable_steady_tick(std::time::Duration::from_millis(100));
-        pb.set_message(msg().progress_pdf);
-        Some(pb)
-    } else {
-        None
-    };
+    let pb = make_progress_bar(total, config.cut);
+    if let Some(bar) = pb.as_ref().filter(|_| !config.cut) {
+        bar.set_message(msg().progress_pdf);
+    }
 
     let progress = AtomicUsize::new(0);
     let stat_in = AtomicU64::new(0);
@@ -7926,6 +7963,11 @@ fn process_merge_with_dirs(
         (String::new(), 0.0, "=")
     };
 
+    let arrow = if config.cut {
+        if in_total > out_total { "-" } else { "+" }
+    } else {
+        arrow
+    };
     if in_total == out_total {
         eprintln!("  {}", m.cargo_line_nochange
             .replacen("{}", &human_size(in_total), 1)
@@ -7951,7 +7993,7 @@ fn process_merge_with_dirs(
         }
     }
 
-    eprintln!("  {}", random_funny_message());
+    finish_voyage(config.cut, error_list.is_empty());
     if !error_list.is_empty() {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }

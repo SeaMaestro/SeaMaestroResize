@@ -801,6 +801,8 @@ mod tests {
             merge: false,
             output_is_dir: false,
             cut: false,
+            #[cfg(feature = "bg")]
+            cut_progress: None,
             ep: 0,
             threads: 0,
             de_fringe: true,

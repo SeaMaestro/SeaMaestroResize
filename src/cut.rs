@@ -120,21 +120,74 @@ fn create_session(use_dml: bool, threads: usize) -> Result<Session> {
         .context(crate::msg().err_session_create)
 }
 
-fn build_session(ep_choice: u8, threads: usize) -> Result<(Session, &'static str)> {
+fn session_ready(config: &Config, backend: &str, started: Instant) {
+    note(
+        config,
+        &crate::msg()
+            .session_ready
+            .replacen("{}", backend, 1)
+            .replacen("{}", model_name(), 1)
+            .replacen("{}", &format!("{:.1}", started.elapsed().as_secs_f64()), 1),
+    );
+}
+
+// Only the worker holding SESSION reports the active inference stage. The
+// outer progress bar counts completed files separately, including in batches.
+fn note(config: &Config, text: &str) {
+    if let Some((bar, _)) = &config.cut_progress {
+        bar.println(text);
+    } else {
+        eprintln!("{text}");
+    }
+}
+
+fn stage(config: &Config, text: &str) {
+    if let Some((bar, current)) = &config.cut_progress {
+        let total = bar.length().unwrap_or(1);
+        bar.set_message(format!("{} {current}/{total} · {text}", crate::msg().cut_photo));
+    } else {
+        eprintln!("  {text}");
+    }
+}
+
+pub(crate) fn saving(config: &Config) {
+    // In a batch another worker may already be running inference on the next photo.
+    if let Some((bar, _)) = &config.cut_progress {
+        if bar.length() != Some(1) {
+            return;
+        }
+    }
+    let format = config.format.extension().to_ascii_uppercase();
+    stage(config, &crate::msg().progress_save.replacen("{}", &format, 1));
+}
+
+fn region(config: &Config, is_dml: bool, label: &str, current: usize, total: usize) {
+    let device = if is_dml { "GPU" } else { "CPU" };
+    if config.cut_progress.is_some() {
+        stage(config, &format!("{device} · {label} {current}/{total}"));
+    } else if current == 1 {
+        // A redirected log needs just one line, even for a very large tiled image.
+        stage(config, &format!("{device} · {label} (×{total})"));
+    }
+}
+
+fn build_session(ep_choice: u8, threads: usize, config: &Config) -> Result<(Session, &'static str)> {
     if ep_choice == EP_CPU {
+        note(config, crate::msg().cold_start_cpu);
+        stage(config, &format!("CPU · {}", crate::msg().progress_start));
         return Ok((create_session(false, threads)?, "CPU"));
     }
+    note(config, crate::msg().cold_start_gpu);
+    stage(config, &format!("GPU · {}", crate::msg().progress_start));
     match create_session(true, threads) {
         Ok(session) => Ok((session, "DirectML")),
         Err(err) if ep_choice == EP_DML => {
             Err(err.context(crate::msg().err_dml_requested))
         }
         Err(err) => {
-            eprintln!(
-                "{}",
-                crate::msg().note_dml_fallback.replacen("{}", &format!("{err:#}"), 1)
-            );
-            Ok((create_session(false, threads)?, "CPU (DirectML fallback)"))
+            note(config, &crate::msg().note_dml_fallback.replacen("{}", &format!("{err:#}"), 1));
+            stage(config, &format!("CPU · {}", crate::msg().progress_start));
+            Ok((create_session(false, threads)?, "CPU"))
         }
     }
 }
@@ -990,27 +1043,28 @@ fn refine_edge_logits(
     height: u32,
     cap: usize,
     is_dml: bool,
+    config: &Config,
 ) -> Result<(usize, u32)> {
-    if cpu_refine_note_once(is_dml) {
-        eprintln!("  {}", crate::msg().note_cpu_refine_slow);
-    }
     let (scale, picked) = match refine_plan(coarse, width, height, cap) {
         RefinePlan::Empty => return Ok((0, 1)),
         RefinePlan::Capped => {
-            let note = if is_dml {
+            let reason = if is_dml {
                 crate::msg().note_refine_skip_dml
             } else {
                 crate::msg().note_refine_skip_cpu
             };
-            eprintln!("  {}", note);
+            note(config, reason);
             return Ok((0, 1));
         }
         RefinePlan::Scaled(scale, picked) => (scale, picked),
     };
+    if cpu_refine_note_once(is_dml) {
+        note(config, crate::msg().note_cpu_refine_slow);
+    }
     if scale > 1 {
-        eprintln!(
-            "  {}",
-            crate::msg()
+        note(
+            config,
+            &crate::msg()
                 .note_refine_scaled
                 .replacen("{}", &scale.to_string(), 1)
                 .replacen("{}", &picked.len().to_string(), 1)
@@ -1033,7 +1087,8 @@ fn refine_edge_logits(
     let mut value = vec![0f32; full.len()];
     let mut weight_total = vec![0f32; full.len()];
     let patch_side = INPUT_SIZE as u32 * scale;
-    for (x, y, _) in &picked {
+    for (i, (x, y, _)) in picked.iter().enumerate() {
+        region(config, is_dml, crate::msg().progress_edges, i + 1, picked.len());
         let patch_width = patch_side.min(width - x);
         let patch_height = patch_side.min(height - y);
         let patch = img.crop_imm(*x, *y, patch_width, patch_height);
@@ -1107,16 +1162,18 @@ struct FrameLogits {
 fn frame_logits(
     session: &mut Session,
     img: &DynamicImage,
-    tiled: bool,
     cap: usize,
     is_dml: bool,
-    no_refine: bool,
-    profile: bool,
+    config: &Config,
+    retry: bool,
 ) -> Result<FrameLogits> {
     let width = img.width();
     let height = img.height();
     let tile = INPUT_SIZE as u32;
-    if !tiled || (width <= tile && height <= tile) {
+    if !config.tile || (width <= tile && height <= tile) {
+        let device = if is_dml { "GPU" } else { "CPU" };
+        let task = if retry { crate::msg().progress_retry } else { crate::msg().progress_mask };
+        stage(config, &format!("{device} · {task}"));
         let t_infer = std::time::Instant::now();
         let mut logits = infer(session, preprocess(img)?)?;
         suppress_outer_border_spike(&mut logits, INPUT_SIZE, INPUT_SIZE, BorderMask::ALL);
@@ -1125,7 +1182,7 @@ fn frame_logits(
         let t_refine = std::time::Instant::now();
         let coarse = post_alpha(logits);
         let coarse_max = grid_extreme(&coarse, INPUT_SIZE, 1, false);
-        let (refined, scale) = if (width > tile || height > tile) && !no_refine {
+        let (refined, scale) = if (width > tile || height > tile) && !config.no_refine {
             refine_edge_logits(
                 session,
                 img,
@@ -1136,11 +1193,12 @@ fn frame_logits(
                 height,
                 cap,
                 is_dml,
+                config,
             )?
         } else {
             (0, 1)
         };
-        if profile {
+        if config.profile {
             eprintln!(
                 "  ⏱ cut infer {:.2} s | refine {:.2} s",
                 infer_secs.as_secs_f64(),
@@ -1161,7 +1219,10 @@ fn frame_logits(
     let mut combined = vec![0f32; w * h];
     let mut total = vec![0f32; w * h];
     let mut count = 0usize;
-    for (x, y) in tile_origins(width, height, tile, TILE_OVERLAP) {
+    let origins = tile_origins(width, height, tile, TILE_OVERLAP);
+    let regions = origins.len();
+    for (x, y) in origins {
+        region(config, is_dml, crate::msg().progress_tiles, count + 1, regions);
         let patch_width = tile.min(width - x);
         let patch_height = tile.min(height - y);
         let patch = img.crop_imm(x, y, patch_width, patch_height);
@@ -1189,7 +1250,7 @@ fn frame_logits(
     for index in 0..combined.len() {
         combined[index] /= total[index].max(1e-6);
     }
-    if profile {
+    if config.profile {
         eprintln!(
             "  ⏱ cut tiled {:.2} s ({} tiles)",
             t_tile.elapsed().as_secs_f64(),
@@ -1784,29 +1845,17 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
             init_ort()?;
             let mut ep = config.ep;
             if ep == EP_AUTO && crate::usable_ram() < CUT_MIN_FREE_RAM {
-                eprintln!("  {}", crate::msg().note_cut_low_ram);
+                note(config, crate::msg().note_cut_low_ram);
                 ep = EP_CPU;
-            }
-            if ep == EP_CPU {
-                eprintln!("  {}", crate::msg().cold_start_cpu);
-            } else {
-                eprintln!("  {}", crate::msg().cold_start_gpu);
             }
             let started = Instant::now();
             let eff_cfg_threads = crate::effective_threads(config.threads);
-            let (session, backend) = build_session(ep, eff_cfg_threads)?;
-            eprintln!(
-                "{}",
-                crate::msg()
-                    .session_ready
-                    .replacen("{}", backend, 1)
-                    .replacen("{}", model_name(), 1)
-                    .replacen("{}", &format!("{:.1}", started.elapsed().as_secs_f64()), 1)
-            );
+            let (session, backend) = build_session(ep, eff_cfg_threads, config)?;
+            session_ready(config, backend, started);
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
             let effective_threads = if eff_cfg_threads == 0 { cores } else { eff_cfg_threads };
             if backend.starts_with("CPU") && effective_threads <= 2 {
-                eprintln!("  {}", crate::msg().note_cut_cpu_slow);
+                note(config, crate::msg().note_cut_cpu_slow);
             }
             *guard = Some((session, !backend.starts_with("CPU")));
         }
@@ -1819,7 +1868,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
         let t_model = std::time::Instant::now();
         let first = {
             let (session, _) = guard.as_mut().expect("session is initialized above");
-            frame_logits(session, img, config.tile, cap, is_dml, config.no_refine, config.profile)
+            frame_logits(session, img, cap, is_dml, config, false)
         };
         let FrameLogits {
             logits,
@@ -1836,38 +1885,26 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 );
                 if oom {
                     if config.ep == EP_DML {
-                        eprintln!("  {}", crate::msg().warn_dml_oom_explicit);
+                        note(config, crate::msg().warn_dml_oom_explicit);
                     } else {
-                        eprintln!("  {}", crate::msg().note_dml_oom_fallback);
+                        note(config, crate::msg().note_dml_oom_fallback);
                     }
                 } else {
-                    eprintln!("  {}", crate::msg().note_dml_gpu_fallback);
+                    note(config, crate::msg().note_dml_gpu_fallback);
                 }
                 *guard = None;
                 let started = Instant::now();
                 let eff_cfg_threads = crate::effective_threads(config.threads);
-                let (session, _) = build_session(EP_CPU, eff_cfg_threads)?;
-                let backend = if oom {
-                    "CPU (DirectML out of memory)"
-                } else {
-                    "CPU (DirectML error)"
-                };
-                eprintln!(
-                    "{}",
-                    crate::msg()
-                        .session_ready
-                        .replacen("{}", backend, 1)
-                        .replacen("{}", model_name(), 1)
-                        .replacen("{}", &format!("{:.1}", started.elapsed().as_secs_f64()), 1)
-                );
+                let (session, backend) = build_session(EP_CPU, eff_cfg_threads, config)?;
+                session_ready(config, backend, started);
                 *guard = Some((session, false));
                 let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
                 let effective_threads = if eff_cfg_threads == 0 { cores } else { eff_cfg_threads };
                 if effective_threads <= 2 {
-                    eprintln!("  {}", crate::msg().note_cut_cpu_slow);
+                    note(config, crate::msg().note_cut_cpu_slow);
                 }
                 let (session, _) = guard.as_mut().expect("session is initialized above");
-                frame_logits(session, img, config.tile, EDGE_REFINE_MAX_TILES_CPU, false, config.no_refine, config.profile)?
+                frame_logits(session, img, EDGE_REFINE_MAX_TILES_CPU, false, config, true)?
             }
             Err(err) if err.is::<DmlFatal>() => {
                 bail!("{}", crate::msg().err_cut_oom_no_fallback);
@@ -1875,11 +1912,15 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
             Err(err) => return Err(err),
         };
         if tiles > 1 {
-            eprintln!(
-                "{}",
-                crate::msg()
-                    .note_tiles
-                    .replacen("{}", &tiles.to_string(), 1)
+            let (summary, regions) = if config.tile {
+                (crate::msg().note_tiles, tiles)
+            } else {
+                (crate::msg().note_edge_passes, tiles - 1)
+            };
+            note(
+                config,
+                &summary
+                    .replacen("{}", &regions.to_string(), 1)
                     .replacen("{}", &patch_px.to_string(), 1)
                     .replacen("{}", &overlap_px.to_string(), 1)
             );
@@ -1887,6 +1928,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
         if config.profile {
             eprintln!("  ⏱ cut model {:.2} s", t_model.elapsed().as_secs_f64());
         }
+        stage(config, crate::msg().progress_finish);
         (logits, coarse_max)
     };
     let t_de_fringe = std::time::Instant::now();

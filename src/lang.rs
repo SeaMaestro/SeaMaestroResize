@@ -62,7 +62,20 @@ mod tests {
         // The compiler guarantees that every locale fills the fields; what it cannot see is an
         // empty string or a translation that dropped (or added) a `{}` — that is what this covers.
         type MsgField = (&'static str, fn(&Messages) -> &'static str);
-        let fields: [MsgField; 29] = [
+        let fields: [MsgField; 42] = [
+            ("cut_photo", |m| m.cut_photo),
+            ("cut_processed", |m| m.cut_processed),
+            ("progress_mask", |m| m.progress_mask),
+            ("progress_edges", |m| m.progress_edges),
+            ("progress_tiles", |m| m.progress_tiles),
+            ("progress_finish", |m| m.progress_finish),
+            ("progress_start", |m| m.progress_start),
+            ("progress_retry", |m| m.progress_retry),
+            ("progress_save", |m| m.progress_save),
+            ("cut_done", |m| m.cut_done),
+            ("note_edge_passes", |m| m.note_edge_passes),
+            ("cold_start_cpu", |m| m.cold_start_cpu),
+            ("cold_start_gpu", |m| m.cold_start_gpu),
             ("note_exif_not_kept", |m| m.note_exif_not_kept),
             ("note_exif_rewrite_failed", |m| m.note_exif_rewrite_failed),
             ("note_dpi_not_kept", |m| m.note_dpi_not_kept),
@@ -443,6 +456,28 @@ pub struct Messages {
     pub err_model_shape: &'static str,
     #[allow(dead_code)]
     pub err_cut_load: &'static str,
+    #[allow(dead_code)]
+    pub cut_photo: &'static str,
+    #[allow(dead_code)]
+    pub cut_processed: &'static str,
+    #[allow(dead_code)]
+    pub progress_mask: &'static str,
+    #[allow(dead_code)]
+    pub progress_edges: &'static str,
+    #[allow(dead_code)]
+    pub progress_tiles: &'static str,
+    #[allow(dead_code)]
+    pub progress_finish: &'static str,
+    #[allow(dead_code)]
+    pub progress_start: &'static str,
+    #[allow(dead_code)]
+    pub progress_retry: &'static str,
+    #[allow(dead_code)]
+    pub progress_save: &'static str,
+    #[allow(dead_code)]
+    pub cut_done: &'static str,
+    #[allow(dead_code)]
+    pub note_edge_passes: &'static str,
     pub progress_cutting: &'static str,
     pub progress_resizing: &'static str,
     pub progress_pdf: &'static str,
@@ -489,8 +524,8 @@ pub struct Messages {
 }
 
 pub const EN: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Turning the main engine and blowing through for your graphics card — first start takes up to 90 seconds, after that we'll be underway in a couple of seconds.",
-    cold_start_cpu: "🧭 [CPU] Standing by the engine and pulling up the passage charts — loading the model takes up to 30 seconds.",
+    cold_start_gpu: "🔧 [GPU] Turning the main engine and blowing through for your graphics card — starting DirectML.",
+    cold_start_cpu: "🧭 [CPU] Standing by the engine and pulling up the passage charts — loading the model.",
     err_dml_requested: "--ep dml requested, but the DirectML backend is unavailable",
     note_dml_fallback: "  🏢 The office said she was a sweetheart, but it's an ambush on arrival (GPU unavailable: {}). Time to roll up our sleeves again (running on CPU)!",
     note_providers_shared_missing: "note: onnxruntime_providers_shared.dll is missing next to the runtime; the GPU backend may fail to load",
@@ -531,6 +566,17 @@ pub const EN: Messages = Messages {
     err_model_output: "unexpected model output (expected float32 or float16)",
     err_model_shape: "the model returned {} values, expected {}",
     err_cut_load: "cannot load {}",
+    cut_photo: "Photo",
+    cut_processed: "Processed",
+    progress_mask: "Separating subject from background…",
+    progress_edges: "Refining edges · region",
+    progress_tiles: "Working the grid · region",
+    progress_finish: "Preparing output…",
+    progress_start: "Engine checks…",
+    progress_retry: "Retrying this photo…",
+    progress_save: "Saving {}…",
+    cut_done: "⛵ Fine work, Captain! Background overboard, cargo secure.",
+    note_edge_passes: "🗺️ Edges covered with overlap to catch every hair. One full pass and {} regions of {} px, overlap {} px.",
     progress_cutting: "cutting out, steady hand…",
     progress_resizing: "stowing pixels in the hold…",
     progress_pdf: "binding the PDF logbook…",
@@ -929,8 +975,8 @@ pub const EN: Messages = Messages {
 
 
 pub const RU: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Проворачиваем главный и продуваемся под вашу видеокарту — первый пуск займёт до 90 секунд, зато дальше будем давать ход за пару секунд.",
-    cold_start_cpu: "🧭 [CPU] Готовим машину и поднимаем путевые карты — загрузка модели займёт до 30 секунд.",
+    cold_start_gpu: "🔧 [GPU] Проворачиваем главный и продуваемся под вашу видеокарту — запускаем DirectML.",
+    cold_start_cpu: "🧭 [CPU] Готовим машину и поднимаем путевые карты — загружаем модель.",
     err_dml_requested: "--ep dml указан, но бэкенд DirectML недоступен",
     note_dml_fallback: "  🏢 В конторе сказали, что тут конфета, а по приезду — засада (GPU недоступен: {}). Придётся опять закатывать рукава (идём на CPU)!",
     note_providers_shared_missing: "примечание: рядом с рантаймом нет onnxruntime_providers_shared.dll; GPU-бэкенд может не загрузиться",
@@ -971,6 +1017,17 @@ pub const RU: Messages = Messages {
     err_model_output: "неожиданный выход модели (ожидался float32 или float16)",
     err_model_shape: "модель вернула {} значений, ожидалось {}",
     err_cut_load: "не удалось загрузить {}",
+    cut_photo: "Фото",
+    cut_processed: "Обработано",
+    progress_mask: "Отделяем объект от фона…",
+    progress_edges: "Доводим кромку · участок",
+    progress_tiles: "Идём по квадратам · участок",
+    progress_finish: "Готовим результат…",
+    progress_start: "Готовим машину…",
+    progress_retry: "Повторяем этот кадр…",
+    progress_save: "Сохраняем {}…",
+    cut_done: "⛵ Чистая работа, капитан! Фон за бортом, груз на месте.",
+    note_edge_passes: "🗺️ Кромку прошли внахлёст, чтобы не упустить ни волоска. Общий проход и участки по краю — {} шт. по {} px, нахлёст {} px.",
     progress_cutting: "вырезаем фон, курс точный…",
     progress_resizing: "укладываем пиксели в трюм…",
     progress_pdf: "сшиваем судовой журнал PDF…",
@@ -1368,8 +1425,8 @@ pub const RU: Messages = Messages {
 };
 
 pub const UK: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Провертаємо головний і продуваємось під вашу відеокарту — перший пуск займе до 90 секунд, зате далі даватимемо хід за пару секунд.",
-    cold_start_cpu: "🧭 [CPU] Готуємо машину й піднімаємо путівні карти — завантаження моделі займе до 30 секунд.",
+    cold_start_gpu: "🔧 [GPU] Провертаємо головний і продуваємось під вашу відеокарту — запускаємо DirectML.",
+    cold_start_cpu: "🧭 [CPU] Готуємо машину й піднімаємо путівні карти — завантажуємо модель.",
     err_dml_requested: "--ep dml вказано, але бекенд DirectML недоступний",
     note_dml_fallback: "  🏢 У конторі сказали, що тут цукерка, а на місці — засідка (GPU недоступний: {}). Доведеться знову закачати рукави (йдемо на CPU)!",
     note_providers_shared_missing: "примітка: поруч із рантаймом немає onnxruntime_providers_shared.dll; GPU-бекенд може не завантажитися",
@@ -1410,6 +1467,17 @@ pub const UK: Messages = Messages {
     err_model_output: "неочікуваний вихід моделі (очікувався float32 або float16)",
     err_model_shape: "модель повернула {} значень, очікувалося {}",
     err_cut_load: "не вдалося завантажити {}",
+    cut_photo: "Фото",
+    cut_processed: "Опрацьовано",
+    progress_mask: "Відокремлюємо об’єкт від тла…",
+    progress_edges: "Доводимо краї · ділянка",
+    progress_tiles: "Ідемо по квадратах · ділянка",
+    progress_finish: "Готуємо результат…",
+    progress_start: "Готуємо машину…",
+    progress_retry: "Повторюємо цей кадр…",
+    progress_save: "Зберігаємо {}…",
+    cut_done: "⛵ Чиста робота, капітане! Тло за бортом, вантаж на місці.",
+    note_edge_passes: "🗺️ Краї пройшли з перекриттям, щоб не пропустити жодної волосини. Один загальний прохід і {} ділянок по {} px, перекриття {} px.",
     progress_cutting: "вирізаємо фон, курс точний…",
     progress_resizing: "укладаємо пікселі в трюм…",
     progress_pdf: "зшиваємо судновий журнал PDF…",
@@ -1810,8 +1878,8 @@ pub const UK: Messages = Messages {
 // DEUTSCH (GERMAN) - Ганзейский морской стиль, точный и суровый
 // =====================================================================
 pub const DE: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Wir drehen die Hauptmaschine durch und spülen für Ihre Grafikkarte — der erste Start dauert bis zu 90 Sekunden, danach laufen wir in Sekunden an.",
-    cold_start_cpu: "🧭 [CPU] Maschine klar machen und Seekarten auflegen — das Laden des Modells dauert bis zu 30 Sekunden.",
+    cold_start_gpu: "🔧 [GPU] Wir drehen die Hauptmaschine durch und spülen für Ihre Grafikkarte — DirectML wird gestartet.",
+    cold_start_cpu: "🧭 [CPU] Maschine klar machen und Seekarten auflegen — Modell wird geladen.",
     err_dml_requested: "--ep dml angefordert, aber das DirectML-Backend ist nicht verfügbar",
     note_dml_fallback: "  🏢 Im Büro hieß es, sie sei ein Zuckerstück — und vor Ort ist es ein Hinterhalt (GPU nicht verfügbar: {}). Also Ärmel wieder hochkrempeln (wir laufen auf CPU)!",
     note_providers_shared_missing: "Hinweis: onnxruntime_providers_shared.dll fehlt neben der Runtime; das GPU-Backend lädt möglicherweise nicht",
@@ -1852,6 +1920,17 @@ pub const DE: Messages = Messages {
     err_model_output: "unerwartete Modellausgabe (float32 oder float16 erwartet)",
     err_model_shape: "das Modell lieferte {} Werte, erwartet wurden {}",
     err_cut_load: "{} konnte nicht geladen werden",
+    cut_photo: "Foto",
+    cut_processed: "Bearbeitet",
+    progress_mask: "Motiv freistellen…",
+    progress_edges: "Kanten verfeinern · Bereich",
+    progress_tiles: "Raster abarbeiten · Bereich",
+    progress_finish: "Ausgabe vorbereiten…",
+    progress_start: "Maschine vorbereiten…",
+    progress_retry: "Neuer Versuch für dieses Bild…",
+    progress_save: "{} speichern…",
+    cut_done: "⛵ Saubere Arbeit, Kapitän! Hintergrund über Bord, Ladung gesichert.",
+    note_edge_passes: "🗺️ Kanten überlappend bearbeitet, damit uns kein Haar entgeht. Ein Gesamtdurchlauf und {} Bereiche à {} px, Überlappung {} px.",
     progress_cutting: "wir schneiden aus, ruhige Hand…",
     progress_resizing: "wir stauen Pixel im Laderaum…",
     progress_pdf: "wir binden das PDF-Logbuch…",
@@ -2252,8 +2331,8 @@ pub const DE: Messages = Messages {
 // ESPAÑOL (SPANISH) - Дух испанских галеонов и карибских пиратов
 // =====================================================================
 pub const ES: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Giramos el motor principal y purgamos para su tarjeta gráfica: el primer arranque tarda hasta 90 segundos, después arrancamos en un par de segundos.",
-    cold_start_cpu: "🧭 [CPU] Preparamos la máquina y sacamos las cartas de navegación: cargar el modelo tarda hasta 30 segundos.",
+    cold_start_gpu: "🔧 [GPU] Giramos el motor principal y purgamos para su tarjeta gráfica — iniciando DirectML.",
+    cold_start_cpu: "🧭 [CPU] Preparamos la máquina y sacamos las cartas de navegación — cargando el modelo.",
     err_dml_requested: "se solicitó --ep dml, pero el backend DirectML no está disponible",
     note_dml_fallback: "  🏢 En la oficina dijeron que era un caramelito, y al llegar fue una emboscada (GPU no disponible: {}). Otra vez a remangarse (vamos en CPU).",
     note_providers_shared_missing: "nota: falta onnxruntime_providers_shared.dll junto al runtime; el backend de GPU puede no cargarse",
@@ -2294,6 +2373,17 @@ pub const ES: Messages = Messages {
     err_model_output: "salida del modelo inesperada (se esperaba float32 o float16)",
     err_model_shape: "el modelo devolvió {} valores, se esperaban {}",
     err_cut_load: "no se pudo cargar {}",
+    cut_photo: "Foto",
+    cut_processed: "Procesados",
+    progress_mask: "Separando el sujeto del fondo…",
+    progress_edges: "Afinando bordes · zona",
+    progress_tiles: "Por cuadrículas · zona",
+    progress_finish: "Preparando el resultado…",
+    progress_start: "Preparando la máquina…",
+    progress_retry: "Reintentando esta foto…",
+    progress_save: "Guardando {}…",
+    cut_done: "⛵ ¡Buen trabajo, capitán! Fondo por la borda, carga a salvo.",
+    note_edge_passes: "🗺️ Repasamos los bordes sin perder ni un pelo. Una pasada general y {} zonas de {} px con {} px de solapamiento.",
     progress_cutting: "recortamos, pulso firme…",
     progress_resizing: "estibamos píxeles en la bodega…",
     progress_pdf: "encuadernamos el cuaderno PDF…",
@@ -2694,8 +2784,8 @@ pub const ES: Messages = Messages {
 // FRANÇAIS (FRENCH) - Дух французских корсаров и капитана Хэддока
 // =====================================================================
 pub const FR: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] On fait tourner la machine et on purge pour votre carte graphique — le premier démarrage prend jusqu'à 90 secondes, ensuite on repart en quelques secondes.",
-    cold_start_cpu: "🧭 [CPU] On prépare la machine et on sort les cartes — le chargement du modèle prend jusqu'à 30 secondes.",
+    cold_start_gpu: "🔧 [GPU] On fait tourner la machine et on purge pour votre carte graphique — démarrage de DirectML.",
+    cold_start_cpu: "🧭 [CPU] On prépare la machine et on sort les cartes — chargement du modèle.",
     err_dml_requested: "--ep dml demandé, mais le backend DirectML n'est pas disponible",
     note_dml_fallback: "  🏢 Au bureau on disait que c'était du gâteau, et sur place c'est une embuscade (GPU indisponible : {}). On retrousse encore les manches (on tourne au CPU) !",
     note_providers_shared_missing: "note : onnxruntime_providers_shared.dll est absent à côté du runtime ; le backend GPU risque de ne pas se charger",
@@ -2736,6 +2826,17 @@ pub const FR: Messages = Messages {
     err_model_output: "sortie du modèle inattendue (float32 ou float16 attendu)",
     err_model_shape: "le modèle a renvoyé {} valeurs, {} attendues",
     err_cut_load: "impossible de charger {}",
+    cut_photo: "Photo",
+    cut_processed: "Traités",
+    progress_mask: "Détourage du sujet…",
+    progress_edges: "Affinage des contours · zone",
+    progress_tiles: "Quadrillage · zone",
+    progress_finish: "Préparation du résultat…",
+    progress_start: "Préparation de la machine…",
+    progress_retry: "Nouvel essai pour cette photo…",
+    progress_save: "Enregistrement du fichier {}…",
+    cut_done: "⛵ Beau travail, capitaine ! Le fond est à la mer, la cargaison est à bord.",
+    note_edge_passes: "🗺️ Contours traités sans perdre un cheveu. Une passe générale et {} zones de {} px avec un chevauchement de {} px.",
     progress_cutting: "on détoure, main sûre…",
     progress_resizing: "on arrime les pixels dans la cale…",
     progress_pdf: "on relie le journal PDF…",
@@ -3136,8 +3237,8 @@ pub const FR: Messages = Messages {
 // ΕΛΛΗΝΙΚΑ (GREEK) - Дух Эгейского моря, мифов и средиземноморских моряков
 // =====================================================================
 pub const EL: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Γυρίζουμε τη μηχανή και ξεαερώνουμε για την κάρτα γραφικών σας — η πρώτη εκκίνηση θέλει έως 90 δευτερόλεπτα, μετά ξεκινάμε σε δυο δευτερόλεπτα.",
-    cold_start_cpu: "🧭 [CPU] Ετοιμάζουμε τη μηχανή και ανοίγουμε τους χάρτες — η φόρτωση του μοντέλου θέλει έως 30 δευτερόλεπτα.",
+    cold_start_gpu: "🔧 [GPU] Γυρίζουμε τη μηχανή και ξεαερώνουμε για την κάρτα γραφικών σας — εκκίνηση DirectML.",
+    cold_start_cpu: "🧭 [CPU] Ετοιμάζουμε τη μηχανή και ανοίγουμε τους χάρτες — φόρτωση μοντέλου.",
     err_dml_requested: "ζητήθηκε --ep dml, αλλά το backend DirectML δεν είναι διαθέσιμο",
     note_dml_fallback: "  🏢 Στο γραφείο έλεγαν ότι είναι παιχνιδάκι, και επί τόπου ήταν ενέδρα (GPU μη διαθέσιμο: {}). Ξανά σηκώνουμε μανίκια (πάμε με CPU)!",
     note_providers_shared_missing: "σημείωση: λείπει το onnxruntime_providers_shared.dll δίπλα στο runtime· το backend GPU μπορεί να μην φορτώσει",
@@ -3178,6 +3279,17 @@ pub const EL: Messages = Messages {
     err_model_output: "μη αναμενόμενη έξοδος μοντέλου (αναμενόταν float32 ή float16)",
     err_model_shape: "το μοντέλο επέστρεψε {} τιμές, αναμένονταν {}",
     err_cut_load: "δεν ήταν δυνατή η φόρτωση του {}",
+    cut_photo: "Φωτογραφία",
+    cut_processed: "Ολοκληρώθηκαν",
+    progress_mask: "Απομόνωση θέματος…",
+    progress_edges: "Βελτίωση άκρων · περιοχή",
+    progress_tiles: "Ανά τετράγωνο · περιοχή",
+    progress_finish: "Προετοιμασία αποτελέσματος…",
+    progress_start: "Προετοιμασία μηχανής…",
+    progress_retry: "Νέα προσπάθεια για τη φωτογραφία…",
+    progress_save: "Αποθήκευση {}…",
+    cut_done: "⛵ Άψογη δουλειά, καπετάνιε! Το φόντο στη θάλασσα, το φορτίο στη θέση του.",
+    note_edge_passes: "🗺️ Περάσαμε τα άκρα με επικάλυψη για να μη χαθεί ούτε τρίχα. Ένα γενικό πέρασμα και {} περιοχές των {} px με επικάλυψη {} px.",
     progress_cutting: "κόβουμε, σταθερό χέρι…",
     progress_resizing: "στοιβάζουμε πίξελ στο αμπάρι…",
     progress_pdf: "δένουμε το ημερολόγιο PDF…",
@@ -3578,8 +3690,8 @@ pub const EL: Messages = Messages {
 // FILIPINO (TAGALOG) - Язык экипажей торгового флота, "Taglish", морской сленг
 // =====================================================================
 pub const FIL: Messages = Messages {
-    cold_start_gpu: "🔧 [GPU] Iniikot ang main engine at hinihingahan para sa graphics card ninyo — aabot ng 90 segundo ang unang start, pagkatapos ilang segundo na lang.",
-    cold_start_cpu: "🧭 [CPU] Inihahanda ang makina at inilalabas ang mga chart — aabot ng 30 segundo ang pag-load ng modelo.",
+    cold_start_gpu: "🔧 [GPU] Iniikot ang main engine at hinihingahan para sa graphics card ninyo — sinisimulan ang DirectML.",
+    cold_start_cpu: "🧭 [CPU] Inihahanda ang makina at inilalabas ang mga chart — nilo-load ang modelo.",
     err_dml_requested: "hiniling ang --ep dml, ngunit hindi available ang DirectML backend",
     note_dml_fallback: "  🏢 Sabi ng opisina, sarap daw — pagdating, bitag pala (walang GPU: {}). Balik tayo sa pag-ayos ng manggas (CPU na tayo)!",
     note_providers_shared_missing: "paalala: nawawala ang onnxruntime_providers_shared.dll sa tabi ng runtime; maaaring hindi mag-load ang GPU backend",
@@ -3620,6 +3732,17 @@ pub const FIL: Messages = Messages {
     err_model_output: "hindi inaasahang output ng modelo (inaasahan ang float32 o float16)",
     err_model_shape: "nagbalik ang modelo ng {} halaga, inaasahan ang {}",
     err_cut_load: "hindi ma-load ang {}",
+    cut_photo: "Larawan",
+    cut_processed: "Naproseso",
+    progress_mask: "Inihihiwalay ang paksa sa likuran…",
+    progress_edges: "Pinipino ang gilid · bahagi",
+    progress_tiles: "Bawat parisukat · bahagi",
+    progress_finish: "Inihahanda ang resulta…",
+    progress_start: "Inihahanda ang makina…",
+    progress_retry: "Sinusubukan muli ang larawan…",
+    progress_save: "Sine-save ang {}…",
+    cut_done: "⛵ Husay, Kapitan! Naitapon na ang likuran, ligtas ang kargamento.",
+    note_edge_passes: "🗺️ Pinino ang mga gilid para walang makaligtaang hibla. Isang buong pasada at {} bahagi na tig-{} px, patong na {} px.",
     progress_cutting: "nag-cut, steady ang kamay…",
     progress_resizing: "iniistiba ang mga pixel sa bodega…",
     progress_pdf: "tinatalian ang PDF logbook…",
