@@ -115,16 +115,56 @@ fn ram_override_from(value: Option<String>) -> Option<u64> {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_memory() -> Option<MemoryStatusEx> {
+    let mut st: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some(st)
+}
+
+#[cfg(any(windows, test))]
+fn available_headroom(total: u64, free: u64, commit: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    // Keep room for Windows. These are currently available bytes, so do not
+    // subtract the application's outstanding reservations a second time.
+    free.saturating_sub((total / 16).clamp(128 * MIB, 512 * MIB))
+        .min(commit.saturating_sub(128 * MIB))
+}
+
+fn live_headroom() -> u64 {
+    #[cfg(test)]
+    if let Some(simulated) = TEST_HEADROOM.with(|h| h.get()) {
+        return simulated;
+    }
+    #[cfg(windows)]
+    if let Some(st) = windows_memory() {
+        return available_headroom(st.ull_total_phys, st.ull_avail_phys, st.ull_avail_page_file);
+    }
+    // No live reading: retain all limits from the process budget.
+    u64::MAX
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HEADROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+// Poll only at safe work boundaries. Never suspend an active native call
+// or wait indefinitely with an image, cache entry or session held.
+fn check_running_memory() -> Result<()> {
+    for _ in 0..30 {
+        if live_headroom() > 0 { return Ok(()); }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    anyhow::ensure!(live_headroom() > 0, "{}", msg().err_memory_pressure);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn usable_ram() -> u64 {
     if let Some(overridden) = ram_override_bytes() {
         return overridden;
     }
-    let mut st: MemoryStatusEx = unsafe { std::mem::zeroed() };
-    st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
-        return 8 * 1024 * 1024 * 1024;
-    }
-    st.ull_avail_phys
+    windows_memory().map_or(8 * 1024 * 1024 * 1024, |st| st.ull_avail_phys)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1396,16 +1436,16 @@ fn run() -> Result<Config> {
     if collected.had_errors {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
+    let unknown = rename::ignored_tokens();
+    if !unknown.is_empty() {
+        eprintln!("  {}", msg().note_unknown_tokens.replacen("{}", &unknown.join(", "), 1));
+    }
     if !collected.entries.is_empty() && animation::dispatch(&mut collected, &config)? {
         return Ok(config);
     }
     if config.cut && !config.format.carries_alpha() && config.bg_color.is_none() {
         config.bg_color = Some("white".to_string());
         eprintln!("  {}", msg().note_drop_bg_white);
-    }
-    let unknown = rename::ignored_tokens();
-    if !unknown.is_empty() {
-        eprintln!("  {}", msg().note_unknown_tokens.replacen("{}", &unknown.join(", "), 1));
     }
     #[cfg(not(feature = "bg"))]
     if config.cut {
@@ -2386,11 +2426,50 @@ fn cut_frame_config(config: &Config, pb: &Option<ProgressBar>, index: usize) -> 
     Some(frame)
 }
 
+fn voyage_summary(total: usize, elapsed: std::time::Duration, errors: usize,
+                  in_total: u64, out_total: u64, cut: bool) {
+    let m = msg();
+    eprintln!("\n  ═══════════════════════════════════════════════");
+    eprintln!("  {}", m.voyage_complete.replacen("{}", &total.to_string(), 1).replacen("{}", &format_elapsed(elapsed), 1));
+    if errors > 0 {
+        eprintln!("  {}", m.voyage_errors.replacen("{}", &errors.to_string(), 1));
+    }
+
+    let (diff_str, pct_total, arrow) = if in_total > out_total {
+        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
+        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "↑")
+    } else if out_total > in_total {
+        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
+        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "↓")
+    } else {
+        (String::new(), 0.0, "=")
+    };
+
+    let arrow = if cut {
+        if in_total > out_total { "-" } else { "+" }
+    } else {
+        arrow
+    };
+    if in_total == out_total {
+        eprintln!("  {}", m.cargo_line_nochange
+            .replacen("{}", &human_size(in_total), 1)
+            .replacen("{}", &human_size(out_total), 1));
+    } else {
+        eprintln!("  {}", m.cargo_line
+            .replacen("{}", &human_size(in_total), 1)
+            .replacen("{}", &human_size(out_total), 1)
+            .replacen("{}", &diff_str, 1)
+            .replacen("{}", arrow, 1)
+            .replacen("{:.0}", &format!("{:.0}", pct_total), 1));
+    }
+}
+
 fn finish_voyage(is_cut: bool, success: bool) {
-    if !is_cut {
-        eprintln!("  {}", random_funny_message());
-    } else if success && !HAD_ERRORS.load(Ordering::Relaxed) {
+    if !success || HAD_ERRORS.load(Ordering::Relaxed) { return; }
+    if is_cut {
         eprintln!("  {}", msg().cut_done);
+    } else {
+        eprintln!("  {}", random_funny_message());
     }
 }
 
@@ -2994,39 +3073,7 @@ fn process_files_with_shared(
         }
     }
 
-    eprintln!("\n  ═══════════════════════════════════════════════");
-    eprintln!("  {}", m.voyage_complete.replacen("{}", &total.to_string(), 1).replacen("{}", &format_elapsed(start.elapsed()), 1));
-    if errors > 0 {
-        eprintln!("  {}", m.voyage_errors.replacen("{}", &errors.to_string(), 1));
-    }
-
-    let (diff_str, pct_total, arrow) = if in_total > out_total {
-        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "↑")
-    } else if out_total > in_total {
-        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "↓")
-    } else {
-        (String::new(), 0.0, "=")
-    };
-
-    let arrow = if config.cut {
-        if in_total > out_total { "-" } else { "+" }
-    } else {
-        arrow
-    };
-    if in_total == out_total {
-        eprintln!("  {}", m.cargo_line_nochange
-            .replacen("{}", &human_size(in_total), 1)
-            .replacen("{}", &human_size(out_total), 1));
-    } else {
-        eprintln!("  {}", m.cargo_line
-            .replacen("{}", &human_size(in_total), 1)
-            .replacen("{}", &human_size(out_total), 1)
-            .replacen("{}", &diff_str, 1)
-            .replacen("{}", arrow, 1)
-            .replacen("{:.0}", &format!("{:.0}", pct_total), 1));
-    }
+    voyage_summary(total, start.elapsed(), errors, in_total, out_total, config.cut);
     eprintln!("  {}", m.output_label.replacen("{}", &output_base.display().to_string(), 1));
     finish_voyage(config.cut, errors == 0);
     if errors > 0 {
@@ -4941,8 +4988,9 @@ fn process_files_with_max(
     if printed_bases.is_empty() {
         eprintln!("  {}", m.output_label.replacen("{}", "", 1));
     }
-    eprintln!("  {}", random_funny_message());
-    if errors > 0 || outcome.reencode_errors > 0 || !outcome.limit_met {
+    let failed = errors > 0 || outcome.reencode_errors > 0 || !outcome.limit_met;
+    finish_voyage(config.cut, !failed);
+    if failed {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
 }
@@ -5432,6 +5480,7 @@ fn apply_stages(
 ) -> Result<(image::DynamicImage, Option<UpscaleNote>)> {
     let mut upscale = None;
     for stage in stages {
+        check_running_memory()?;
         img = match stage {
             Stage::DepthDownscale => downscale_depth(img, config),
             Stage::AutoOrient => if orient { apply_orient(img, camera.orientation) } else { img },
@@ -5680,6 +5729,7 @@ fn adjust_permit_for_encode(
     evictor: Option<&dyn MemEvictor>,
 ) -> Result<()> {
     let budget_total = permit.budget.total();
+    check_running_memory()?;
     let encode_only_need = additional_need(full_encode, Some(held_already));
     if encode_only_need > permit.need {
         if full_encode > budget_total
@@ -5694,6 +5744,9 @@ fn adjust_permit_for_encode(
 }
 
 fn mem_too_large_err(need: u64, total: u64) -> anyhow::Error {
+    if need <= total && need > live_headroom() {
+        return anyhow::anyhow!("{}", msg().err_memory_pressure);
+    }
     anyhow::anyhow!(
         "{}",
         msg().err_mem_too_large
@@ -5713,6 +5766,7 @@ fn finish_pipeline_stages(
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
     let mut upscale = None;
     let mut already_oriented = false;
+    check_running_memory()?;
     #[cfg(feature = "bg")]
     if config.cut && orient {
         decoded.img = apply_orient(decoded.img, camera.orientation);
@@ -6248,6 +6302,7 @@ fn read_input_with_evict(
     }
     let budget = mem_budget();
     if !acquire_budget_with_evict(budget, len, evictor) {
+        if len <= budget.total() { anyhow::bail!("{}", msg().err_memory_pressure); }
         anyhow::bail!(
             "{}",
             msg().err_mem_file_too_large
@@ -7003,6 +7058,10 @@ fn banner_quality_value(config: &Config, m: &lang::Messages) -> String {
 }
 
 fn banner(config: &Config) {
+    banner_with(config, &[]);
+}
+
+fn banner_with(config: &Config, extra: &[(&str, String)]) {
     let m = msg();
     let size_str = match &config.target_size {
         Some(Size::Width(w)) => m.size_wide.replacen("{}", &w.to_string(), 1),
@@ -7034,6 +7093,7 @@ fn banner(config: &Config) {
         (None, None) => size_str,
     };
     let fmt_str = match config.format {
+        ImageFormat::Png if config.motion.apng => "APNG".to_string(),
         ImageFormat::WebP if config.lossless => m.fmt_webp_lossless.to_string(),
         ImageFormat::Jpeg if config.progressive => m.fmt_jpeg_progressive.to_string(),
         f => f.extension().to_uppercase(),
@@ -7044,7 +7104,11 @@ fn banner(config: &Config) {
     const URL: &str = "⎇  https://github.com/SeaMaestro/SeaMaestroResize";
 
     let mut pairs: Vec<(&str, String)> = Vec::new();
+    pairs.extend_from_slice(extra);
     pairs.push((m.label_size, size_str));
+    if config.motion.dpi && config.print_w_cm.is_none() && config.print_h_cm.is_none() {
+        pairs.push(("DPI:", config.dpi.to_string()));
+    }
     pairs.push((m.label_format, fmt_str));
     if !config.format.is_lossless() && !is_lossless_mode(config) {
         pairs.push((m.label_quality, banner_quality_value(config, m)));
@@ -7087,11 +7151,12 @@ fn banner(config: &Config) {
     if config.shanty {
         pairs.push((m.label_shanty, m.on.to_string()));
     }
-    if config.ep != 0 {
-        pairs.push((m.label_ep, if config.ep == 1 { "CPU" } else { "DirectML" }.to_string()));
-    }
-    if config.threads > 0 {
-        pairs.push((m.label_threads, config.threads.to_string()));
+    if config.cut {
+        let engine = match config.ep { 1 => "CPU", 2 => "DirectML", _ => m.quality_auto };
+        pairs.push((m.label_ep, engine.to_string()));
+        if config.threads > 0 {
+            pairs.push((m.label_threads, config.threads.to_string()));
+        }
     }
     if let Some(bg) = &config.bg_color {
         pairs.push((m.label_bg, bg.clone()));
@@ -10149,8 +10214,9 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
         }
     }
 
-    eprintln!("  {}", random_funny_message());
-    if !outcome.error_list.is_empty() || outcome.reencode_errors > 0 || !outcome.limit_met {
+    let failed = !outcome.error_list.is_empty() || outcome.reencode_errors > 0 || !outcome.limit_met;
+    finish_voyage(config.cut, !failed);
+    if failed {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
 }

@@ -30,7 +30,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Total plays. 0 = forever, 1 = once",
             "Optional shortcut for separate PNG frames",
             "Two or more photos → one file. APNG uses .png",
-            "Animation → separate images. Without a format, keep timing and frames",
+            "Separate images. Plain SeaMaestro.exe → JPEG Q85. Size only → keep animation",
             "Only explicit Cut removes the background on every frame",
         ],
         Ru => [
@@ -39,7 +39,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Число показов. 0 = бесконечно, 1 = один раз",
             "Необязательная команда для извлечения кадров в PNG",
             "От двух фото → один файл. APNG сохраняется как .png",
-            "Анимация → отдельные кадры. Без формата сохраняются кадры и интервалы",
+            "Отдельные кадры. SeaMaestro.exe → JPEG Q85. Только размер → сохранить анимацию",
             "Удаление фона каждого кадра только по явной команде Cut",
         ],
         Uk => [
@@ -48,7 +48,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Кількість показів. 0 = без кінця, 1 = один раз",
             "Необов’язкова команда для видобування кадрів у PNG",
             "Від двох фото → один файл. APNG зберігається як .png",
-            "Анімація → окремі кадри. Без формату зберігаються кадри й інтервали",
+            "Окремі кадри. SeaMaestro.exe → JPEG Q85. Лише розмір → зберегти анімацію",
             "Видалення тла кожного кадру лише за явною командою Cut",
         ],
         De => [
@@ -57,7 +57,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Durchläufe. 0 = endlos, 1 = einmal",
             "Optionaler Kurzbefehl für einzelne PNG-Bilder",
             "Ab zwei Fotos → eine Datei. APNG wird als .png gespeichert",
-            "Animation → Einzelbilder. Ohne Format bleiben Bilder und Zeiten erhalten",
+            "Einzelbilder. SeaMaestro.exe → JPEG Q85. Nur Größe → Animation behalten",
             "Nur mit explizitem Cut den Hintergrund jedes Bildes entfernen",
         ],
         Es => [
@@ -66,7 +66,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Reproducciones. 0 = sin fin, 1 = una vez",
             "Atajo opcional para extraer cuadros PNG",
             "Desde dos fotos → un archivo. APNG se guarda como .png",
-            "Animación → imágenes sueltas. Sin formato se conservan cuadros y tiempos",
+            "Fotogramas sueltos. SeaMaestro.exe → JPEG Q85. Solo tamaño → conservar animación",
             "Solo con Cut explícito se quita el fondo de cada cuadro",
         ],
         Fr => [
@@ -75,7 +75,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Lectures. 0 = sans fin, 1 = une fois",
             "Raccourci facultatif pour extraire les images en PNG",
             "Deux photos ou plus → un fichier. APNG est enregistré en .png",
-            "Animation → images séparées. Sans format, les images et durées sont conservées",
+            "Images séparées. SeaMaestro.exe → JPEG Q85. Taille seule → garder l’animation",
             "Seul Cut explicite retire le fond de chaque image",
         ],
         El => [
@@ -84,7 +84,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Προβολές. 0 = συνεχώς, 1 = μία φορά",
             "Προαιρετική συντόμευση για καρέ PNG",
             "Δύο ή περισσότερες φωτογραφίες → ένα αρχείο. Το APNG αποθηκεύεται ως .png",
-            "Κίνηση → μεμονωμένα καρέ. Χωρίς μορφή διατηρούνται καρέ και χρόνοι",
+            "Μεμονωμένα καρέ. SeaMaestro.exe → JPEG Q85. Μόνο μέγεθος → διατήρηση κίνησης",
             "Αφαίρεση φόντου κάθε καρέ μόνο με ρητή επιλογή Cut",
         ],
         Fil => [
@@ -93,7 +93,7 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Mga pag-play. 0 = walang hanggan, 1 = isang beses",
             "Opsyonal na utos para sa hiwalay na PNG",
             "Dalawang larawan o higit pa → isang file. .png ang gamit ng APNG",
-            "Animasyon → mga larawan. Kung walang format, mananatili ang mga frame at tagal",
+            "Mga larawan. SeaMaestro.exe → JPEG Q85. Laki lang → panatilihin ang animasyon",
             "Gamitin ang Cut para alisin ang likuran sa bawat frame",
         ],
     }
@@ -314,6 +314,7 @@ fn validate(base: &Config, info: Option<Info>) -> Result<Config> {
     if let Some(err) = cut_format_error(&c) {
         bail!("{err}")
     }
+    c.motion.apng = !c.motion.frames && c.format == Png;
     Ok(c)
 }
 
@@ -394,6 +395,16 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
     if animated == 0 && !assemble && !requested(base) {
         return Ok(false);
     }
+    // Dropping an animation on the plain EXE follows the normal JPEG preset.
+    // A size-only preset still resizes the animation in its source format.
+    if animated > 0 && !base.motion.named && !requested(base)
+        && !base.motion.explicit_cut && base.target_size.is_none()
+        && !base.lossless && output_format.is_none()
+    {
+        resolved.format = Jpeg;
+        resolved.motion.named = true;
+        resolved.motion.frames = true;
+    }
     resolved.motion.animate = assemble;
     if animated > 0
         && base.motion.named
@@ -412,7 +423,8 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
     let mut jobs = Vec::new();
     for (entry, info) in inputs.entries.iter().zip(infos) {
         if info.is_some() || assemble || requested(base) {
-            jobs.push((entry, info, validate(&resolved, info)?));
+            let c = validate(&resolved, info).inspect_err(|_| banner(&resolved))?;
+            jobs.push((entry, info, c));
         }
     }
     if jobs.is_empty() {
@@ -439,12 +451,12 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             )
         }
     }
-    #[cfg(feature = "bg")]
-    if jobs[0].2.cut {
-        cut::init_ort()?
-    }
+    let m = msg();
+    let mut before = 0u64;
+    let mut after = 0u64;
+    let mut previous = None;
     let start = std::time::Instant::now();
-    for (entry, info, c) in &jobs {
+    for (index, (entry, info, c)) in jobs.iter().enumerate() {
         let stem = entry.file.file_stem().unwrap_or_default().to_string_lossy();
         let name = if c.motion.frames {
             format!("{stem}_frames")
@@ -477,17 +489,46 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             .plays
             .map(u32::from)
             .unwrap_or_else(|| info.map_or(0, |i| i.plays));
-        eprintln!(
-            "  ⚓ {} · {} × {}{}",
-            label(c.lang),
-            count,
-            c.format.extension(),
-            if c.cut { " · Cut" } else { "" }
-        );
+        let mode = if c.motion.frames { m.extract_frames }
+            else if assemble { m.slideshow } else { m.keep_animation };
+        if previous != Some(*info) {
+            let action = match info {
+                Some(i) => format!("{} · {mode}", match i.format {
+                    Gif => "GIF", Png => "APNG", _ => "WebP",
+                }),
+                None => mode.to_string(),
+            };
+            let heading = format!("{}:", label(c.lang));
+            let mut rows = vec![(heading.as_str(), action), (m.label_frames, count.to_string())];
+            if !c.motion.frames {
+                let unit = match c.lang { lang::Lang::Ru | lang::Lang::Uk => "мс", _ => "ms" };
+                let delay = match c.motion.delay {
+                    Some(ms) => format!("{ms} {unit}"),
+                    None if assemble => format!("1000 {unit}"),
+                    None => m.original_timing.to_string(),
+                };
+                rows.push((m.label_delay, delay));
+                rows.push((m.label_plays, if plays == 0 { "∞".into() } else { plays.to_string() }));
+            }
+            banner_with(c, &rows);
+            previous = Some(*info);
+        }
+        if index == 0 {
+            captain_log(jobs.len());
+            #[cfg(feature = "bg")]
+            if c.cut { cut::init_ort()?; }
+        }
+        before += photos.iter().filter_map(|p| fs::metadata(fs_path(p)).ok()).map(|m| m.len()).sum::<u64>();
+        let input = if assemble { m.slideshow.to_string() } else {
+            entry.file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        };
+        eprintln!("  ⚓ {input} · {} {count}", m.label_frames);
         ensure_dir(&target)?;
+        let pb = make_progress_bar(count as usize, c.cut);
+        if let Some(bar) = &pb { bar.set_message(mode); }
         let result = run_safely(|| {
             if c.motion.frames {
-                extract(&photos, c, *info, &target)
+                extract(&photos, c, *info, &target, &pb)
             } else {
                 let (mut guard, file) = create_exclusive_temp_near(&target)?;
                 {
@@ -495,7 +536,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
                     let mut sink = Some(&mut stream);
                     let mut encoder = None;
                     let mut canvas = None;
-                    process(&photos, c, *info, |_, img, delay| {
+                    process(&photos, c, *info, &pb, |_, img, delay| {
                         let dims = *canvas.get_or_insert((img.width(), img.height()));
                         let rgba = fit(img, dims, c)?;
                         if encoder.is_none() {
@@ -514,14 +555,15 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
                 }
                 let out = finalize_staged_file(guard.path(), &target, explicit)?;
                 guard.disarm();
-                Ok(out)
+                let len = fs::metadata(fs_path(&out)).map_or(0, |f| f.len());
+                Ok((out, len))
             }
-        })?;
-        eprintln!(
-            "  ⚓ {} · {count}/{count} → {}",
-            label(c.lang),
-            result.display()
-        );
+        });
+        if let Some(bar) = pb { bar.finish_and_clear(); }
+        let (path, len) = result?;
+        after += len;
+        eprintln!("  [{count}/{count}] {input} → {} · {}", path.file_name().unwrap_or_default().to_string_lossy(), human_size(len));
+        eprintln!("  {}", m.output_label.replacen("{}", &path.display().to_string(), 1));
         if assemble {
             break;
         }
@@ -533,7 +575,9 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             start.elapsed().as_secs_f64()
         )
     }
+    voyage_summary(jobs.len(), start.elapsed(), 0, before, after, jobs[0].2.cut);
     if jobs.len() == inputs.entries.len() {
+        finish_voyage(jobs[0].2.cut, true);
         return Ok(true);
     }
     let done: HashSet<_> = jobs.into_iter().map(|j| j.0.file.clone()).collect();
@@ -545,7 +589,9 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
 }
 
 // Keep all extracted files staged until the last frame has decoded.
-fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path) -> Result<PathBuf> {
+fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path,
+           pb: &Option<ProgressBar>) -> Result<(PathBuf, u64)> {
+    let mut bytes = 0u64;
     let mut temps = Vec::new();
     let mut next = 0;
     let dir = loop {
@@ -565,10 +611,12 @@ fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path) -> Resu
         }
     };
     let result = (|| -> Result<()> {
-        process(paths, c, info, |i, img, _| {
+        process(paths, c, info, pb, |i, img, _| {
             let path = dir.join(format!("{:06}.{}", i + 1, c.format.extension()));
             let (guard, mut f) = create_exclusive_temp_near(&path)?;
-            f.write_all(&encode_to_vec(&img, c, None, None)?)?;
+            let data = encode_to_vec(&img, c, None, None)?;
+            f.write_all(&data)?;
+            bytes += data.len() as u64;
             f.flush()?;
             temps.push((guard, path));
             Ok(())
@@ -586,7 +634,7 @@ fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path) -> Resu
     if result.is_err() {
         let _ = fs::remove_dir(fs_path(&dir));
     }
-    result.map(|_| dir)
+    result.map(|_| (dir, bytes))
 }
 
 fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config) -> Result<RgbaImage> {
@@ -615,6 +663,7 @@ fn process(
     paths: &[&Path],
     c: &Config,
     info: Option<Info>,
+    pb: &Option<ProgressBar>,
     mut accept: impl FnMut(usize, DynamicImage, Delay) -> Result<()>,
 ) -> Result<()> {
     let Some(info) = info else {
@@ -633,11 +682,13 @@ fn process(
             let render = svg
                 .as_ref()
                 .map(|s| svg_render_dims((s.width, s.height), c));
-            if c.cut {
-                eprintln!("  Cut · {}/{}", i + 1, paths.len())
-            }
+            #[cfg(feature = "bg")]
+            let frame = cut_frame_config(c, pb, i);
+            #[cfg(feature = "bg")]
+            let c = frame.as_ref().unwrap_or(c);
             let (d, _) = run_pipeline_owned_with_evict(raw, c, path, svg, render, permit, None)?;
             accept(i, d.img, Delay::from_numer_denom_ms(1000, 1))?;
+            if let Some(bar) = pb { bar.inc(1); }
         }
         return Ok(());
     };
@@ -689,7 +740,10 @@ fn process(
         _ => unreachable!(),
     };
     let mut n = 0;
-    for frame in frames {
+    let mut frames = frames;
+    loop {
+        check_running_memory()?;
+        let Some(frame) = frames.next() else { break; };
         let frame = frame?;
         let delay = frame.delay();
         ensure!(
@@ -698,9 +752,10 @@ fn process(
             label(c.lang),
             n + 1
         );
-        if c.cut {
-            eprintln!("  Cut · {}/{}", n + 1, info.count)
-        }
+        #[cfg(feature = "bg")]
+        let config = cut_frame_config(c, pb, n as usize);
+        #[cfg(feature = "bg")]
+        let c = config.as_ref().unwrap_or(c);
         let decoded = Decoded {
             img: DynamicImage::ImageRgba8(frame.into_buffer()),
             icc: None,
@@ -717,6 +772,7 @@ fn process(
             &mut budget,
         )?;
         accept(n as usize, d.img, delay)?;
+        if let Some(bar) = pb { bar.inc(1); }
         n += 1;
     }
     ensure!(n == info.count, "{} · {n}/{}", label(c.lang), info.count);

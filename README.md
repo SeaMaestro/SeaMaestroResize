@@ -1,66 +1,82 @@
 # 🔱 SeaMaestro
 
-Resize photos, straighten document scans, make PDFs and remove backgrounds on
-Windows. Both editions work offline. Download one executable and run it without
-a SeaMaestro installer. [Check the runtime requirements for background removal](#requirements).
+**Remove a background with one drop. Convert a whole folder just as easily.**
 
-> Relax, SeaMaestro is doing the heavy lifting...
-
-Drop photos on `SeaMaestro.exe` and they are resized and converted — or fitted to a real print size in centimetres or millimetres.
-Drop a photo on `SeaMaestroCut.exe` and the background is gone.
-Rename the exe (`SeaMaestro_w800_webp.exe`) and those settings are baked in.
-
-**`SeaMaestro.exe`** — resize and convert.
-
-<img src="docs/Resize.gif" width="720" alt="Drop photos on SeaMaestro.exe, get converted files">
-
-**`SeaMaestroCut.exe`** — the same, plus the background removed.
-
-<img src="docs/Cut.gif" width="720" alt="Drop a photo on SeaMaestroCut.exe, background removed">
+Drag photos onto the EXE. SeaMaestro saves new files and keeps your originals.
+Everything runs offline on Windows 10 or 11 (x64). No installer, account or upload.
 
 ## Download
 
-| Build | File | Size | What you get |
-|---|---|---|---|
-| Light | [SeaMaestro.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe) | ~36 MiB | Resize, convert, straighten documents, scan, print sizes, PDF |
-| Cut | [SeaMaestroCut.exe](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe) | ~290 MiB | All Light features plus background removal |
+| Pick one | Best for |
+|---|---|
+| **[Download Cut](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe)** · ~290 MiB | Background removal and everything in Light. The AI model is included. |
+| **[Download Light](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe)** · ~37 MiB | Fast batch resizing, photo conversion, document scans and PDFs. |
 
-The binaries are unsigned. Windows SmartScreen may show a warning. Compare the
-download's SHA-256 with the checksum on the release page.
+Both EXEs are unsigned. Windows may show a SmartScreen warning.
+[Verify your download](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest) · [System requirements](#requirements)
 
-### What's new in 2.5.9
+**Try Cut.** Drop a photo onto `SeaMaestroCut.exe` to get a transparent PNG.
 
-- Faster JPEG writing with Jpegli, including JPEG pages in PDFs and size-limited jobs.
-- Faster reading of still WebP images and faster lossy JPEG XL export.
-- Improved document detection for tilted pages, distant sheets and open books.
-- Cut shows the active device and processing stage. Repeated CPU cuts use less peak memory.
-- Updated camera RAW decoding and searchable SVG text with better spacing in PDF.
-- 16-bit TIFF output, multi-size Windows icons and fixes for grayscale GIFs.
-- Resize GIF, WebP and APNG animations, make a slideshow or save the individual frames.
+<img src="docs/Cut.gif" width="720" alt="A photo dropped onto SeaMaestroCut.exe becomes a transparent PNG">
 
-See the [release notes](release_notes.md) for measurements and compatibility details.
+**Make your own preset.** Rename `SeaMaestro.exe` to `SeaMaestro_w800_webp.exe`.
+Drop a folder onto it to get WebP copies 800 pixels wide.
 
-Questions, feedback or a print-size result to share? [Open a discussion](https://github.com/SeaMaestro/SeaMaestroResize/discussions).
+> Relax, SeaMaestro is doing the heavy lifting...
 
-## Benchmark
+**[What's new in 2.5.9](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
 
-64 phone JPEGs (433 MB total, including one ~16 MB photo) resized to 800 px wide, WebP quality 85. Warm OS cache, Intel Core Ultra 7 155H (16 cores / 22 threads), 32 GB RAM.
+<details>
+<summary><b><ins>Open the full guide · Examples, formats, commands and system requirements</ins></b></summary>
 
-| Scenario | SeaMaestro 2.5.6 | ImageMagick 7.1.2-36 |
-|---|---:|---:|
-| Single ~16 MB JPEG | **0.23 s** | 0.40 s |
-| 64 JPEGs (default run, median of 3) | **1.09 s** | 19.0 s |
-| 64 JPEGs (ImageMagick split across 8 processes) | — | 4.89 s |
-| Total output size | **5.9 MB** | 7.2 MB |
+## Contents
 
-ImageMagick (`Q8 x64 portable`, libwebp 1.6.0, OpenMP 2.0) runs `mogrify` sequentially by default; splitting the batch across 8 processes cuts it to 4.89 s (4.9–8.7 s across runs), still ~4.5× slower than SeaMaestro's built-in thread pool and scaled-IDCT JPEG fast path. Reproducible script and conditions are in [`bench/`](bench/).
+**Get started**
 
-## What it does not do
+- [How it works](#how-it-works) · [Cut](#cut-build-behaviour) · [Merge to PDF](#merge-to-pdf)
+- [Print size in cm](#print-size-in-cm)
+- [Speed test](#benchmark) · [What to expect](#what-to-expect)
 
-- Windows only. No macOS or Linux build.
-- Not code-signed.
-- The Cut download includes the model and inference libraries.
-- No GUI. Drag-and-drop, a renamed exe, or the command line.
+**Reference**
+
+- [Features](#features) · [Supported formats](#supported-formats)
+- [CLI options & EXE rename](#cli-options--exe-rename) — every flag
+- [Size limit (`--max`)](#size-limit---max) · [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim)
+- [Examples](#examples)
+- [PDF & merge](#pdf--merge)
+- [SVG & PDF](#svg--pdf)
+- [EXIF behavior](#exif-behavior) · [Languages](#languages)
+- [Diagnostics](#diagnostics) — timings and cut runtime logs
+- [Requirements](#requirements) — RAM, GPU and codec notes
+
+**For developers**
+
+- [Build from source](#build-from-source)
+- [License](#license) · [Code signing policy](#code-signing-policy) · [Third-party codecs](#third-party-codecs) · [Author](#author)
+
+## How it works
+
+SeaMaestro needs no configuration file. There are three ways to use it.
+
+**1. Drag and drop.** Drop a photo onto the exe — it is resized in the same
+folder. Drop several photos — they land in a `SeaMaestroResized` folder next to
+them. Drop a folder — the whole tree is rebuilt under `SeaMaestroResized`,
+preserving the folder structure.
+
+<img src="docs/Resize.gif" width="720" alt="Drag photos onto the Light EXE to resize and convert them">
+
+**2. Rename the exe.** Bake your settings into the file name. Rename
+`SeaMaestro.exe` to `SeaMaestro_q80_w800_webp.exe`, drop a photo on it — you get
+an 800px wide WebP at quality 80. Same exe, different name, different output.
+
+**3. Command line.** Full control, plus `stdin → stdout` piping:
+
+```text
+SeaMaestro.exe holiday.jpg --size 1600 --format webp --quality 90
+SeaMaestroCut.exe portrait.jpg --format png        # transparent PNG
+SeaMaestro.exe scans\ --format pdf --scan --merge  # documents -> one PDF
+cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
+```
 
 ## Merge to PDF
 
@@ -89,55 +105,23 @@ the DPI in their headers; WebP, AVIF and JXL carry it in EXIF. PDF pages are
 exactly the requested size, and GIF, ICO and QOI have no DPI field — the banner
 says so once.
 
-## How it works
+## What to expect
 
-SeaMaestro needs no configuration file. There are three ways to use it.
+SeaMaestro runs on Windows x64. Use drag and drop, a renamed EXE or the
+command line. There is no graphical editor. The Cut download includes the
+model and inference libraries. Both downloads are unsigned.
 
-**1. Drag and drop.** Drop a photo onto the exe — it is resized in the same
-folder. Drop several photos — they land in a `SeaMaestroResized` folder next to
-them. Drop a folder — the whole tree is rebuilt under `SeaMaestroResized`,
-preserving the folder structure.
+## Changes in 2.5.9
 
-**2. Rename the exe.** Bake your settings into the file name. Rename
-`SeaMaestro.exe` to `SeaMaestro_q80_w800_webp.exe`, drop a photo on it — you get
-an 800px wide WebP at quality 80. Same exe, different name, different output.
+- Faster JPEG writing with Jpegli, including JPEG pages in PDFs and size-limited jobs.
+- Faster reading of still WebP images and faster lossy JPEG XL export.
+- Improved document detection for tilted pages, distant sheets and open books.
+- Cut shows the active device and processing stage. Repeated CPU cuts use less peak memory.
+- Updated camera RAW decoding and searchable SVG text with better spacing in PDF.
+- 16-bit TIFF output, multi-size Windows icons and fixes for grayscale GIFs.
+- Resize GIF, WebP and APNG animations, make a slideshow or save the individual frames.
 
-**3. Command line.** Full control, plus `stdin → stdout` piping:
-
-```text
-SeaMaestro.exe holiday.jpg --size 1600 --format webp --quality 90
-SeaMaestroCut.exe portrait.jpg --format png        # transparent PNG
-SeaMaestro.exe scans\ --format pdf --scan --merge  # documents -> one PDF
-cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
-```
-
-<details>
-<summary><b><ins>Full reference — features, formats, every CLI flag, examples, PDF & merge, SVG, EXIF, languages, diagnostics, requirements, build from source</ins></b></summary>
-
-## Contents
-
-**The short version**
-
-- [How it works](#how-it-works)
-- [Print size in cm](#print-size-in-cm)
-- [Benchmark](#benchmark)
-
-**Reference**
-
-- [Features](#features) · [Supported formats](#supported-formats)
-- [CLI options & EXE rename](#cli-options--exe-rename) — every flag
-- [Size limit (`--max`)](#size-limit---max) · [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim)
-- [Examples](#examples)
-- [PDF & merge](#pdf--merge)
-- [SVG & PDF](#svg--pdf)
-- [EXIF behavior](#exif-behavior) · [Languages](#languages)
-- [Diagnostics](#diagnostics) — timings and cut runtime logs
-- [Requirements](#requirements) — RAM, GPU and codec notes
-
-**For developers**
-
-- [Build from source](#build-from-source)
-- [License](#license) · [Code signing policy](#code-signing-policy) · [Third-party codecs](#third-party-codecs) · [Author](#author)
+See the [release notes](release_notes.md) for measurements and compatibility details.
 
 ## Cut build behaviour
 
@@ -213,11 +197,10 @@ inference runtime is never unpacked from the executable.
 
 These are the extensions SeaMaestro looks for when scanning a folder. PDF is
 an output format only. For RAW, the camera and recording mode also matter.
-SeaMaestro uses Rawler 0.8.0 for most cameras and a built-in LibRaw decoder
-for additional recording modes and selected cameras. This includes Sigma X3F
-and Sony ILCE-7M5 compressed and compressed HQ samples. The decoder uses the
-file contents to identify the camera. For recognized RAW files, failed
-development returns an error instead of saving an enlarged embedded preview.
+SeaMaestro tries the built-in **LibRaw** decoder first. If it cannot develop
+the file, **Rawler 0.8.0** is the fallback. Sigma X3F uses LibRaw only.
+Memory and image size limits still apply. If a recognized RAW file cannot be
+developed, SeaMaestro reports an error instead of enlarging a thumbnail.
 Use `--profile` to see the decoder and developed dimensions. RAW development
 can look darker or have different colours than the camera's processed JPEG.
 Check a few photos from your camera before converting a batch. Keep your originals.
@@ -238,9 +221,10 @@ Check a few photos from your camera before converting a batch. Keep your origina
   An 8-bit source stays 8-bit. Cut, Scan and other operations that convert to
   8-bit cannot recover the original precision. Floating-point HDR/EXR values
   are clipped to 0–1 for integer export, without HDR tone mapping.
-- **Animation.** GIF, WebP and APNG keep their frames when resized. Single
-  images still produce a single image. Drop a set of photos on `SeaMaestro_gif.exe`
-  for a slideshow, or a clip on `SeaMaestro_png.exe` to extract its frames.
+- **Animation.** Drop a GIF, animated WebP or APNG on `SeaMaestro.exe` for a
+  folder of numbered JPEG frames at quality 85. For a single animated GIF,
+  use `SeaMaestro_gif.exe`. A size-only preset such as `SeaMaestro_500.exe`
+  resizes an animation and keeps its format. A still photo stays a single image.
 
 <details>
 <summary><b>Animation • resize, create and extract frames</b></summary>
@@ -250,6 +234,8 @@ same choices work from the command line.
 
 | What you drop | EXE name | CLI options | Result |
 |---|---|---|---|
+| An animation | `SeaMaestro.exe` | No options | One folder of JPEG frames at quality 85 |
+| An animation | `SeaMaestro_gif_500.exe` | `--format gif --size 500` | One animated GIF, long edge 500 px |
 | Two or more photos | `SeaMaestro_gif.exe` | `--format gif` | One GIF, one second per photo |
 | Two or more photos | `SeaMaestro_apng.exe` | `--format apng` | One animated PNG |
 | A GIF, animated WebP or APNG | `SeaMaestro_png.exe` | `--format png` | Separate PNG frames |
@@ -275,7 +261,7 @@ SeaMaestroCut.exe clip.gif --cut --format apng --size 320
   canvas. Other photos fit inside with transparent padding or your chosen
   `--bg`. An explicit width and height use the usual centre crop. A folder
   creates a slideshow alongside the folder. Both upscaling and downscaling work.
-- **Timing.** Existing animations keep their frame times and play counts
+- **Timing.** When saving an animation, SeaMaestro keeps frame times and play counts
   unless overridden. `--delay 500` or `delay500` sets half a second per frame.
   Use 1–655350 ms, in steps of 10 ms for GIF. Conversion rounds timing to
   the destination's precision. Viewers may slow down very short frames.
@@ -613,11 +599,13 @@ also show whether antivirus blocked a library during extraction.
 
 - Windows 10 (1903+) or 11, **x64 only** — there is no 32-bit build.
 - For ordinary resizing, allow about 4 GB of RAM. Large RAW files and background
-  removal can need much more. The resizer budgets its work against available RAM.
-  The inference engine and GPU driver also allocate memory outside that budget.
+  removal can need much more. SeaMaestro checks available RAM and Windows
+  commit headroom during processing. It can reduce parallel RAW work, wait
+  for memory or stop a file safely if pressure persists. Inference and GPU
+  drivers also allocate memory outside the application budget.
 - Allow about 290 MiB for Cut and another 40 MiB in
   `%LOCALAPPDATA%\SeaMaestro\ort\` for the runtime on first use. Light takes
-  about 36 MiB and does not unpack the inference runtime.
+  about 37 MiB and does not unpack the inference runtime.
 - **Cut runtime.** Cut uses the system's Microsoft Visual C++ x64 libraries
   when they work with the bundled engine. If they are missing or incompatible,
   Cut unpacks a private copy (about 0.9 MiB) into its cache and reuses it.
@@ -650,11 +638,23 @@ also show whether antivirus blocked a library during extraction.
   correct alpha channel — check it in Chrome, Edge or Firefox, which render AVIF
   transparency correctly. PNG and WebP are always shown as expected.
 
+## Benchmark
+
+Historical comparison using **SeaMaestro 2.5.6**. 64 phone JPEGs (433 MB total, including one ~16 MB photo) resized to 800 px wide, WebP quality 85. Warm OS cache, Intel Core Ultra 7 155H (16 cores / 22 threads), 32 GB RAM.
+
+| Scenario | SeaMaestro 2.5.6 | ImageMagick 7.1.2-36 |
+|---|---:|---:|
+| Single ~16 MB JPEG | **0.23 s** | 0.40 s |
+| 64 JPEGs (default run, median of 3) | **1.09 s** | 19.0 s |
+| 64 JPEGs (ImageMagick split across 8 processes) | — | 4.89 s |
+| Total output size | **5.9 MB** | 7.2 MB |
+
+ImageMagick (`Q8 x64 portable`, libwebp 1.6.0, OpenMP 2.0) runs `mogrify` sequentially by default; splitting the batch across 8 processes cuts it to 4.89 s (4.9–8.7 s across runs), still ~4.5× slower than SeaMaestro's built-in thread pool and scaled-IDCT JPEG fast path. Reproducible script and conditions are in [`bench/`](bench/).
+
 ## Build from source
 
 > Only needed if you want to compile SeaMaestro yourself. If you came for the
-> ready-made exe, use **How it works** and **Download** at the top
-> of this page.
+> ready-made exe, see [Download](#download) and [How it works](#how-it-works).
 
 Requirements:
 
@@ -752,8 +752,6 @@ GitHub Actions builds both: run the `CI` workflow manually to get the two
 binaries with their SHA-256 in the job summary and as artifacts; pushing a `v*`
 tag creates a release with both files and `checksums.txt`.
 
-</details>
-
 ## License
 
 SeaMaestro is licensed under the MIT License.
@@ -791,3 +789,7 @@ The full list of third-party licenses is in
 ## Author
 
 Captain Volodymyr Gumanyuk — seamaestro@proton.me
+
+</details>
+
+[MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md) · [Captain Volodymyr Gumanyuk](https://github.com/SeaMaestro)

@@ -67,7 +67,7 @@ impl Sandbox {
         }
         Self(path)
     }
-    fn run(&self, args: &[&str], ok: bool) {
+    fn run(&self, args: &[&str], ok: bool) -> String {
         let res = Command::new(env!("CARGO_BIN_EXE_SeaMaestro"))
             .current_dir(&self.0)
             .args(args)
@@ -81,6 +81,7 @@ impl Sandbox {
             args,
             String::from_utf8_lossy(&res.stderr)
         );
+        String::from_utf8(res.stderr).unwrap()
     }
 }
 impl Drop for Sandbox {
@@ -323,4 +324,31 @@ fn drop_on_gif_then_png_needs_no_animation_flags() {
         let frame = image::open(output.join(format!("{i:06}.png"))).unwrap();
         assert_eq!(frame.to_rgba8().get_pixel(4, 4)[0], red);
     }
+}
+
+#[test]
+fn animation_uses_the_same_banner_and_defaults_to_numbered_jpegs() {
+    let s = Sandbox::new();
+    let made = s.run(&["photos", "--format", "gif", "--delay", "500", "--loop", "3",
+                       "--output", "album.gif"], true);
+    let prefix = made.split('╚').next().unwrap();
+    for field in ["╔", "Slideshow", "Frames:", "GIF", "500 ms", "Plays:"] {
+        assert!(prefix.contains(field), "{made}");
+    }
+    let plain = s.run(&["album.gif"], true);
+    let header = plain.split('╚').next().unwrap();
+    for field in ["╔", "GIF", "Extract frames", "JPG", "85"] {
+        assert!(header.contains(field), "{plain}");
+    }
+    assert!(plain.contains("[3/3]") && plain.contains("Voyage complete"));
+    s.run(&["album.gif", "--format", "jpg", "--quality", "85", "--output", "manual"], true);
+    for i in 1..=3 {
+        let n = format!("{i:06}.jpg");
+        let bytes = fs::read(s.0.join("album_frames").join(&n)).unwrap();
+        assert_eq!(bytes, fs::read(s.0.join("manual").join(&n)).unwrap());
+        assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Jpeg);
+    }
+    let resized = s.run(&["album.gif", "--size", "24"], true);
+    assert!(resized.contains("Keep animation") && !resized.contains("Quality:"));
+    assert_eq!(read(&s.0.join("album_animated.gif")).len(), 3);
 }

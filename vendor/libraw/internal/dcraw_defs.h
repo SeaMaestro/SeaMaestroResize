@@ -21,6 +21,22 @@
 #define LIBRAW_IO_REDEFINED
 #include "libraw/libraw.h"
 #include "libraw/libraw_types.h"
+// SeaMaestro modification, 2026-12-18. Share the caller's bounded Rayon pool.
+// The synchronous bridge joins every task before the captured state expires.
+#ifdef SEAMAESTRO_RAYON
+extern "C" int sm_raw_parallel(void *, size_t, size_t, size_t, size_t,
+                               void (*)(void *, void *, size_t, size_t));
+
+template<class Task>
+static bool sm_parallel_tiles(Task &task, size_t bytes, size_t nx, size_t ny, size_t spacing)
+{
+    return sm_raw_parallel(&task, bytes, nx, ny, spacing,
+        [](void *p, void *memory, size_t x, size_t y) noexcept {
+            (*static_cast<Task *>(p))(static_cast<char *>(memory), int(x), int(y));
+        }) != 0;
+}
+#endif
+
 #include "internal/defines.h"
 #include "internal/var_defines.h"
 

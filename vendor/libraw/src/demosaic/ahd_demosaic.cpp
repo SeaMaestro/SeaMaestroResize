@@ -303,10 +303,38 @@ void LibRaw::ahd_interpolate()
 #endif
 
     size_t buffer_size = 26 * LIBRAW_AHD_TILE * LIBRAW_AHD_TILE; /* 1664 kB */
+    // SeaMaestro modification, 2026-12-18. Parallelize only non-neighbouring
+    // tiles in each pass. Keep the upstream path for progress and cancellation.
+    auto tile = [&](char *buffer, int left, int top) noexcept {
+        ushort(*rgb)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3];
+        short(*lab)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3];
+        char(*homo)[LIBRAW_AHD_TILE][2];
+
+        rgb = (ushort(*)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3])buffer;
+        lab = (short(*)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3])(
+            buffer + 12 * LIBRAW_AHD_TILE * LIBRAW_AHD_TILE);
+        homo = (char(*)[LIBRAW_AHD_TILE][2])(buffer + 24 * LIBRAW_AHD_TILE *
+            LIBRAW_AHD_TILE);
+
+        ahd_interpolate_green_h_and_v(top, left, rgb);
+        ahd_interpolate_r_and_b_and_convert_to_cielab(top, left, rgb, lab);
+        ahd_interpolate_build_homogeneity_map(top, left, lab, homo);
+        ahd_interpolate_combine_homogeneous_pixels(top, left, rgb, homo);
+    };
+#ifdef SEAMAESTRO_RAYON
+    constexpr int step = LIBRAW_AHD_TILE - 6;
+    auto work = [&](char *buf, int x, int y) noexcept {
+        tile(buf, 2 + x * step, 2 + y * step);
+    };
+    if (!callbacks.progress_cb && width > 7 && height > 7 &&
+        sm_parallel_tiles(work, buffer_size, (width - 7 + step - 1) / step,
+                          (height - 7 + step - 1) / step, 2))
+        return;
+#endif
     char** buffers = malloc_omp_buffers(buffer_count, buffer_size);
 
 #ifdef LIBRAW_USE_OPENMP
-#pragma omp parallel for schedule(dynamic) default(none) shared(terminate_flag) firstprivate(buffers)
+#pragma omp parallel for schedule(dynamic) default(none) shared(terminate_flag, tile) firstprivate(buffers)
 #endif
     for (int top = 2; top < height - 5; top += LIBRAW_AHD_TILE - 6)
     {
@@ -328,23 +356,10 @@ void LibRaw::ahd_interpolate()
         char* buffer = buffers[0];
 #endif
 
-        ushort(*rgb)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3];
-        short(*lab)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3];
-        char(*homo)[LIBRAW_AHD_TILE][2];
-
-        rgb = (ushort(*)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3])buffer;
-        lab = (short(*)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3])(
-            buffer + 12 * LIBRAW_AHD_TILE * LIBRAW_AHD_TILE);
-        homo = (char(*)[LIBRAW_AHD_TILE][2])(buffer + 24 * LIBRAW_AHD_TILE *
-            LIBRAW_AHD_TILE);
-
         for (int left = 2; !terminate_flag && (left < width - 5);
             left += LIBRAW_AHD_TILE - 6)
         {
-            ahd_interpolate_green_h_and_v(top, left, rgb);
-            ahd_interpolate_r_and_b_and_convert_to_cielab(top, left, rgb, lab);
-            ahd_interpolate_build_homogeneity_map(top, left, lab, homo);
-            ahd_interpolate_combine_homogeneous_pixels(top, left, rgb, homo);
+            tile(buffer, left, top);
         }
     }
 

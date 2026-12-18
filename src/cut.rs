@@ -212,6 +212,7 @@ fn preprocess(img: &DynamicImage) -> Result<Tensor<f32>> {
 }
 
 fn infer(session: &mut Session, tensor: Tensor<f32>) -> Result<Vec<f32>> {
+    crate::check_running_memory()?;
     let input_name = session
         .inputs()
         .first()

@@ -172,23 +172,14 @@ void LibRaw::xtrans_interpolate(int passes)
 #endif
 
   size_t buffer_size = LIBRAW_AHD_TILE * LIBRAW_AHD_TILE * (ndir * 11 + 6);
-  char** buffers = malloc_omp_buffers(buffer_count, buffer_size);
   INT64 allocate_sz = (INT64(iheight) + 6) * (INT64(iwidth) + 6) * sizeof(ushort)*4LL;
     ushort (*destimage)[4] = (ushort(*)[4])calloc(allocate_sz, 1);
   // For border interpolate: keep original pixels
   memmove(destimage,image,allocate_sz);
 
-#if defined(LIBRAW_USE_OPENMP)
-# pragma omp parallel for schedule(dynamic) default(none) firstprivate(buffers, allhex, passes, sgrow, sgcol, ndir) shared(dir, destimage) 
-#endif
-    for (int top = 3; top < height - 19; top += LIBRAW_AHD_TILE - 16)
-    {
-#if defined(LIBRAW_USE_OPENMP)
-        char* buffer = buffers[omp_get_thread_num()];
-#else
-        char* buffer = buffers[0];
-#endif
-
+  // SeaMaestro modification, 2026-12-18. Each stripe writes a separate
+  // range of destimage. The original sensor pixels remain read-only.
+  auto stripe = [&](char *buffer, int top) noexcept {
         ushort(*rgb)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3], (*rix)[3];
         short(*lab)[LIBRAW_AHD_TILE][3], (*lix)[3];
         float(*drv)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE];
@@ -427,13 +418,28 @@ void LibRaw::xtrans_interpolate(int passes)
                     FORC3 destimage[(row + top) * width + col + left][c] = avg[c] / avg[3];
                 }
         }
-    }
-  
-#ifdef LIBRAW_USE_OPENMP
-#pragma omp barrier
+  };
+#ifdef SEAMAESTRO_RAYON
+  constexpr int step = LIBRAW_AHD_TILE - 16;
+  auto work = [&](char *buf, int x, int) noexcept { stripe(buf, 3 + x * step); };
+  if (height <= 22 || !sm_parallel_tiles(work, buffer_size,
+                                         (height - 22 + step - 1) / step, 1, 1))
 #endif
-
+  {
+    char** buffers = malloc_omp_buffers(buffer_count, buffer_size);
+#if defined(LIBRAW_USE_OPENMP)
+#pragma omp parallel for schedule(dynamic) default(none) shared(stripe, buffers)
+#endif
+    for (int top = 3; top < height - 19; top += LIBRAW_AHD_TILE - 16)
+    {
+#ifdef LIBRAW_USE_OPENMP
+        stripe(buffers[omp_get_thread_num()], top);
+#else
+        stripe(buffers[0], top);
+#endif
+    }
     free_omp_buffers(buffers, buffer_count);
+  }
     free(image);
     image = destimage;
 

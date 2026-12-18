@@ -1,26 +1,10 @@
 // One LibRaw instance per call. No file I/O, global callbacks or thumbnail path.
 #include <libraw/libraw.h>
 #include <cstdint>
-#include <cstring>
 #include <memory>
+#include <new>
 
-namespace {
-bool preferred(const libraw_iparams_t &camera) {
-    if (camera.dng_version) return false;
-    switch (camera.maker_index) {
-    case LIBRAW_CAMERAMAKER_Sigma:
-    case LIBRAW_CAMERAMAKER_Leaf:
-    case LIBRAW_CAMERAMAKER_Kodak:
-        return true;
-    case LIBRAW_CAMERAMAKER_Sony:
-        return std::strcmp(camera.model, "DSC-F828") == 0;
-    default:
-        return false;
-    }
-}
-}
-
-// With no destination, read just the camera header and report decoder preference.
+// With no destination, read just the camera header.
 // The destination callback allocates RGB16 directly in a Rust-owned buffer.
 extern "C" int sm_libraw(const unsigned char *data, size_t len, uint64_t limit,
                          int orient_in_pipeline, uint32_t *width, uint32_t *height,
@@ -46,19 +30,22 @@ extern "C" int sm_libraw(const unsigned char *data, size_t len, uint64_t limit,
             *width = s.width;
             *height = s.height;
             if (!orient_in_pipeline && s.flip > 0 && (s.flip & 4)) std::swap(*width, *height);
-            return preferred(d.idata) ? 1 : 0;
+            return LIBRAW_SUCCESS;
         }
         if ((rc = raw->unpack()) != 0 || (rc = raw->dcraw_process()) != 0) return rc;
         int w = 0, h = 0, colors = 0, bits = 0;
         raw->get_mem_image_format(&w, &h, &colors, &bits);
-        if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || colors != 3 || bits != 16 ||
+        if (w <= 0 || h <= 0 || w > 32768 || h > 32768 ||
             uint64_t(w) * h > 125000000 || uint64_t(w) * h * 6 > limit)
             return LIBRAW_TOO_BIG;
+        if (colors != 3 || bits != 16) return LIBRAW_NOT_IMPLEMENTED;
         uint16_t *out = reserve(dest, size_t(w) * h * 3);
         if (!out) return LIBRAW_UNSUFFICIENT_MEMORY;
         *width = w;
         *height = h;
         return raw->copy_mem_image(out, w * 6, 0);
+    } catch (const std::bad_alloc &) {
+        return LIBRAW_UNSUFFICIENT_MEMORY;
     } catch (...) {
         return LIBRAW_DATA_ERROR;
     }

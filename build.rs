@@ -18,6 +18,7 @@ fn raw_decoder() {
         .define("LIBRAW_NODLL", None)
         .define("LIBRAW_BUILDLIB", None)
         .define("USE_X3FTOOLS", None)
+        .define("SEAMAESTRO_RAYON", None)
         .flag_if_supported("/EHsc")
         .flag_if_supported("/utf-8")
         .warnings(false)

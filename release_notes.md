@@ -24,12 +24,16 @@
    active device, elapsed time and progress through edge regions. If Cut
    switches to the CPU, it explains why.
 
-4. **Two built-in RAW decoders.** Rawler and LibRaw work together to open
-   more camera files, including Sigma X3F and additional Sony ARW modes.
+4. **Two built-in RAW decoders.** LibRaw now handles RAW photos first,
+   including Sigma X3F and additional Sony ARW modes. Rawler provides
+   a fallback for files LibRaw cannot develop, such as ARRI Alexa Mini ARI.
    Recognized RAW files report an error if full development fails. The
    converter avoids quietly enlarging an embedded thumbnail. Use `--profile`
-   to see the selected decoder and image dimensions. Colour and detail may
-   differ from 2.5.8. Support depends on the camera and recording mode.
+   to see the selected decoder and image dimensions. Colour, brightness and
+   the visible area along the edges can change. If a batch needs identical
+   dimensions, specify both width and height for a centre crop. In local
+   single-photo tests with five cameras, LibRaw used less peak memory but
+   took longer than Rawler. Support depends on the camera and recording mode.
 
 5. **More usable SVG text in PDF.** Embedded font widths improve selection
    and phrase search across spaces. Missing fonts or styles trigger a file-specific
@@ -63,11 +67,19 @@
 
 11. **Animated GIF, WebP and PNG.** Drop photos on `SeaMaestro_gif.exe` to
     create a slideshow. The default is 1000 ms (one second) per photo.
+    Drop an animation on plain `SeaMaestro.exe` for numbered JPEG frames
+    at quality 85. Use `SeaMaestro_gif.exe` to keep an animated GIF.
     Drop an animation on `SeaMaestro_png.exe`, `SeaMaestro_jpg.exe` or
     `SeaMaestro_webp.exe` to extract its frames. Use `animate_webp` for one
     animated WebP, or `apng` for animated PNG. Both `--delay` (milliseconds)
     and `--loop` are optional. Cut can remove each frame's background when
-    explicitly requested.
+    explicitly requested. The console now shows the active settings, frame
+    progress and output path for animations just as it does for photos.
+
+12. **Parallel RAW development.** Bayer AHD and Fujifilm X-Trans share the
+    existing worker pool. SeaMaestro checks available memory during a batch
+    and can give up extra RAW buffers as other applications use more memory.
+    No OpenMP runtime is required.
 
 ### Measurements
 

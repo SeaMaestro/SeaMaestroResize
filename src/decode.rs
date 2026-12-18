@@ -113,15 +113,11 @@ impl MemBudget {
     }
 
     pub(crate) fn acquire(&self, need: u64) -> bool {
-        if need > self.total {
-            return false;
-        }
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while used.saturating_add(need) > self.total {
-            used = self.cv.wait(used).unwrap_or_else(|e| e.into_inner());
-        }
-        *used += need;
-        true
+        self.acquire_with_evict(need, || 0, || false)
+    }
+
+    fn room_for(&self, need: u64) -> bool {
+        need <= self.total && (need < 1024 * 1024 || need <= crate::live_headroom())
     }
 
     pub(crate) fn acquire_with_evict(
@@ -133,32 +129,32 @@ impl MemBudget {
         if need > self.total {
             return false;
         }
+        let mut pressure_since = None;
         loop {
             let gen_before = cache_gen();
-            {
-                let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-                if used.saturating_add(need) <= self.total {
-                    *used += need;
-                    return true;
-                }
-            }
-            if evict_one() {
-                continue;
-            }
+            if self.try_acquire(need) { return true; }
+            if evict_one() { continue; }
             let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-            if used.saturating_add(need) <= self.total {
+            if cache_gen() != gen_before { continue; }
+            if used.saturating_add(need) > self.total {
+                // In-process pressure: a permit release will wake us.
+                pressure_since = None;
+                drop(self.cv.wait(used).unwrap_or_else(|e| e.into_inner()));
+            } else if self.room_for(need) {
                 *used += need;
                 return true;
+            } else {
+                // Another application won't signal our condition variable.
+                let start = pressure_since.get_or_insert_with(std::time::Instant::now);
+                if start.elapsed() >= std::time::Duration::from_secs(3) { return false; }
+                drop(self.cv.wait_timeout(used, std::time::Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner()));
             }
-            if cache_gen() != gen_before {
-                continue;
-            }
-            drop(self.cv.wait(used).unwrap_or_else(|e| e.into_inner()));
         }
     }
 
     pub(crate) fn try_acquire(&self, need: u64) -> bool {
-        if need > self.total {
+        if !self.room_for(need) {
             return false;
         }
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,12 +392,11 @@ fn tiff_dims(raw: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn probe_raw_dims(raw: &[u8]) -> Option<(u32, u32)> {
-    let native = libraw(raw, None).ok();
-    // Rawler's TIFF probe can commit gigabytes on small Foveon files.
-    if raw.starts_with(b"FOVb") || native.is_some_and(|(_, first)| first) {
-        return native.map(|(size, _)| size);
+    match libraw(raw, None) {
+        Ok(dims) => Some(dims),
+        Err(rc) if can_try_rawler(raw, rc) => probe_rawler(raw),
+        Err(_) => None,
     }
-    probe_rawler(raw).or_else(|| native.map(|(size, _)| size))
 }
 
 fn probe_rawler(raw: &[u8]) -> Option<(u32, u32)> {
@@ -1153,11 +1148,7 @@ pub(crate) fn decode_image_profiled(
             e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")
         });
     if is_raw_bytes(raw) && !plain_tiff {
-        let (img, engine) = develop_camera(raw)?;
-        if profile {
-            eprintln!("  RAW · {engine} · {}×{}", img.width(), img.height());
-        }
-        return Ok((img, None, exif));
+        return Ok((develop_camera(raw, profile)?, None, exif));
     }
     if is_heif(raw) {
         if let Ok(img) = decode_heif_manual(raw, path) {
@@ -1167,8 +1158,9 @@ pub(crate) fn decode_image_profiled(
     if let Ok((img, icc)) = decode_with_limits(raw) {
         return Ok((img, icc, exif));
     }
-    if path.is_some() && !plain_tiff {
-        if let Ok(img) = decode_raw_bytes(raw) {
+    let named_tga = path.is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")));
+    if path.is_some() && !plain_tiff && !named_tga {
+        if let Ok(img) = develop_camera(raw, profile) {
             return Ok((img, None, exif));
         }
     }
@@ -1177,7 +1169,6 @@ pub(crate) fn decode_image_profiled(
     // through the header path (one attempt, one message). Only a nameless stream (a pipe) is allowed
     // to fall back to the header check. Neither path ever touches `probe_dims`, so a random binary is
     // never sized as a TGA container.
-    let named_tga = path.is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tga")));
     let nameless_tga = path.is_none() && looks_like_tga(raw);
     if named_tga || nameless_tga {
         if let Ok((img, icc)) = decode_with_limits_fmt(raw, Some(image::ImageFormat::Tga)) {
@@ -2286,6 +2277,67 @@ fn camera_tiff(raw: &[u8]) -> bool {
         || tiff_has_raw_tags(raw)
 }
 
+// Only count full developments, after the outer file-memory admission.
+// Header probes and files waiting for a permit must not reduce parallelism.
+static ACTIVE_LIBRAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn raw_workers(cpus: usize, active: usize) -> usize {
+    (cpus / active.max(1)).clamp(1, 8)
+}
+
+// All buffers belong to this invocation. Stages run synchronously. AHD
+// alternates even/odd rows and columns to keep read halos disjoint.
+// X-Trans reads a separate source, so adjacent stripes can run together.
+#[no_mangle]
+extern "C" fn sm_raw_parallel(
+    ctx: *mut std::ffi::c_void, bytes: usize, nx: usize, ny: usize, step: usize,
+    tile: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize, usize),
+) -> i32 {
+    use rayon::prelude::*;
+    let budget = mem_budget();
+    let active = ACTIVE_LIBRAW.load(std::sync::atomic::Ordering::Relaxed);
+    let lanes = raw_workers(rayon::current_num_threads(), active)
+        .min(nx.div_ceil(step) * ny.div_ceil(step));
+    if lanes < 2 { return 0; }
+    let stride = bytes.div_ceil(8);
+    let cost = (stride * 8) as u64;
+    let mut permit = MemPermit { budget, need: 0 };
+    let mut buffers = Vec::with_capacity(lanes);
+    for _ in 0..lanes {
+        // Never block on another reservation while holding the image.
+        let mut buf = Vec::<u64>::new();
+        if !budget.try_acquire(cost) { break; }
+        permit.need += cost;
+        if buf.try_reserve_exact(stride).is_err() { break; }
+        buf.resize(stride, 0);
+        buffers.push(buf);
+    }
+    if buffers.len() < 2 { return 0; }
+    let addr = ctx as usize;
+    for dy in 0..step {
+        for dx in 0..step {
+            let cols = (nx - dx).div_ceil(step);
+            let count = cols * (ny - dy).div_ceil(step);
+            let mut first = 0;
+            while first < count {
+                // A new consumer may have appeared since the previous wave.
+                if buffers.len() > 1 && !budget.room_for(cost) {
+                    buffers.truncate(1);
+                    permit.shrink_to(cost);
+                }
+                let n = buffers.len().min(count - first);
+                buffers[..n].par_iter_mut().enumerate().for_each(|(i, buf)| {
+                    let j = first + i;
+                    tile(addr as *mut _, buf.as_mut_ptr().cast(),
+                         dx + step * (j % cols), dy + step * (j / cols));
+                });
+                first += n;
+            }
+        }
+    }
+    1
+}
+
 type RawPixels = Vec<u16>;
 
 extern "C" {
@@ -2307,38 +2359,53 @@ extern "C" fn allocate_raw(dest: *mut std::ffi::c_void, count: usize) -> *mut u1
     data.as_mut_ptr()
 }
 
-fn libraw(raw: &[u8], pixels: Option<&mut RawPixels>) -> Result<((u32, u32), bool)> {
+fn libraw(raw: &[u8], pixels: Option<&mut RawPixels>) -> Result<(u32, u32), i32> {
     let (mut w, mut h) = (0, 0);
-    let dest = pixels.map_or(std::ptr::null_mut(), |p| (p as *mut RawPixels).cast());
+    let dest: *mut std::ffi::c_void = pixels.map_or(std::ptr::null_mut(), |p| (p as *mut RawPixels).cast());
     let orient = matches!(crate::exif_orientation(raw), Some(2..=8));
+    if !dest.is_null() {
+        ACTIVE_LIBRAW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // Nothing escapes this call. The native bridge bounds sizes, catches
     // exceptions and writes RGB16 only into the supplied buffer.
     let rc = unsafe {
         sm_libraw(raw.as_ptr(), raw.len(), max_alloc(), i32::from(orient),
                   &mut w, &mut h, allocate_raw, dest)
     };
-    anyhow::ensure!(rc == 0 || (dest.is_null() && rc == 1), "LibRaw ({rc})");
-    Ok(((w, h), rc == 1))
+    if !dest.is_null() {
+        ACTIVE_LIBRAW.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if rc == 0 { Ok((w, h)) } else { Err(rc) }
 }
 
-fn develop_camera(raw: &[u8]) -> Result<(image::DynamicImage, &'static str)> {
-    let native = || -> Result<_> {
-        let mut pixels = Vec::new();
-        let ((w, h), _) = libraw(raw, Some(&mut pixels))?;
-        let rgb = image::ImageBuffer::from_raw(w, h, pixels).context(msg().err_raw_build)?;
-        Ok((image::DynamicImage::ImageRgb16(rgb), "LibRaw"))
-    };
-    let rust = || crate::run_safely(|| decode_raw_bytes(raw)).map(|img| (img, "Rawler"));
-    let result = if raw.starts_with(b"FOVb") {
-        native()
-    } else {
-        match libraw(raw, None) {
-            Ok((_, true)) => native().or_else(|_| rust()),
-            Ok((_, false)) => rust().or_else(|e| native().context(e)),
-            Err(_) => rust(),
+fn can_try_rawler(raw: &[u8], rc: i32) -> bool {
+    // LibRaw_errors in vendor/libraw/libraw/libraw_const.h. Never retry a
+    // resource limit, or send X3F to Rawler's memory-intensive TIFF probe.
+    const OUT_OF_MEMORY: i32 = -100007;
+    const TOO_BIG: i32 = -100012;
+    const POOL_OVERFLOW: i32 = -100013;
+    !raw.starts_with(b"FOVb") && !matches!(rc, 0 | OUT_OF_MEMORY | TOO_BIG | POOL_OVERFLOW)
+}
+
+fn develop_camera(raw: &[u8], profile: bool) -> Result<image::DynamicImage> {
+    let mut pixels = Vec::new();
+    let (img, engine) = match libraw(raw, Some(&mut pixels)) {
+        Ok((w, h)) => {
+            let rgb = image::ImageBuffer::from_raw(w, h, pixels).context(msg().err_raw_build)?;
+            (image::DynamicImage::ImageRgb16(rgb), "LibRaw")
+        }
+        Err(rc) => {
+            drop(pixels);
+            anyhow::ensure!(can_try_rawler(raw, rc), "{} · LibRaw ({rc})", msg().err_raw_decode);
+            let img = crate::run_safely(|| decode_raw_bytes(raw))
+                .with_context(|| format!("{} · LibRaw ({rc}) / Rawler", msg().err_raw_decode))?;
+            (img, "Rawler")
         }
     };
-    result.context(msg().err_raw_decode)
+    if profile {
+        eprintln!("  RAW · {engine} · {}×{}", img.width(), img.height());
+    }
+    Ok(img)
 }
 
 fn decode_raw_bytes(raw: &[u8]) -> Result<image::DynamicImage> {
@@ -2358,6 +2425,66 @@ fn develop_raw(rawimage: rawler::RawImage) -> Result<image::DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_pressure_after_admission_recovers_without_a_permit_notification() {
+        const M: u64 = 1024 * 1024;
+        assert_eq!(crate::available_headroom(8192*M, 600*M, 2048*M), 88*M);
+        assert_eq!(crate::available_headroom(8192*M, 2048*M, 140*M), 12*M);
+        assert_eq!(crate::available_headroom(8192*M, 2048*M, 120*M), 0);
+        let budget = MemBudget::new_for_test(1024*M);
+        crate::TEST_HEADROOM.with(|h| {
+            h.set(Some(1024*M));
+            let started = budget.acquire(700*M);
+            h.set(Some(4*M));
+            let denied = !budget.try_acquire(8*M);
+            let held = budget.used();
+            let mut polls = 0;
+            let resumed = budget.acquire_with_evict(64*M, || {
+                polls += 1;
+                // Two samples around the first timed condition wait.
+                if polls > 2 { h.set(Some(80*M)); }
+                0
+            }, || false);
+            h.set(None);
+            assert!(started && denied && resumed);
+            assert_eq!(held, 700*M);
+            assert_eq!(budget.used(), 764*M);
+            assert!(!budget.try_acquire(261*M));
+            budget.release(764*M);
+        });
+    }
+
+    #[test]
+    fn raw_scheduler_uses_spare_cores_and_visits_each_tile_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert_eq!(raw_workers(12, 1), 8);
+        assert_eq!(raw_workers(12, 5), 2);
+        assert_eq!(raw_workers(12, 12), 1);
+        assert_eq!(raw_workers(1, 1), 1);
+        extern "C" fn record(p: *mut std::ffi::c_void, _: *mut std::ffi::c_void, x: usize, y: usize) {
+            // The caller joins every task before reading the atomic counters.
+            let cells = unsafe { &*p.cast::<[AtomicUsize; 128]>() };
+            cells[y*13+x].fetch_add(1, Ordering::Relaxed);
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for (nx,ny,step) in [(13,9,2), (9,1,1)] {
+            let mut cells = [const { AtomicUsize::new(0) }; 128];
+            let run = pool.install(|| sm_raw_parallel(
+                cells.as_mut_ptr().cast(), 1024, nx, ny, step, record));
+            assert_eq!(run, 1);
+            for (i,c) in cells.iter().enumerate() {
+                assert_eq!(c.load(Ordering::Relaxed), usize::from(i < nx*ny));
+            }
+        }
+        pool.install(|| crate::TEST_HEADROOM.with(|h| {
+            h.set(Some(0));
+            let mut cells = [const { AtomicUsize::new(0) }; 128];
+            let ran = sm_raw_parallel(cells.as_mut_ptr().cast(), 2 << 20, 9, 1, 1, record);
+            h.set(None);
+            assert_eq!(ran, 0);
+        }));
+    }
 
     fn ftyp_header(brand: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 16];
@@ -2824,6 +2951,17 @@ mod tests {
         let mut ppm = b"P6\n16 12\n255\n".to_vec();
         ppm.extend(vec![128u8; 16 * 12 * 3]);
         assert_eq!(probe_dims(&ppm), Some((16, 12)));
+    }
+
+    #[test]
+    fn rawler_is_reserved_for_decoder_failures_and_respects_limits() {
+        let camera = b"ARRI";
+        assert!(can_try_rawler(camera, -2)); // File unsupported
+        assert!(can_try_rawler(camera, -8)); // Output layout unsupported
+        for rc in [0, -100007, -100012, -100013] {
+            assert!(!can_try_rawler(camera, rc));
+        }
+        assert!(!can_try_rawler(b"FOVb", -2));
     }
 
     #[test]

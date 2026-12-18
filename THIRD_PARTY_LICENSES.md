@@ -221,7 +221,7 @@ DEALINGS IN THE SOFTWARE.
 ## LibRaw — camera RAW development
 
 The LibRaw component is distributed under CDDL 1.0, one of the two
-licenses offered upstream. The corresponding unmodified source files and
+licenses offered upstream. The corresponding source files, including the SeaMaestro scheduling changes documented in the LibRaw README, and
 build list are provided in [vendor/libraw](vendor/libraw). The full upstream
 source is available at [this exact revision](https://github.com/LibRaw/LibRaw/tree/81b02b2d1a20fccdf6cc957fe4a689671be37554).
 
