@@ -7,6 +7,10 @@ if not defined SEAMAESTRO_CUT_MODEL (
   exit /b 1
 )
 
+python -I .github\scripts\ben2_fp32norm.py "%SEAMAESTRO_CUT_MODEL%" --verify-local
+if errorlevel 1 exit /b 1
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%~dp0target"
+
 if not defined SEAMAESTRO_ORT_DLL        set SEAMAESTRO_ORT_DLL=%~dp0runtime\onnxruntime.dll
 if not defined SEAMAESTRO_DML_DLL        set SEAMAESTRO_DML_DLL=%~dp0runtime\DirectML.dll
 if not defined SEAMAESTRO_ORT_SHARED_DLL set SEAMAESTRO_ORT_SHARED_DLL=%~dp0runtime\onnxruntime_providers_shared.dll
@@ -27,15 +31,17 @@ if not exist "%SEAMAESTRO_ORT_SHARED_DLL%" (
 if not exist dist mkdir dist
 
 echo [1/2] light build (resizer only)
-cargo build --release --bin SeaMaestro
+cargo build --locked --release --bin SeaMaestro
 if errorlevel 1 exit /b 1
-copy /y target\release\SeaMaestro.exe dist\SeaMaestro.exe >nul
+copy /y "%CARGO_TARGET_DIR%\release\SeaMaestro.exe" dist\SeaMaestro.exe >nul
 if errorlevel 1 exit /b 1
 
 echo [2/2] full build (resizer + background cut)
-cargo build --release --features bg
+cargo build --locked --release --features bg
 if errorlevel 1 exit /b 1
-copy /y target\release\SeaMaestro.exe dist\SeaMaestroCut.exe >nul
+python -I .github\scripts\ben2_fp32norm.py "%SEAMAESTRO_CUT_MODEL%" "%CARGO_TARGET_DIR%\release\SeaMaestro.exe" --verify-local
+if errorlevel 1 exit /b 1
+copy /y "%CARGO_TARGET_DIR%\release\SeaMaestro.exe" dist\SeaMaestroCut.exe >nul
 if errorlevel 1 exit /b 1
 
 echo.

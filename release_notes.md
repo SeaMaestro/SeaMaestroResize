@@ -59,11 +59,14 @@
 9. **16-bit TIFF and multi-size icons.** TIFF retains 16-bit samples from
    compatible sources, including developed RAW images. Icon export supports
    17 sizes from 8 to 256 px and preserves rectangular artwork without stretching.
-   The reader also opens opaque icons written by earlier versions.
+   The reader also opens opaque icons written by earlier versions. Transparent
+   edges keep their colour when icons or slideshow frames are resized.
 
 10. **Conversion fixes.** Grayscale GIF export and HDR/EXR to PNG now work.
     JPEG resizing uses the original proportions when decoding at reduced
-    resolution. The CLI rejects quality values outside 1–100 before conversion.
+    resolution. The CLI rejects quality values outside 1–100 before conversion. Colour
+    profiles follow the output channels, fixing grayscale JPEG XL crop failures.
+    SVG input piped to PDF follows the same vector rules as file input.
 
 11. **Animated GIF, WebP and PNG.** Drop photos on `SeaMaestro_gif.exe` to
     create a slideshow. The default is 1000 ms (one second) per photo.
@@ -75,6 +78,8 @@
     and `--loop` are optional. Cut can remove each frame's background when
     explicitly requested. The console now shows the active settings, frame
     progress and output path for animations just as it does for photos.
+    Damaged clips no longer stop independent files in a batch. A missing input
+    cannot turn a batch into a single-file overwrite.
 
 12. **Parallel RAW development.** Bayer AHD and Fujifilm X-Trans share the
     existing worker pool. SeaMaestro checks available memory during a batch

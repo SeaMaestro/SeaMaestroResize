@@ -172,7 +172,7 @@ inference runtime is never unpacked from the executable.
 - **Two cut looks**: `--soft` (default, raw model alpha — best for photos) and
   `--hard` (crisp, old look — best for flat art, logos and screenshots), plus
   `--plain` to keep the raw edge colour without the halo cleanup.
-- **ICC color profile passthrough** for JPEG, PNG, JXL, WebP, TIFF, AVIF.
+- **Compatible ICC color profiles** preserved for JPEG, PNG, JXL, WebP, TIFF, AVIF.
 - **EXIF passthrough** (`--exif`) with orientation normalization and
   resized pixel-dimension update; EXIF is cleared by default.
 - **Auto-rotation** from EXIF `Orientation`.
@@ -281,12 +281,16 @@ SeaMaestroCut.exe clip.gif --cut --format apng --size 320
   Use files on disk. Pipes, print dimensions, DPI, `--max`, `--merge`,
   `--trim`, `--scan`, `--crop`, `--exif` and `--preview` are unsupported.
   Extract frames first for separate document processing.
+- **Batch safety.** A damaged clip is reported and independent files continue.
+  A slideshow needs every input to succeed. Use a destination folder for
+  multiple independent inputs, even if one of them is missing.
 
 </details>
 
 **Metadata**
 
-- Still-image ICC color profiles are preserved for `JPEG`, `PNG`, `JXL`, `WEBP`, `TIFF`, `AVIF`.
+- Compatible still-image ICC profiles are preserved for `JPEG`, `PNG`, `JXL`, `WEBP`, `TIFF`, `AVIF`.
+  A grayscale profile is omitted when the result uses RGB, and vice versa.
 - EXIF is preserved only with `--exif`. It is read from `JPEG`, `PNG`,
   `WEBP`, `JXL`, `AVIF`, `HEIC/HEIF` and written to `JPEG`, `PNG`, `WEBP`,
   `JXL`, `AVIF`.
@@ -724,7 +728,16 @@ python -I .github/scripts/ben2_fp32norm.py models/BEN2_Base.onnx dist/SeaMaestro
 The script checks the original file, converts the three decoder normalization
 blocks to FP32, and checks the result before saving it. The model weights stay
 unchanged. The final command verifies the model bytes inside the executable.
+The local build checks the prepared model before compiling and verifies the
+embedded bytes. An explicitly supplied alternative model is identified as
+custom. CI and release builds require the pinned FP32 normalization.
 No model download or Python installation is needed to run the executable.
+
+To repeat the same offline checks that run on both built EXEs before publication:
+
+```powershell
+python -I .github/scripts/smoke_release.py dist/SeaMaestro.exe dist/SeaMaestroCut.exe
+```
 
 Local build commands with a prepared model
 

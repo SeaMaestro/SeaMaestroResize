@@ -46,17 +46,36 @@ def normalize(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--verify-exe", action="store_true",
+    parser.add_argument("output", type=Path, nargs="?")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--verify-local", action="store_true",
+                        help="Verify the default prepared model or identify an explicit custom model")
+    action.add_argument("--verify-exe", action="store_true",
                         help="Check that the Cut executable embeds the prepared model")
     args = parser.parse_args()
-    if args.verify_exe:
+    if not args.verify_local and args.output is None:
+        parser.error("output is required for preparation or --verify-exe")
+    if args.verify_local or args.verify_exe:
+        default = Path(__file__).resolve().parents[2] / "models" / "BEN2_Base.onnx"
+        with args.source.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if args.verify_exe or args.source.resolve() == default.resolve():
+            if digest != FP32NORM:
+                raise ValueError(f"Unexpected BEN2 SHA-256 {digest}, expected {FP32NORM}")
+            label = f"BEN2 fp32norm {FP32NORM}"
+        else:
+            if not args.source.stat().st_size:
+                parser.error("empty custom model")
+            label = f"CUSTOM model {digest} (not the release model)"
+        if args.output is None:
+            print("Model:", label)
+            return
         model = args.source.read_bytes()
-        verify(model, FP32NORM)
+        verify(model, digest)
         with args.output.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as exe:
             if exe.find(model) < 0:
-                raise ValueError("Cut executable does not contain the verified BEN2 fp32norm model")
-        print("Verified embedded BEN2 fp32norm", FP32NORM)
+                raise ValueError("Cut executable does not contain the selected model")
+        print("Verified embedded", label)
         return
     if args.source.resolve() == args.output.resolve():
         parser.error("Use separate paths for upstream and prepared models")

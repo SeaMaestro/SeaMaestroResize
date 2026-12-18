@@ -77,16 +77,19 @@ jobs:
         run: Add-Content -Path $env:GITHUB_PATH -Value "C:\vcpkg\installed\x64-windows-static\tools\pkgconf"
 
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --locked --all-targets
 
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --locked --release
+
+      - name: Smoke-test the Light executable
+        run: python -I .github/scripts/smoke_release.py target/release/SeaMaestro.exe
 
       - name: Upload release binary
         uses: actions/upload-artifact@v7
@@ -187,6 +190,9 @@ jobs:
 
       - name: Verify the actual model embedded in Cut
         run: python -I .github/scripts/ben2_fp32norm.py models/BEN2_Base.onnx dist/SeaMaestroCut.exe --verify-exe
+
+      - name: Smoke-test the actual Light and Cut executables
+        run: python -I .github/scripts/smoke_release.py dist/SeaMaestro.exe dist/SeaMaestroCut.exe
 
       - name: Assert the two builds are distinguishable
         shell: pwsh
