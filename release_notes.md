@@ -1,4 +1,4 @@
-<!-- The first block (before the first ---) is published; create a separate Discussion for every release and put its URL in the Discussion section. -->
+<!-- Only the first block before the divider is published. Keep the general Discussions link here. The release workflow creates a discussion and inserts its URL on GitHub. -->
 
 ## SeaMaestro v2.5.10
 

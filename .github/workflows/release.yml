@@ -186,3 +186,49 @@ jobs:
         run: |
           Write-Host 'VT_API_KEY secret is not set - the VirusTotal scan was skipped.'
           Write-Host 'The release itself is complete; the VirusTotal links in the notes are derived from the hashes.'
+
+  discussion:
+    name: Link release discussion
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      discussions: write
+    steps:
+      - name: Create or reuse the discussion for this release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $base = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases"
+          $tag = [Uri]::EscapeDataString($env:GITHUB_REF_NAME)
+          $release = Invoke-RestMethod "$base/tags/$tag" -Headers $headers
+          if (!$release.id -or $release.tag_name -cne $env:GITHUB_REF_NAME -or $release.draft -or !$release.published_at) {
+            throw 'Expected a published release for the pushed tag'
+          }
+          $patch = @{
+            Uri = "$base/$($release.id)"
+            Method = 'Patch'
+            Headers = $headers
+            ContentType = 'application/json; charset=utf-8'
+          }
+          if (!$release.discussion_url) {
+            $release = Invoke-RestMethod @patch -Body '{"discussion_category_name":"Announcements"}'
+          }
+          $link = $release.discussion_url
+          $discussions = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/discussions"
+          if ($link -notmatch ('^' + [regex]::Escape($discussions) + '/[0-9]+$')) {
+            throw 'GitHub did not return a linked release discussion'
+          }
+          $label = '[Discussion and feedback]'
+          $pattern = [regex]::Escape("$label($discussions") + '(?:/[0-9]+)?\)'
+          $body = $release.body -replace $pattern, "$label($link)"
+          if ($body -cne $release.body) {
+            $json = @{ body = $body } | ConvertTo-Json -Compress
+            $release = Invoke-RestMethod @patch -Body ([Text.Encoding]::UTF8.GetBytes($json))
+            if ($release.discussion_url -cne $link -or $release.body -cne $body) {
+              throw 'Could not verify the discussion link in the release notes'
+            }
+          }
+          Write-Host "Release discussion $link"
