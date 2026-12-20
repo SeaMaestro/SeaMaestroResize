@@ -558,6 +558,38 @@ fn encode_png_to_vec(img: &image::DynamicImage, icc: Option<&[u8]>, exif: Option
 // Native Windows display scales, plus tiny icons and intermediate high-DPI sizes.
 const ICO_SIZES: &[u32] = &[8, 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 192, 256];
 
+fn ico_dib(pixels: &[u8], side: u32) -> Result<Vec<u8>> {
+    anyhow::ensure!((1..256).contains(&side), "{}", msg().err_ico_entry);
+    let width = side as usize;
+    let row_bytes = width * 4;
+    let mask_stride = width.div_ceil(32) * 4;
+    anyhow::ensure!(pixels.len() == row_bytes * width, "{}", msg().err_ico_entry);
+
+    const HEADER: usize = 40;
+    let len = HEADER + pixels.len() + mask_stride * width;
+    let mut dib = Vec::new();
+    dib.try_reserve_exact(len).context(msg().err_ico_entry)?;
+    dib.resize(len, 0);
+    dib[..4].copy_from_slice(&(HEADER as u32).to_le_bytes());
+    dib[4..8].copy_from_slice(&side.to_le_bytes());
+    dib[8..12].copy_from_slice(&(2 * side).to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[20..24].copy_from_slice(&(pixels.len() as u32).to_le_bytes());
+
+    let (bgra, mask) = dib[HEADER..].split_at_mut(pixels.len());
+    for (y, row) in pixels.rchunks_exact(row_bytes).enumerate() {
+        for (x, &[r, g, b, a]) in row.as_chunks::<4>().0.iter().enumerate() {
+            let i = y * row_bytes + x * 4;
+            bgra[i..i + 4].copy_from_slice(&[b, g, r, a]);
+            if a == 0 {
+                mask[y * mask_stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    Ok(dib)
+}
+
 fn encode_ico_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
     use image::codecs::ico::{IcoEncoder, IcoFrame};
     let side = img.width().max(img.height()).clamp(1, 256);
@@ -587,12 +619,20 @@ fn encode_ico_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
             smaller = crate::resize_for_canvas(&square, size, size)?;
             smaller.as_bytes()
         };
-        // Even opaque PNG entries must be RGBA32 for strict Windows ICO readers.
-        frames.push(IcoFrame::as_png(pixels, size, size, image::ExtendedColorType::Rgba8)
-            .context(msg().err_ico_entry)?);
+        let rgba = image::ExtendedColorType::Rgba8;
+        let frame = if size == 256 {
+            IcoFrame::as_png(pixels, size, size, rgba)
+        } else {
+            IcoFrame::with_encoded(ico_dib(pixels, size)?, size, size, rgba)
+        };
+        frames.push(frame.context(msg().err_ico_entry)?);
     }
     let mut buf = Vec::new();
     IcoEncoder::new(&mut buf).encode_images(&frames).context(msg().err_ico_write)?;
+    let directory = buf.get_mut(6..6 + 16 * frames.len()).context(msg().err_ico_write)?;
+    for entry in directory.as_chunks_mut::<16>().0 {
+        entry[4..6].copy_from_slice(&1u16.to_le_bytes());
+    }
     Ok(buf)
 }
 
@@ -864,7 +904,7 @@ mod tests {
 
     #[test]
     fn icon_layers_are_individually_readable_without_stretching() {
-        for (w, h) in [(300, 300), (256, 128), (19, 13), (3, 3)] {
+        for (w, h) in [(300, 300), (256, 128), (255, 91), (19, 13), (3, 3), (1, 1)] {
             let src = DynamicImage::ImageRgba8(RgbaImage::from_pixel(w, h, Rgba([22, 33, 99, 255])));
             let bytes = super::encode_ico_to_vec(&src).unwrap();
             let dir = ico::IconDir::read(std::io::Cursor::new(&bytes)).unwrap();
@@ -873,14 +913,36 @@ mod tests {
                 assert_eq!(sizes, [8, 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 192, 256]);
             }
             assert_eq!(sizes.last(), Some(&w.min(256)));
-            for entry in dir.entries() {
+            for (i, entry) in dir.entries().iter().enumerate() {
+                assert_eq!(&bytes[10 + 16 * i..12 + 16 * i], &[1, 0]);
                 assert_eq!(entry.bits_per_pixel(), 32);
+                assert_eq!(entry.is_png(), entry.width() == 256);
                 assert_eq!(entry.decode().unwrap().height(), entry.width());
             }
             let got = crate::decode::decode_with_limits(&bytes).unwrap().0.to_rgba8();
             assert_eq!(got.dimensions(), (w.min(256), w.min(256)));
             assert_eq!(got.get_pixel(0, 0)[3], if w == h { 255 } else { 0 });
         }
+    }
+
+    #[test]
+    fn icon_dib_preserves_alpha_orientation_and_padded_mask() {
+        let mut img = RgbaImage::from_pixel(33, 33, Rgba([23, 45, 67, 255]));
+        for (x, a) in [(0, 0), (1, 1), (7, 0), (8, 127), (31, 254), (32, 0)] {
+            img.put_pixel(x, 32, Rgba([12, 34, 56, a]));
+        }
+        img.put_pixel(9, 0, Rgba([98, 76, 54, 0]));
+        let dib = super::ico_dib(img.as_raw(), 33).unwrap();
+        assert_eq!(&dib[40..48], &[56, 34, 12, 0, 56, 34, 12, 1]);
+        let mask = &dib[40 + img.as_raw().len()..];
+        assert_eq!(mask.len(), 33 * 8);
+        assert_eq!(&mask[..8], &[0x81, 0, 0, 0, 0x80, 0, 0, 0]);
+        assert_eq!(&mask[32 * 8..], &[0, 0x40, 0, 0, 0, 0, 0, 0]);
+        let bytes = super::encode_ico_to_vec(&DynamicImage::ImageRgba8(img.clone())).unwrap();
+        assert_eq!(crate::decode::decode_with_limits(&bytes).unwrap().0.to_rgba8(), img);
+        assert!(super::ico_dib(&[], 0).is_err());
+        assert!(super::ico_dib(&[0; 3], 1).is_err());
+        assert!(super::ico_dib(&[], u32::MAX).is_err());
     }
 
     #[test]

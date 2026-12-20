@@ -52,6 +52,11 @@ frames at quality 85. **A size preset now changes only the size.** For example,
    letter case. The double-click guide and `--help` share examples in all
    eight languages. PDF and animation workers respect Windows CPU limits.
 
+7. **Better ICO previews in Windows.** Icons now use 32-bit bitmaps with
+   transparency masks for smaller sizes and PNG for the 256 px image.
+   All 17 sizes are available from a source at least 256 px on its long side.
+   The extra compatibility can increase file size.
+
 ### Downloads and compatibility
 
 - **SeaMaestro.exe** covers conversion, document processing and PDF creation.

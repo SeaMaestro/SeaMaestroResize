@@ -242,8 +242,10 @@ file, use `SeaMaestro_baseline.exe` or `--baseline`. For Cut, select JPEG too
 - **Icons.** One ICO contains square images at 8, 16, 20, 24, 30, 32, 36, 40,
   48, 60, 64, 72, 80, 96, 128, 192 and 256 px for a source at least 256 px
   on its long side. Smaller inputs stop at their actual long side. Rectangular
-  artwork is centered on transparent padding. Reading an ICO selects the
-  largest image, preferring greater color depth at equal area.
+  artwork is centered on transparent padding. For Windows compatibility,
+  layers below 256 px use 32-bit bitmaps with transparency masks and the
+  256 px layer uses PNG. This can increase file size. When reading an ICO,
+  SeaMaestro selects the largest image, preferring greater color depth at equal area.
 - **High bit depth.** PNG and TIFF keep 16-bit samples when available.
   Scan, Sharpen and adding a background can preserve 16-bit precision.
   Cut produces 8-bit output. Floating-point HDR/EXR values are clipped to
