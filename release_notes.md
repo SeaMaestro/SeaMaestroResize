@@ -20,10 +20,12 @@ frames at quality 85. **A size preset now changes only the size.** For example,
 
 ### What else changed
 
-1. **Cut reports the active engine.** Automatic mode checks whether DirectML
-   received any work and tells you when it switches to CPU. Cut leaves room
-   for the model when deciding how many photos to process together. It also
-   preserves existing transparent areas and handles edge cleanup on narrow images.
+1. **Cut has a new icon and reports the active engine.** Look for the open
+   amber ring on Cut. Light keeps its turquoise ring. Automatic mode checks
+   whether DirectML received any work and tells you when it switches to CPU.
+   Cut leaves room for the model when deciding how many photos to process
+   together. It also preserves existing transparent areas and handles edge
+   cleanup on narrow images.
    We recommend 8 GiB of RAM or more for Cut.
 
 2. **Better use of a size limit.** When a smaller file leaves room under

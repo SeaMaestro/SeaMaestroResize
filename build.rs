@@ -32,7 +32,9 @@ fn raw_decoder() {
 
 #[cfg(windows)]
 fn windows_resources() {
-    println!("cargo:rerun-if-changed=icon.ico");
+    let cut = std::env::var_os("CARGO_FEATURE_BG").is_some();
+    let icon = if cut { "icon-cut.ico" } else { "icon.ico" };
+    println!("cargo:rerun-if-changed={icon}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BG");
     println!("cargo:rerun-if-env-changed=SEAMAESTRO_CUT_MODEL");
@@ -42,11 +44,7 @@ fn windows_resources() {
 
     let mut res = winres::WindowsResource::new();
 
-    if std::path::Path::new("icon.ico").exists() {
-        res.set_icon("icon.ico");
-    }
-
-    let cut = std::env::var_os("CARGO_FEATURE_BG").is_some();
+    res.set_icon(icon);
 
     if cut {
         cut_redist();

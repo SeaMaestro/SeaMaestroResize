@@ -12,6 +12,7 @@ Everything runs offline on Windows 10 or 11 (x64). No installer, account or uplo
 | **[Download Cut](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe)** · ~290 MiB | Background removal and everything in Light. The AI model is included. |
 | **[Download Light](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe)** · ~37 MiB | Fast batch resizing, photo conversion, document scans and PDFs. |
 
+Look for the turquoise ring on Light and the open amber ring on Cut.
 Both EXEs are unsigned. Windows may show a SmartScreen warning.
 [Verify your download](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest) · [System requirements](#requirements)
 
