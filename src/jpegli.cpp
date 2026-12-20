@@ -41,7 +41,7 @@ static boolean filled(j_compress_ptr c) {
 }
 
 extern "C" int sm_jpegli(const unsigned char* pixels, unsigned w, unsigned h, unsigned channels, unsigned quality,
-                         const unsigned char* icc, size_t ilen, const unsigned char* exif, size_t elen,
+                         unsigned baseline, const unsigned char* icc, size_t ilen, const unsigned char* exif, size_t elen,
                          void* output, Append append) {
   Context* ctx = static_cast<Context*>(std::calloc(1, sizeof(Context)));
   if (!ctx) return 0;
@@ -65,7 +65,7 @@ extern "C" int sm_jpegli(const unsigned char* pixels, unsigned w, unsigned h, un
   c->input_components = channels;
   c->in_color_space = channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
   jpegli_set_defaults(c);
-  jpegli_set_progressive_level(c, 2);
+  jpegli_set_progressive_level(c, baseline ? 0 : 2);
   if (channels == 3) {
     for (int i = 0; i < 3; ++i)
       c->comp_info[i].h_samp_factor = c->comp_info[i].v_samp_factor = (i == 0 ? 2 : 1);

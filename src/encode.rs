@@ -120,7 +120,7 @@ pub(crate) fn encode_to_vec(img: &image::DynamicImage, config: &Config, icc: Opt
     };
     let exif = exif.as_deref();
     let bytes = match config.format {
-        ImageFormat::Jpeg => encode_jpeg_to_vec(img, config.quality, config.progressive, icc, exif),
+        ImageFormat::Jpeg => encode_jpeg_to_vec(img, config.quality, config.baseline, icc, exif),
         ImageFormat::WebP => encode_webp_to_vec(img, config.quality, config.lossless, icc, exif),
         ImageFormat::Avif => encode_avif_to_vec(img, config.quality, icc, exif),
         ImageFormat::Png => encode_png_to_vec(img, icc, exif),
@@ -130,7 +130,7 @@ pub(crate) fn encode_to_vec(img: &image::DynamicImage, config: &Config, icc: Opt
         ImageFormat::Bmp => encode_bmp_to_vec(img),
         ImageFormat::Gif => encode_gif_to_vec(img),
         ImageFormat::Jxl => encode_jxl_to_vec(img, config.quality, config.lossless, icc, exif),
-        ImageFormat::Pdf => single_page_pdf(img, config),
+        ImageFormat::Pdf => single_page_pdf(img, config, icc),
     }?;
     match print_dpi {
         Some(dpi) => Ok(embed_print_dpi(bytes, config.format, dpi)),
@@ -261,7 +261,7 @@ type AppendJpeg = unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize) 
 extern "C" {
     fn sm_jpegli(
         data: *const u8, width: u32, height: u32, channels: u32, quality: u32,
-        icc: *const u8, icc_len: usize, exif: *const u8, exif_len: usize,
+        baseline: u32, icc: *const u8, icc_len: usize, exif: *const u8, exif_len: usize,
         output: *mut std::ffi::c_void, append: AppendJpeg,
     ) -> i32;
 }
@@ -279,10 +279,9 @@ unsafe extern "C" fn append_jpeg(out: *mut std::ffi::c_void, data: *const u8, le
 }
 
 fn encode_jpeg_to_vec(
-    img: &image::DynamicImage, quality: u8, _progressive: bool,
+    img: &image::DynamicImage, quality: u8, baseline: bool,
     icc: Option<&[u8]>, exif: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    // As before, default and explicitly progressive JPEG both emit SOF2.
     let owned;
     let (data, channels, profile) = if let Some(gray) = img.as_luma8() {
         (gray.as_raw(), 1, gray_compatible_icc(icc))
@@ -308,7 +307,7 @@ fn encode_jpeg_to_vec(
     // the synchronous call. The native side never retains pointers on return.
     let ok = unsafe {
         sm_jpegli(
-            data.as_ptr(), w, h, channels, quality.clamp(1, 100).into(),
+            data.as_ptr(), w, h, channels, quality.clamp(1, 100).into(), u32::from(baseline),
             profile.as_ptr(), profile.len(), app1.as_ptr(), app1.len(),
             std::ptr::addr_of_mut!(bytes).cast(), append_jpeg,
         )
@@ -353,7 +352,9 @@ fn encode_webp_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, ic
     } else {
         Ok(bytes)
     }
-}struct AvifEncoderGuard(*mut avifEncoder);
+}
+
+struct AvifEncoderGuard(*mut avifEncoder);
 
 impl Drop for AvifEncoderGuard {
     fn drop(&mut self) {
@@ -427,6 +428,10 @@ pub(crate) fn avx2_available() -> bool {
     }
 }
 
+fn valid_avif_output(output: &avifRWData) -> bool {
+    !output.data.is_null() && (1..=isize::MAX as usize).contains(&output.size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_avif_raw(
     pixels: &[u8],
@@ -498,10 +503,16 @@ fn encode_avif_raw(
 
         let mut output = std::mem::zeroed::<avifRWData>();
         let res = avifEncoderFinish(encoder.0, &mut output);
-        let result = if res == avifResult_AVIF_RESULT_OK {
-            Ok(std::slice::from_raw_parts(output.data, output.size).to_vec())
-        } else {
+        let result = if res != avifResult_AVIF_RESULT_OK {
             Err(anyhow::anyhow!("{}", msg().err_avif.replacen("{}", &format!("avifEncoderFinish: {}", res), 1)))
+        } else if !valid_avif_output(&output) {
+            Err(anyhow::anyhow!("{}", msg().err_avif.replacen("{}", "avifEncoderFinish: invalid output", 1)))
+        } else {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(output.size).map(|()| {
+                bytes.extend_from_slice(std::slice::from_raw_parts(output.data, output.size));
+                bytes
+            }).map_err(anyhow::Error::from)
         };
         avifRWDataFree(&mut output);
         result
@@ -657,6 +668,16 @@ impl Drop for JxlRunnerGuard {
     }
 }
 
+fn jxl_output_complete(status: JxlEncoderStatus, written: usize) -> Result<bool> {
+    if status == JxlEncoderStatus_JXL_ENC_SUCCESS {
+        return Ok(true);
+    }
+    if status == JxlEncoderStatus_JXL_ENC_NEED_MORE_OUTPUT && written != 0 {
+        return Ok(false);
+    }
+    anyhow::bail!("JXL encode failed: JxlEncoderProcessOutput: {status}, bytes: {written}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_jxl_raw(raw: &[u8], w: u32, h: u32, channels: u32, quality: u8, lossless: bool, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Result<Vec<u8>> {
     // libjxl maps quality 100 to distance zero. It requires the lossless
@@ -765,17 +786,16 @@ fn encode_jxl_raw(raw: &[u8], w: u32, h: u32, channels: u32, quality: u8, lossle
         let mut chunk = 64 * 1024usize;
         loop {
             let offset = output.len();
+            output.try_reserve(chunk)?;
             output.resize(offset + chunk, 0);
             let mut next_out = output.as_mut_ptr().add(offset);
             let mut avail_out = chunk;
             let res = JxlEncoderProcessOutput(enc.0, &mut next_out, &mut avail_out);
-            let written = chunk - avail_out;
+            let written = chunk.checked_sub(avail_out)
+                .ok_or_else(|| anyhow::anyhow!("JxlEncoderProcessOutput: invalid buffer size"))?;
             output.truncate(offset + written);
-            if res == JxlEncoderStatus_JXL_ENC_SUCCESS {
+            if jxl_output_complete(res, written)? {
                 break;
-            }
-            if res == JxlEncoderStatus_JXL_ENC_ERROR {
-                anyhow::bail!("JXL encode failed: JxlEncoderProcessOutput: {}", res);
             }
             chunk = chunk.saturating_mul(2).min(16 * 1024 * 1024);
         }
@@ -800,8 +820,8 @@ fn encode_jxl_to_vec(img: &image::DynamicImage, quality: u8, lossless: bool, icc
     encode_jxl_raw(rgba_img.as_raw(), rgba_img.width(), rgba_img.height(), 4, quality, lossless, rgb_compatible_icc(icc), exif)
 }
 
-pub(crate) fn encode_pdf_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    encode_jpeg_to_vec(img, quality, false, None, None)
+pub(crate) fn encode_pdf_jpeg(img: &image::DynamicImage, quality: u8, baseline: bool) -> Result<Vec<u8>> {
+    encode_jpeg_to_vec(img, quality, baseline, None, None)
 }
 
 #[cfg(test)]
@@ -809,6 +829,26 @@ mod tests {
     use super::{avifCodecVersions, avx2_available, encode_avif_to_vec};
     use crate::decode::{decode_avif, is_avif};
     use image::{DynamicImage, Rgba, RgbaImage};
+
+    #[test]
+    fn native_encoder_outputs_reject_empty_buffers_and_unknown_status() {
+        let mut data = [1u8];
+        let mut output = super::avifRWData { data: data.as_mut_ptr(), size: 1 };
+        assert!(super::valid_avif_output(&output));
+        for n in [0, usize::MAX] {
+            output.size = n;
+            assert!(!super::valid_avif_output(&output));
+        }
+        output.size = 1;
+        output.data = std::ptr::null_mut();
+        assert!(!super::valid_avif_output(&output));
+        use super::{jxl_output_complete, JxlEncoderStatus_JXL_ENC_NEED_MORE_OUTPUT as more};
+        assert!(jxl_output_complete(super::JxlEncoderStatus_JXL_ENC_SUCCESS, 0).unwrap());
+        assert!(!jxl_output_complete(more, 128).unwrap());
+        assert!(jxl_output_complete(more, 0).is_err());
+        assert!(jxl_output_complete(super::JxlEncoderStatus_JXL_ENC_ERROR, 0).is_err());
+        assert!(jxl_output_complete(12345, 99).is_err());
+    }
 
     #[test]
     fn gif_accepts_grayscale_with_and_without_transparency() {
@@ -1741,6 +1781,45 @@ mod dpi_tests {
     }
 
     #[test]
+    fn grayscale_png_and_tiff_reach_jpeg_with_their_own_profile() {
+        let gray = synthetic_icc(b"GRAY", 600);
+        let mut cfg = config_default();
+        let image = image::DynamicImage::ImageLuma8(sample_rgb().to_luma8());
+        for format in [crate::ImageFormat::Png, crate::ImageFormat::Tiff] {
+            cfg.format = format;
+            let source = super::encode_to_vec(&image, &cfg, Some(&gray), None).unwrap();
+            let (decoded, icc) = crate::decode::decode_with_limits(&source).unwrap();
+            assert_eq!(icc.as_deref(), Some(gray.as_slice()), "{format:?}");
+            cfg.format = crate::ImageFormat::Jpeg;
+            let jpg = super::encode_to_vec(&decoded, &cfg, icc.as_deref(), None).unwrap();
+            assert_eq!(jpeg_app2_icc_chunks(&jpg)[0].2, gray);
+        }
+    }
+
+    #[test]
+    fn jpeg_mode_controls_the_frame_header_in_photos_and_raster_pdfs() {
+        let img = sample_rgb();
+        let mut cfg = config_default();
+        let mut default_bytes = Vec::new();
+        for (baseline, progressive, marker) in [(false, false, 0xc2), (false, true, 0xc2), (true, false, 0xc0)] {
+            cfg.baseline = baseline;
+            cfg.progressive = progressive;
+            cfg.format = crate::ImageFormat::Jpeg;
+            let jpeg = super::encode_to_vec(&img, &cfg, None, None).unwrap();
+            assert_eq!(crate::jpeg_frame_header(&jpeg).unwrap().0, marker);
+            if progressive {
+                assert_eq!(jpeg, default_bytes);
+            } else if !baseline {
+                default_bytes = jpeg;
+            }
+            cfg.format = crate::ImageFormat::Pdf;
+            let pdf = super::encode_to_vec(&img, &cfg, None, None).unwrap();
+            let start = pdf.windows(2).position(|w| w == [0xff, 0xd8]).unwrap();
+            assert_eq!(crate::jpeg_frame_header(&pdf[start..]).unwrap().0, marker);
+        }
+    }
+
+    #[test]
     fn f07_jpeg_icc_one_based_framing_boundaries_decoders_and_pdf() {
         let img = sample_rgb();
         let mut c = config_default();
@@ -1882,7 +1961,7 @@ mod dpi_tests {
         let raster_pdf = super::encode_to_vec(&img, &pdf_cfg, Some(&rgb_icc), None).expect("raster pdf");
         assert!(
             !raster_pdf.windows(b"/ICCBased".len()).any(|w| w == b"/ICCBased"),
-            "raster PDF encoding passes no ICC to the JPEG writer and must stay unchanged"
+            "incomplete synthetic profile without version, class or PCS must be rejected"
         );
     }
 

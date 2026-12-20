@@ -738,7 +738,7 @@ fn line_score(e: &Edge, x: f32, y: f32) -> Option<(f32, f32)> {
     let len = e.profile.len();
     let a = x.min(y).clamp(0., len as f32) as usize;
     let b = x.max(y).clamp(0., len as f32) as usize;
-    if b - a < len / 7 {
+    if b - a < (len / 7).max(7) {
         return None;
     }
     let mut v = 0.;
@@ -1427,6 +1427,20 @@ pub(super) fn detect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_profiles_and_extreme_tints_have_defined_results() {
+        let edge = Edge {
+            line: Line { k: 0., b: 0., support: 0.75 },
+            profile: vec![Sample::default(); 18],
+        };
+        for n in 0..=6 {
+            assert!(line_score(&edge, n as f32, 0.).is_none());
+        }
+        assert!(line_score(&edge, 0., 7.).unwrap().0.is_finite());
+        for color in [[54, 120, 120], [255, 189, 255], [0, 255, 0]] {
+            let _ = tint_mask(&[color; 256], 16, 16);
+        }
+    }
     fn desk(tint: [u8; 3], print: bool, split: bool) -> (Vec<[u8; 3]>, Vec<u8>) {
         let mut pixels = vec![[168, 154, 131]; 512 * 288];
         for y in 67..221 {
@@ -1453,6 +1467,17 @@ mod tests {
             {
                 assert!(dist(p, want) < 7., "{p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn border_contact_alone_does_not_reject_a_centered_spread() {
+        let spread = [(0., 5.), (100., 5.), (100., 95.), (0., 95.)];
+        let clipped = [(0., 5.), (32., 5.), (32., 95.), (0., 95.)];
+        assert!(!ambiguous(&spread, 100., 100.));
+        assert!(ambiguous(&clipped, 100., 100.));
+        for pt in [(50., 50.), (25., 35.)] {
+            assert!(super::super::quad_contains(&spread, 1., pt.0, pt.1));
         }
     }
 

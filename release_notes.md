@@ -1,5 +1,86 @@
 <!-- The first block (before the first ---) is published; create a separate Discussion for every release and put its URL in the Discussion section. -->
 
+## SeaMaestro v2.5.10
+
+### Animation, one folder at a time
+
+Drop a GIF, animated WebP or APNG on `SeaMaestro.exe` to get numbered JPEG
+frames at quality 85. **A size preset now changes only the size.** For example,
+`SeaMaestro_1500.exe` exports JPEG frames with a 1500 px long edge.
+
+- **Make one GIF per folder.** Drop folders onto `SeaMaestro_gif.exe`. Each GIF
+  takes its folder's name. If names repeat, SeaMaestro includes enough of the
+  parent path to tell them apart.
+- **Follow the whole batch** in one progress display. A damaged clip skips
+  its album, keeps the previous GIF intact and lets other folders finish.
+- **Updating a script from 2.5.9?** For a single clip, `--output frame.webp`
+  or `--output frame.png` exports numbered files. Add `--animate` to keep
+  one animated WebP or PNG. A `.gif` or `.apng` destination requests an
+  animation directly.
+
+### What else changed
+
+1. **Cut reports the active engine.** Automatic mode checks whether DirectML
+   received any work and tells you when it switches to CPU. Cut leaves room
+   for the model when deciding how many photos to process together. It also
+   preserves existing transparent areas and handles edge cleanup on narrow images.
+   We recommend 8 GiB of RAM or more for Cut.
+
+2. **Better use of a size limit.** When a smaller file leaves room under
+   `--max`, SeaMaestro uses measured sizes to try a higher quality or a larger
+   image. An explicit quality stays fixed. Icons keep their layers. If the
+   limit is out of reach, the program warns you and returns exit code 1.
+
+3. **JPEG for older printers and viewers.** Progressive JPEG remains the
+   default. Choose `--baseline` or rename the EXE to `SeaMaestro_baseline.exe`.
+   The setting also applies to `--max` retries and newly compressed JPEG
+   images in PDFs.
+
+4. **Clearer PDF results.** When Merge can identify a missing page's folder,
+   it marks a partial document with a suffix such as `_INCOMPLETE_2-of-3.pdf`.
+   This also works with `--max`. SVG export improves text opacity, gradients,
+   stroke placement and group transparency.
+
+5. **Cleaner edges and 16-bit output.** Scan and Sharpen ignore hidden colours
+   in transparent areas. Sharpening 16-bit photos uses less working memory.
+   PNG and TIFF keep 16-bit precision when you add a background. Crop handles
+   percentage sizing for large SVGs and reports skipped work under memory pressure.
+
+6. **More consistent controls.** Format names such as `APNG` work in any
+   letter case. The double-click guide and `--help` share examples in all
+   eight languages. PDF and animation workers respect Windows CPU limits.
+
+### Downloads and compatibility
+
+- **SeaMaestro.exe** covers conversion, document processing and PDF creation.
+- **SeaMaestroCut.exe** adds background removal. The model and inference
+  libraries are included. First use of Cut extracts the runtime to
+  `%LOCALAPPDATA%\SeaMaestro\ort\`. If the system's Visual C++ x64 libraries
+  are missing or incompatible, Cut extracts its own copy there without an
+  installer. If the engine still cannot load, Cut reports the error and stops.
+- Windows 10 (1903+) or 11, x64. JPEG can run without AVX2. AVIF encoding
+  requires AVX2. Building from source requires Rust 1.89 or later.
+
+### Verification
+
+Both downloads are unsigned. Compare the SHA-256 of your download with
+the matching entry in `checksums.txt` or the list below.
+
+SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
+
+SHA-256 (cut build, SeaMaestroCut.exe): TO_BE_FILLED
+
+Size: TO_BE_FILLED MB (PE executable, 64-bit)
+
+VirusTotal (light build): TO_BE_FILLED
+
+VirusTotal (cut build): TO_BE_FILLED
+
+[Discussion and feedback](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+· [MIT license](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/LICENSE)
+
+---
+
 ## SeaMaestro v2.5.9
 
 ### What's new

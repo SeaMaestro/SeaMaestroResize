@@ -140,6 +140,9 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
     }
 
     if let Some(rest) = t.strip_prefix("ep") {
+        if matches!(rest, "cpu" | "dml" | "auto") {
+            config.motion.provider_named = true;
+        }
         match rest {
             "cpu" => {
                 config.ep = 1;
@@ -224,6 +227,10 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
         }
         "lossless" => {
             config.lossless = true;
+            return true;
+        }
+        "baseline" => {
+            config.baseline = true;
             return true;
         }
         "progressive" | "prog" => {
@@ -675,7 +682,7 @@ pub(crate) const SOFT_ALPHA_DEFAULT: bool = true;
 
 const KEYWORDS_ORDERED: &[&str] = &[
     "animate", "frames", "apng",
-    "jpeg", "jxl", "webp", "avif", "png", "ico", "tiff", "qoi", "bmp", "gif", "jpg", "tif", "pdf", "grayscale", "gray", "grey", "mono", "bw", "lossless", "progressive", "profile", "prog", "shanty", "sharp", "scan", "crop", "trim", "exif", "merge", "cutout", "cut", "tile", "soft", "hard", "plain", "nopause", "norefine", "name", "nocut", "epcpu", "epdml", "epauto",
+    "jpeg", "jxl", "webp", "avif", "png", "ico", "tiff", "qoi", "bmp", "gif", "jpg", "tif", "pdf", "grayscale", "gray", "grey", "mono", "bw", "lossless", "baseline", "progressive", "profile", "prog", "shanty", "sharp", "scan", "crop", "trim", "exif", "merge", "cutout", "cut", "tile", "soft", "hard", "plain", "nopause", "norefine", "name", "nocut", "epcpu", "epdml", "epauto",
 ];
 
 const LANG_KEYWORDS_ORDERED: &[&str] = &[
@@ -808,6 +815,7 @@ mod tests {
             format: ImageFormat::Jpeg,
             grayscale: false,
             lossless: false,
+            baseline: false,
             progressive: false,
             sharpen: false,
             scan: false,
@@ -819,6 +827,7 @@ mod tests {
             shanty: false,
             keep_exif: false,
             merge: false,
+            missing_pages: Default::default(),
             output_is_dir: false,
             cut: false,
             #[cfg(feature = "bg")]
@@ -837,6 +846,22 @@ mod tests {
             dpi: 300,
             print_w_cm: None,
             print_h_cm: None,
+        }
+    }
+
+    #[test]
+    fn jpeg_suffixes_select_one_mode_and_reject_conflicts() {
+        for suffix in ["jpgbaseline1500", "1500baselinejpg", "BASELINEjpgq85", "jpgprog", "jpgprogressive"] {
+            let mut c = config();
+            assert!(decompose_and_apply(&mut c, suffix));
+            assert_ne!(c.baseline, c.progressive);
+            assert_eq!(c.baseline, suffix.to_ascii_lowercase().contains("baseline"));
+            crate::validate_jpeg_mode(&c).unwrap();
+        }
+        for suffix in ["jpgbaselineprog", "progressivebaselinejpg", "losslessbaselinepdf", "webpbaseline"] {
+            let mut c = config();
+            assert!(decompose_and_apply(&mut c, suffix));
+            assert!(crate::validate_jpeg_mode(&c).is_err());
         }
     }
 

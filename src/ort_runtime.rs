@@ -74,7 +74,9 @@ pub(crate) fn dir_key() -> &'static str {
 }
 
 pub(crate) fn runtime_dir() -> Result<PathBuf> {
-    Ok(base_dir()?.join("ort").join(dir_key()))
+    let dir = base_dir()?.join("ort").join(dir_key());
+    let probe = crate::fs_path(&dir.join(SHARED_NAME));
+    Ok(probe.parent().unwrap_or(&dir).to_path_buf())
 }
 
 fn present_verified(dir: &Path) -> bool {

@@ -369,6 +369,26 @@ fn webp_dims(raw: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+fn first_tiff_profile(raw: &[u8]) -> Option<Vec<u8>> {
+    let little = tiff_endian(raw)?;
+    let dir = raw.get(read32(raw, 4, little)? as usize..)?;
+    let count = read16(dir, 0, little)? as usize;
+    let entry = dir.get(2..2 + 12 * count)?.as_chunks::<12>().0.iter()
+        .find(|&e| read16(e, 0, little) == Some(0x8773))?;
+    if !matches!(read16(entry, 2, little)?, 1 | 7) {
+        return None;
+    }
+    let size = read32(entry, 4, little)? as usize;
+    if !(128..=crate::svg_pdf::ICC_LIMIT).contains(&size) {
+        return None;
+    }
+    let bytes = raw.get(read32(entry, 8, little)? as usize..)?.get(..size)?;
+    if bytes[36..40] != *b"acsp" || read32(bytes, 0, false)? as usize != size {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
 fn tiff_dims(raw: &[u8]) -> Option<(u32, u32)> {
     let little = raw.starts_with(b"II*\0");
     let ifd0 = read32(raw, 4, little)? as usize;
@@ -491,10 +511,10 @@ fn bmff_tkhd_scan(
         } else {
             (8u64, size32 as u64)
         };
-        if size < hdr || off + size > end {
+        let Some(box_end) = off.checked_add(size) else { return; };
+        if size < hdr || box_end > end {
             return;
         }
-        let box_end = off + size;
         let payload = off + hdr;
 
         if ftype == b"tkhd" && payload < box_end {
@@ -1129,10 +1149,10 @@ pub(crate) fn decode_image_profiled(
 
     // `avif` goes before `extract_exif` and `heif`: a file whose primary brand is `mif1` with
     // compatible `avif` also matches `is_heif`, while `decode_avif` extracts EXIF itself.
-    if is_avif(raw) {
-        if let Ok((img, icc, avif_exif)) = decode_avif(raw, keep_exif) {
-            return Ok((img, icc, avif_exif));
-        }
+    if is_avif(raw) && !is_raw_bytes(raw) {
+        let (w,h) = probe_avif_dims(raw).with_context(|| msg().err_avif_decode.replacen("{}", "AVIF header", 1))?;
+        check_bmff_size(w, h, max_alloc())?;
+        return decode_avif(raw, keep_exif);
     }
 
     let exif = if keep_exif { extract_exif(raw) } else { None };
@@ -1151,9 +1171,8 @@ pub(crate) fn decode_image_profiled(
         return Ok((develop_camera(raw, profile)?, None, exif));
     }
     if is_heif(raw) {
-        if let Ok(img) = decode_heif_manual(raw, path) {
-            return Ok((img, None, exif));
-        }
+        let img = decode_heif_manual(raw, path)?;
+        return Ok((img, None, exif));
     }
     if let Ok((img, icc)) = decode_with_limits(raw) {
         return Ok((img, icc, exif));
@@ -1185,23 +1204,55 @@ pub(crate) fn decode_with_limits(raw: &[u8]) -> image::ImageResult<(image::Dynam
     decode_with_limits_fmt(raw, None)
 }
 
-fn decode_with_limits_fmt(
+fn limited_reader(
     raw: &[u8],
     format: Option<image::ImageFormat>,
-) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
+) -> image::ImageResult<image::ImageReader<std::io::Cursor<&[u8]>>> {
     // `ImageReader::with_format` is an associated function taking the reader first (not a method):
     // see image-0.25.10/src/io/image_reader_type.rs:101.
     let mut reader = match format {
         Some(f) => image::ImageReader::with_format(std::io::Cursor::new(raw), f),
         None => image::ImageReader::new(std::io::Cursor::new(raw)).with_guessed_format()?,
     };
-    let is_webp = reader.format() == Some(image::ImageFormat::WebP);
     let mut limits = image::Limits::default();
     let max_side = if reader.format() == Some(image::ImageFormat::Ico) { 256 } else { 32768 };
     limits.max_image_width = Some(max_side);
     limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(runtime_limits().max_alloc);
     reader.limits(limits);
+    Ok(reader)
+}
+
+pub(crate) fn high_depth_channels(raw: &[u8]) -> Option<u64> {
+    use image::ImageFormat;
+    let format = image::guess_format(raw).ok();
+    match format {
+        Some(ImageFormat::Png) if raw.get(24) == Some(&16) => match raw.get(25)? {
+            0 => Some(1),
+            2 => Some(3),
+            4 => Some(2),
+            6 => Some(4),
+            _ => None,
+        },
+        Some(ImageFormat::Tiff) if camera_tiff(raw) => Some(3),
+        Some(ImageFormat::Tiff | ImageFormat::Pnm) => {
+            let color = limited_reader(raw, format).ok()?.into_decoder().ok()?.color_type();
+            let channels = color.channel_count();
+            (color.bits_per_pixel() >= 16 * u16::from(channels)).then_some(u64::from(channels))
+        }
+        Some(ImageFormat::Hdr) => Some(3),
+        Some(ImageFormat::OpenExr) => Some(4),
+        _ if is_raw_bytes(raw) => Some(3),
+        _ => None,
+    }
+}
+
+fn decode_with_limits_fmt(
+    raw: &[u8],
+    format: Option<image::ImageFormat>,
+) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
+    let reader = limited_reader(raw, format)?;
+    let is_webp = reader.format() == Some(image::ImageFormat::WebP);
     let mut decoder = reader.into_decoder()?;
     let keep_icc = matches!(
         decoder.original_color_type(),
@@ -1214,7 +1265,18 @@ fn decode_with_limits_fmt(
             | image::ExtendedColorType::Bgr8
             | image::ExtendedColorType::Bgra8
     );
-    let icc = if keep_icc { decoder.icc_profile()? } else { None };
+    let gray = matches!(
+        decoder.original_color_type(),
+        image::ExtendedColorType::L1 | image::ExtendedColorType::L2 | image::ExtendedColorType::L4
+            | image::ExtendedColorType::L8 | image::ExtendedColorType::La8
+            | image::ExtendedColorType::L16 | image::ExtendedColorType::La16
+    );
+    let icc = if keep_icc || gray {
+        decoder.icc_profile()?.or_else(|| first_tiff_profile(raw))
+            .filter(|p| !gray || (p.len() >= 128 && &p[16..20] == b"GRAY"))
+    } else {
+        None
+    };
     if is_webp {
         if decoder.total_bytes() > runtime_limits().max_alloc {
             return Err(image::ImageError::Limits(image::error::LimitError::from_kind(
@@ -1359,34 +1421,34 @@ fn svg_options(path: Option<&Path>) -> usvg::Options {
     }
 }
 
-/// A gzip payload is taken as SVGZ only when its decompressed head contains markup: a plain
-/// .gz/.tar.gz archive is not an image and must fall through to the normal format checks instead
-/// of being reported as "SVG parse failed". A real SVGZ (including one that trips the expansion
-/// limit) always contains markup in its head, so it keeps its own message.
-fn gzipped_head_mentions_markup(raw: &[u8]) -> bool {
-    const HEAD: usize = 256;
-    let mut head = Vec::with_capacity(HEAD);
-    if GzDecoder::new(raw)
-        .take(HEAD as u64)
-        .read_to_end(&mut head)
-        .is_err()
-    {
-        return false;
+fn svg_root(raw: &[u8]) -> Option<bool> {
+    let mut head = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    loop {
+        head = head.trim_ascii_start();
+        if head.starts_with(b"<svg") {
+            return Some(head.get(4).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')));
+        }
+        let next = if head.starts_with(b"<?") {
+            find_subslice(head, 2, b"?>")? + 2
+        } else if head.starts_with(b"<!--") {
+            find_subslice(head, 4, b"-->")? + 3
+        } else if head.starts_with(b"<!DOCTYPE") {
+            skip_tag(head, 9)?
+        } else {
+            return Some(false);
+        };
+        head = &head[next..];
     }
-    // `<svg` (not a bare `<`) is the practical marker: every real SVGZ has that root element in
-    // its head, while a plain archive (even one with '<' in a tar file name) or a gzipped non-SVG
-    // document simply has nothing to find.
-    find_subslice(&head, 0, b"<svg").is_some()
 }
 
 pub(crate) fn looks_like_svg(raw: &[u8]) -> bool {
-    if raw.starts_with(&[0x1f, 0x8b]) {
-        return gzipped_head_mentions_markup(raw);
+    if !raw.starts_with(&[0x1f, 0x8b]) {
+        return svg_root(raw) == Some(true);
     }
-    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-    let first = raw.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(raw.len());
-    let head = &raw[first..];
-    head.starts_with(b"<svg") || head.starts_with(b"<?xml")
+    const PROBE: u64 = 256 * 1024;
+    let mut head = Vec::new();
+    let mut stream = GzDecoder::new(raw).take(PROBE);
+    stream.read_to_end(&mut head).is_ok() && svg_root(&head) == Some(true)
 }
 
 pub(crate) fn raster_need(w: u32, h: u32) -> u64 {
@@ -1744,8 +1806,10 @@ fn heif_exif(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn pack_heif_rows(data: &[u8], stride: usize, row_size: usize, height: usize) -> Result<Vec<u8>> {
-    let expected = row_size.saturating_mul(height);
-    let mut packed = Vec::with_capacity(expected);
+    let expected = row_size.checked_mul(height).context(msg().err_heif_plane)?;
+    anyhow::ensure!(stride > 0 && stride >= row_size && expected <= data.len(), "{}", msg().err_heif_plane);
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(expected).context(msg().err_heif_plane)?;
     for row in data.chunks(stride).take(height) {
         if row.len() < row_size {
             anyhow::bail!("{}", msg().err_heif_plane);
@@ -1758,6 +1822,14 @@ fn pack_heif_rows(data: &[u8], stride: usize, row_size: usize, height: usize) ->
     Ok(packed)
 }
 
+fn check_bmff_size(width: u32, height: u32, limit: u64) -> Result<()> {
+    let need = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
+    anyhow::ensure!((1..=32768).contains(&width) && (1..=32768).contains(&height),
+        "AVIF/HEIF · {width}×{height} · 1…32768 px");
+    if need > limit { return Err(crate::mem_too_large_err(need, limit)); }
+    Ok(())
+}
+
 fn decode_heif_manual(buf: &[u8], _path: Option<&Path>) -> Result<image::DynamicImage> {
     use libheif_rs::{HeifContext, LibHeif, ColorSpace, RgbChroma};
 
@@ -1765,6 +1837,7 @@ fn decode_heif_manual(buf: &[u8], _path: Option<&Path>) -> Result<image::Dynamic
     let ctx = HeifContext::read_from_bytes(buf).context(msg().err_heif_read)?;
     let handle = ctx.primary_image_handle().context(msg().err_heif_primary)?;
 
+    check_bmff_size(handle.width(), handle.height(), max_alloc())?;
     let has_alpha = handle.has_alpha_channel();
     let color_space = if has_alpha {
         ColorSpace::Rgb(RgbChroma::Rgba)
@@ -1782,7 +1855,9 @@ fn decode_heif_manual(buf: &[u8], _path: Option<&Path>) -> Result<image::Dynamic
     let width = plane.width;
     let height = plane.height;
     let stride = plane.stride;
+    check_bmff_size(width, height, max_alloc())?;
     let bpp = (plane.storage_bits_per_pixel / 8) as usize;
+    anyhow::ensure!(bpp == if has_alpha { 4 } else { 3 }, "{}", msg().err_heif_plane);
     let row_size = width as usize * bpp;
 
     if stride == 0 || stride < row_size {
@@ -1794,20 +1869,6 @@ fn decode_heif_manual(buf: &[u8], _path: Option<&Path>) -> Result<image::Dynamic
     let img = match (has_alpha, bpp) {
         (false, 3) => image::RgbImage::from_raw(width, height, packed).map(image::DynamicImage::ImageRgb8),
         (true, 4) => image::RgbaImage::from_raw(width, height, packed).map(image::DynamicImage::ImageRgba8),
-        (false, 6) | (true, 8) => {
-            let channels = if has_alpha { 4 } else { 3 };
-            let mut down = Vec::with_capacity(width as usize * height as usize * channels);
-            for px in packed.chunks_exact(bpp) {
-                for c in 0..channels {
-                    down.push(px[c * 2 + 1]);
-                }
-            }
-            if has_alpha {
-                image::RgbaImage::from_raw(width, height, down).map(image::DynamicImage::ImageRgba8)
-            } else {
-                image::RgbImage::from_raw(width, height, down).map(image::DynamicImage::ImageRgb8)
-            }
-        }
         _ => anyhow::bail!("{}", msg().err_heif_decode),
     };
 
@@ -2294,10 +2355,11 @@ extern "C" fn sm_raw_parallel(
     tile: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize, usize),
 ) -> i32 {
     use rayon::prelude::*;
+    if step == 0 || nx == 0 || ny == 0 { return 0; }
     let budget = mem_budget();
     let active = ACTIVE_LIBRAW.load(std::sync::atomic::Ordering::Relaxed);
     let lanes = raw_workers(rayon::current_num_threads(), active)
-        .min(nx.div_ceil(step) * ny.div_ceil(step));
+        .min(nx.div_ceil(step).saturating_mul(ny.div_ceil(step)));
     if lanes < 2 { return 0; }
     let stride = bytes.div_ceil(8);
     let cost = (stride * 8) as u64;
@@ -2314,8 +2376,8 @@ extern "C" fn sm_raw_parallel(
     }
     if buffers.len() < 2 { return 0; }
     let addr = ctx as usize;
-    for dy in 0..step {
-        for dx in 0..step {
+    for dy in 0..step.min(ny) {
+        for dx in 0..step.min(nx) {
             let cols = (nx - dx).div_ceil(step);
             let count = cols * (ny - dy).div_ceil(step);
             let mut first = 0;
@@ -2614,6 +2676,16 @@ mod tests {
         assert!(looks_like_svg(&svgz), "a gzipped svg must keep its own path");
     }
 
+    #[test]
+    fn svg_detection_reads_the_root_not_markup_inside_comments() {
+        let prolog = format!("\u{feff}<?xml version=\"1.0\"?><!-- {} -->\n<!DOCTYPE svg>", "a".repeat(9000));
+        for (root, expected) in [("<svg/>", true), ("<svgx/>", false), ("<!--<svg/>--><x/>", false)] {
+            let input = format!("{prolog}{root}");
+            assert_eq!(looks_like_svg(input.as_bytes()), expected);
+            assert_eq!(looks_like_svg(&gzip_bytes(input.as_bytes())), expected);
+        }
+    }
+
     fn tga_bytes() -> Vec<u8> {
         let mut b = vec![0u8; 18];
         b[2] = 2;
@@ -2670,6 +2742,14 @@ mod tests {
         assert!(is_avif(&raw), "size 0 means 'to the end of file', as mp4 muxers write");
         raw[0..4].copy_from_slice(&12u32.to_be_bytes());
         assert!(!is_avif(&raw), "a too-small ftyp box must not be trusted");
+    }
+
+    #[test]
+    fn bmff_limits_cover_both_dimensions_and_the_output() {
+        assert!(super::check_bmff_size(32768, 1, 131072).is_ok());
+        for (w, h) in [(0,1), (1,0), (1,32769), (32769,1), (1024,1024)] {
+            assert!(super::check_bmff_size(w, h, 131072).is_err());
+        }
     }
 
     #[test]
@@ -2775,6 +2855,31 @@ mod tests {
         let bomb = enc.finish().unwrap();
         let err = parse_svg(&bomb, None).err().expect("a decompression bomb must be refused");
         assert!(err.to_string().contains("limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bmff_large_boxes_stay_inside_the_parent() {
+        let mut raw = ftyp_header(b"crx ");
+        raw[..4].copy_from_slice(&16u32.to_be_bytes());
+        let offset = raw.len();
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(b"tkhd");
+        raw.extend_from_slice(&100u64.to_be_bytes());
+        raw.resize(offset + 100, 0);
+        raw[offset+92..offset+96].copy_from_slice(&(640u32 << 16).to_be_bytes());
+        raw[offset+96..].copy_from_slice(&(480u32 << 16).to_be_bytes());
+        assert_eq!(bmff_tkhd_dims(&raw), Some((640, 480)));
+        for len in [15, 101, u64::MAX] {
+            raw[offset+8..offset+16].copy_from_slice(&len.to_be_bytes());
+            assert_eq!(bmff_tkhd_dims(&raw), None);
+        }
+    }
+
+    #[test]
+    fn heif_row_packing_rejects_bad_layout_before_allocation() {
+        for (stride, row, height) in [(0, 3, 1), (2, 3, 1), (4, 3, usize::MAX), (4, 3, 3)] {
+            assert!(pack_heif_rows(&[0; 8], stride, row, height).is_err());
+        }
     }
 
     #[test]
@@ -2996,6 +3101,23 @@ mod tests {
             raw.extend_from_slice(&[1, 4, 0, 0]);       // inline value
             raw.extend_from_slice(&0u32.to_le_bytes()); // next IFD
             assert!(tiff_has_raw_tags(&raw), "TIFF with IFD0 tag 0x{tag:04X} must be flagged as RAW");
+        }
+    }
+
+    #[test]
+    fn small_tiff_profile_is_bounded_to_first_directory_and_file() {
+        let mut bytes = b"MM\0*\0\0\0\x08\0\x01\x87\x73\0\x07\0\0\0\x80\0\0\0\x1a\0\0\0\0".to_vec();
+        bytes.resize(26 + 128, 0);
+        bytes[29] = 128;
+        bytes[62..66].copy_from_slice(b"acsp");
+        assert_eq!(super::first_tiff_profile(&bytes).unwrap(), &bytes[26..]);
+        for n in 0..bytes.len() {
+            assert!(super::first_tiff_profile(&bytes[..n]).is_none());
+        }
+        for range in [4..8, 8..10, 10..12, 12..14, 14..18, 18..22, 26..30, 62..66] {
+            let mut bad = bytes.clone();
+            bad[range].fill(0xff);
+            assert!(super::first_tiff_profile(&bad).is_none());
         }
     }
 

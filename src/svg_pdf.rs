@@ -28,6 +28,8 @@ pub(crate) struct VectorPage {
     pub page_w: f64,
     pub page_h: f64,
     pub content: Vec<u8>,
+    pub groups: Vec<String>,
+    pub content_height: f32,
     pub ext_gs: Vec<(String, f32, f32)>,
     pub shadings: Vec<ShadingRes>,
     pub patterns: Vec<PatternRes>,
@@ -99,10 +101,18 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
         return None;
     }
     let tw = target_w.max(1) as f32;
-    let th = target_h.max(1) as f32;
     let s = tw / sw;
+    let th = size.height() * s;
+    let y_scale = target_h.max(1) as f32 / th;
+    if !th.is_finite() || !y_scale.is_finite() || y_scale < 0.000001 {
+        return None;
+    }
+    let mut groups = Vec::new();
 
     let mut out = String::new();
+    if y_scale != 1.0 {
+        out.push_str(&format!("q\n1 0 0 {:.9} 0 0 cm\n", y_scale));
+    }
     let mut ext_gs: Vec<(String, f32, f32)> = Vec::new();
     let mut gs_names: BTreeMap<(u16, u16), String> = BTreeMap::new();
     let mut shadings: Vec<ShadingRes> = Vec::new();
@@ -151,12 +161,18 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
         }
     }
     for node in root.children() {
-        if !emit_node(node, s, th, grayscale, &mut out, &mut ext_gs, &mut gs_names, &mut shadings, &mut patterns, &mut images, &mut fonts, 0) {
+        if !emit_node(node, s, th, grayscale, &mut out, &mut ext_gs, &mut gs_names, &mut shadings, &mut patterns, &mut images, &mut fonts, &mut groups, 0) {
             return None;
         }
     }
 
-    if !content_is_finite(&out) {
+    if y_scale != 1.0 {
+        out.push_str("Q\n");
+    }
+    if !content_is_finite(&out) || groups.iter().any(|g| !content_is_finite(g))
+        || shadings.iter().any(|sh| !sh.coords.iter().chain(&sh.matrix).all(|x| x.is_finite())
+            || sh.stops.iter().any(|(t, color)| !t.is_finite() || color.iter().any(|x| !x.is_finite())))
+    {
         return None;
     }
 
@@ -166,6 +182,8 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
         page_w: target_w.max(1) as f64,
         page_h: target_h.max(1) as f64,
         content: out.into_bytes(),
+        groups,
+        content_height: th,
         ext_gs,
         shadings,
         patterns,
@@ -187,6 +205,7 @@ fn emit_node(
     patterns: &mut Vec<PatternRes>,
     images: &mut Vec<ImageRes>,
     fonts: &mut Vec<FontRes>,
+    groups: &mut Vec<String>,
     depth: usize,
 ) -> bool {
     if depth > MAX_SVG_DEPTH {
@@ -227,7 +246,7 @@ fn emit_node(
                     out.push_str("n\n");
                 }
                 for child in g.children() {
-                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
+                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth + 1) {
                         return false;
                     }
                 }
@@ -244,20 +263,20 @@ fn emit_node(
                 if !opacity_only {
                     return false;
                 }
-                let name = format!("GSg{}", ext_gs.len());
-                out.push_str("q\n");
-                out.push_str(&format!("/{name} gs\n"));
-                ext_gs.push((name, op, op));
+                let mut content = String::new();
                 for child in g.children() {
-                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
+                    if !emit_node(child, s, th, grayscale, &mut content, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth + 1) {
                         return false;
                     }
                 }
-                out.push_str("Q\n");
+                let name = format!("GSg{}", ext_gs.len());
+                out.push_str(&format!("q\n/{name} gs\n/Grp{} Do\nQ\n", groups.len()));
+                ext_gs.push((name, op, op));
+                groups.push(content);
                 true
             } else {
                 for child in g.children() {
-                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
+                    if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth + 1) {
                         return false;
                     }
                 }
@@ -269,7 +288,7 @@ fn emit_node(
         usvg::Node::Text(t) if complex_glyphs(t) => {
             emit_text_image(node, t, s, th, grayscale, out, images).is_some()
         }
-        usvg::Node::Text(t) => emit_text(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth),
+        usvg::Node::Text(t) => emit_text(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth),
     }
 }
 
@@ -371,11 +390,6 @@ fn emit_path(
         s * t.tx,
         th - s * t.ty,
     );
-    let data = match p.data().clone().transform(m) {
-        Some(d) => d,
-        None => return false,
-    };
-
     let fill_res = match fill {
         None => None,
         Some(f) => match resolve_paint(f.paint(), f.opacity().get(), &m, grayscale, shadings, patterns) {
@@ -408,29 +422,43 @@ fn emit_path(
         None
     };
 
-    let abs_scale = ((t.sx * t.sx + t.ky * t.ky).sqrt() * (t.kx * t.kx + t.sy * t.sy).sqrt()).sqrt();
-    let stroke_scale = s * abs_scale;
-
     out.push_str("q\n");
     if let Some(n) = &gs_name {
         out.push_str(&format!("/{} gs\n", n));
     }
 
-    emit_path_data(&data, out);
+    let transformed;
+    let data = if stroke.is_some() {
+        out.push_str(&format!("{:.9} {:.9} {:.9} {:.9} {:.9} {:.9} cm\n",
+            m.sx, m.ky, m.kx, m.sy, m.tx, m.ty));
+        p.data()
+    } else {
+        let Some(path) = p.data().clone().transform(m) else { return false };
+        transformed = path;
+        &transformed
+    };
+    emit_path_data(data, out);
 
     match (&fill_res, &stroke_res, stroke) {
         (Some((fp, rule)), Some(sp), Some(st)) => {
-            set_stroke_params(st, stroke_scale, out);
+            set_stroke_params(st, 1.0, out);
             set_fill(fp, grayscale, out);
             set_stroke_paint(sp, grayscale, out);
-            out.push_str(if *rule == usvg::FillRule::EvenOdd { "B*\n" } else { "B\n" });
+            let even_odd = *rule == usvg::FillRule::EvenOdd;
+            if p.paint_order() == usvg::PaintOrder::StrokeAndFill {
+                out.push_str("S\n");
+                emit_path_data(data, out);
+                out.push_str(if even_odd { "f*\n" } else { "f\n" });
+            } else {
+                out.push_str(if even_odd { "B*\n" } else { "B\n" });
+            }
         }
         (Some((fp, rule)), None, _) => {
             set_fill(fp, grayscale, out);
             out.push_str(if *rule == usvg::FillRule::EvenOdd { "f*\n" } else { "f\n" });
         }
         (None, Some(sp), Some(st)) => {
-            set_stroke_params(st, stroke_scale, out);
+            set_stroke_params(st, 1.0, out);
             set_stroke_paint(sp, grayscale, out);
             out.push_str("S\n");
         }
@@ -616,6 +644,19 @@ fn collect_texts(
         return false;
     }
     match node {
+        usvg::Node::Image(img) if img.is_visible() => {
+            if let usvg::ImageKind::PNG(raw) = img.kind() {
+                let Some(meta) = png_meta(raw) else { return false };
+                if meta.icc.is_some() {
+                    let Some(bytes) = plan.raster_bytes.checked_add((ICC_LIMIT + 1) as u64) else {
+                        return false;
+                    };
+                    plan.raster_bytes = bytes;
+                    return bytes <= vector_peak_cap();
+                }
+            }
+            true
+        }
         usvg::Node::Group(g) => {
             for child in g.children() {
                 if !collect_texts(child, depth + 1, s, plan) {
@@ -720,6 +761,7 @@ fn emit_text_flattened(
     patterns: &mut Vec<PatternRes>,
     images: &mut Vec<ImageRes>,
     fonts: &mut Vec<FontRes>,
+    groups: &mut Vec<String>,
     depth: usize,
 ) -> bool {
     let mut stack: Vec<usvg::Node> = t.flattened().children().to_vec();
@@ -734,7 +776,7 @@ fn emit_text_flattened(
         if !matches!(node, usvg::Node::Path(_)) {
             return false;
         }
-        if !emit_node(&node, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth + 1) {
+        if !emit_node(&node, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth + 1) {
             return false;
         }
     }
@@ -754,6 +796,7 @@ fn emit_text(
     patterns: &mut Vec<PatternRes>,
     images: &mut Vec<ImageRes>,
     fonts: &mut Vec<FontRes>,
+    groups: &mut Vec<String>,
     depth: usize,
 ) -> bool {
     if depth > MAX_SVG_DEPTH {
@@ -769,7 +812,7 @@ fn emit_text(
             continue;
         }
         if !span_native_paint(span) {
-            return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth);
+            return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth);
         }
     }
 
@@ -780,14 +823,14 @@ fn emit_text(
         }
         for pg in &span.positioned_glyphs {
             if pg.id.0 > u16::MAX as u32 {
-                return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth);
+                return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth);
             }
             if let std::collections::hash_map::Entry::Vacant(e) = idx_by_font.entry(pg.font) {
                 match fonts.iter().position(|f| f.font_id == pg.font) {
                     Some(pos) => {
                         e.insert(pos);
                     }
-                    None => return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, depth),
+                    None => return emit_text_flattened(t, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth),
                 }
             }
         }
@@ -798,11 +841,11 @@ fn emit_text(
     let abs_scale = ((abs.sx * abs.sx + abs.ky * abs.ky).sqrt() * (abs.kx * abs.kx + abs.sy * abs.sy).sqrt()).sqrt();
     let stroke_scale = s * abs_scale;
 
-    out.push_str("q\n");
     for span in spans {
         if !span.visible || span.positioned_glyphs.is_empty() {
             continue;
         }
+        out.push_str("q\n");
 
         let fill_res = span.fill.as_ref().and_then(|f| {
             resolve_paint(f.paint(), f.opacity().get(), &m0, grayscale, shadings, patterns)
@@ -918,8 +961,8 @@ fn emit_text(
                 return false;
             }
         }
+        out.push_str("Q\n");
     }
-    out.push_str("Q\n");
     true
 }
 
@@ -1043,6 +1086,13 @@ fn resolve_gradient(
         collected.push((st.offset().get(), col));
     }
 
+    if collected[0].0 > 0.0 {
+        collected.insert(0, (0.0, collected[0].1));
+    }
+    let &(offset, color) = collected.last()?;
+    if offset < 1.0 {
+        collected.push((1.0, color));
+    }
     shadings.push(ShadingRes {
         name: sname.clone(),
         kind,
@@ -1195,12 +1245,13 @@ fn emit_image(
     let wf = size.width().ceil().max(1.0);
     let hf = size.height().ceil().max(1.0);
 
+    let expected = (wf as u32, hf as u32);
     let (colorspace, dct, data, smask, cmyk_inverted, icc) = if grayscale {
         match img.kind() {
             usvg::ImageKind::JPEG(raw)
             | usvg::ImageKind::PNG(raw)
             | usvg::ImageKind::GIF(raw)
-            | usvg::ImageKind::WEBP(raw) => match decode_image_gray(raw.as_slice()) {
+            | usvg::ImageKind::WEBP(raw) => match decode_image_gray(raw.as_slice(), expected) {
                 Some((gray, smask)) => (ImageColorSpace::Gray, false, gray, smask, false, None),
                 None => return false,
             },
@@ -1223,24 +1274,30 @@ fn emit_image(
                 }
             },
             usvg::ImageKind::PNG(raw) => {
-                let PngMeta { icc, gama, srgb } = png_meta(raw.as_slice())
-                    .unwrap_or(PngMeta { icc: None, gama: None, srgb: false });
+                let Some(PngMeta { icc, gama, srgb }) = png_meta(raw) else { return false };
+                let icc = match icc {
+                    Some(compressed) => {
+                        let Some(profile) = inflate_profile(compressed) else { return false };
+                        Some(profile)
+                    }
+                    None => None,
+                };
                 match icc {
                     Some(icc) => match icc_color_space(&icc) {
-                        Some(ImageColorSpace::Gray) => match decode_image_gray_raw(raw.as_slice()) {
+                        Some(ImageColorSpace::Gray) => match decode_image_gray_raw(raw.as_slice(), expected) {
                             Some((data, smask)) => (ImageColorSpace::Gray, false, data, smask, false, Some(icc)),
                             None => return false,
                         },
-                        Some(_) => match decode_image_rgba(raw.as_slice(), None) {
+                        Some(_) => match decode_image_rgba(raw.as_slice(), expected, None) {
                             Some((data, smask)) => (ImageColorSpace::Rgb, false, data, smask, false, Some(icc)),
                             None => return false,
                         },
-                        None => match decode_image_rgba(raw.as_slice(), None) {
+                        None => match decode_image_rgba(raw.as_slice(), expected, None) {
                             Some((data, smask)) => (ImageColorSpace::Rgb, false, data, smask, false, None),
                             None => return false,
                         },
                     },
-                    None if srgb => match decode_image_rgba(raw.as_slice(), None) {
+                    None if srgb => match decode_image_rgba(raw.as_slice(), expected, None) {
                         Some((data, smask)) => (ImageColorSpace::Rgb, false, data, smask, false, None),
                         None => return false,
                     },
@@ -1251,7 +1308,7 @@ fn emit_image(
                         } else {
                             None
                         };
-                        match decode_image_rgba(raw.as_slice(), lut.as_ref()) {
+                        match decode_image_rgba(raw.as_slice(), expected, lut.as_ref()) {
                             Some((data, smask)) => (ImageColorSpace::Rgb, false, data, smask, false, None),
                             None => return false,
                         }
@@ -1263,12 +1320,12 @@ fn emit_image(
                     Some(ImageColorSpace::Rgb) => Some(i),
                     _ => None,
                 });
-                match decode_image_rgba(raw.as_slice(), None) {
+                match decode_image_rgba(raw.as_slice(), expected, None) {
                     Some((data, smask)) => (ImageColorSpace::Rgb, false, data, smask, false, icc),
                     None => return false,
                 }
             }
-            usvg::ImageKind::GIF(raw) => match decode_image_rgba(raw.as_slice(), None) {
+            usvg::ImageKind::GIF(raw) => match decode_image_rgba(raw.as_slice(), expected, None) {
                 Some((data, smask)) => (ImageColorSpace::Rgb, false, data, smask, false, None),
                 None => return false,
             },
@@ -1374,7 +1431,7 @@ fn classify_jpeg(raw: &[u8]) -> Option<JpegClass> {
     }
 }
 
-fn jpeg_icc(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn jpeg_icc(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
         return None;
     }
@@ -1432,13 +1489,28 @@ fn jpeg_icc(raw: &[u8]) -> Option<Vec<u8>> {
     if icc.is_empty() { None } else { Some(icc) }
 }
 
-struct PngMeta {
-    icc: Option<Vec<u8>>,
+pub(crate) const ICC_LIMIT: usize = 4 * 1024 * 1024;
+
+fn inflate_profile(data: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = flate2::Decompress::new(true);
+    let mut profile = Vec::new();
+    profile.try_reserve_exact(ICC_LIMIT + 1).ok()?;
+    let status = decoder.decompress_vec(data, &mut profile, flate2::FlushDecompress::Finish).ok()?;
+    if status != flate2::Status::StreamEnd || decoder.total_in() != data.len() as u64
+        || profile.is_empty() || profile.len() > ICC_LIMIT {
+        return None;
+    }
+    profile.shrink_to_fit();
+    Some(profile)
+}
+
+struct PngMeta<'a> {
+    icc: Option<&'a [u8]>,
     gama: Option<u32>,
     srgb: bool,
 }
 
-fn png_meta(raw: &[u8]) -> Option<PngMeta> {
+fn png_meta(raw: &[u8]) -> Option<PngMeta<'_>> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if raw.len() < 8 || &raw[0..8] != SIG {
         return None;
@@ -1449,18 +1521,13 @@ fn png_meta(raw: &[u8]) -> Option<PngMeta> {
         let len = u32::from_be_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]) as usize;
         let tag = &raw[i + 4..i + 8];
         let data_start = i + 8;
-        if data_start + len > raw.len() {
-            break;
-        }
-        let payload = &raw[data_start..data_start + len];
+        let payload = raw.get(data_start..data_start.checked_add(len)?)?;
         if tag == b"iCCP" {
-            if meta.icc.is_none() {
-                if let Some(nul) = payload.iter().position(|&b| b == 0) {
-                    if nul + 1 < payload.len() && payload[nul + 1] == 0 {
-                        meta.icc = crate::util::inflate_zlib(&payload[nul + 2..]).ok();
-                    }
-                }
+            let nul = payload.iter().position(|&b| b == 0)?;
+            if meta.icc.is_some() || !(1..=79).contains(&nul) || payload.get(nul + 1) != Some(&0) {
+                return None;
             }
+            meta.icc = Some(&payload[nul + 2..]);
         } else if tag == b"gAMA" {
             if len >= 4 && meta.gama.is_none() {
                 meta.gama = Some(u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]));
@@ -1473,7 +1540,7 @@ fn png_meta(raw: &[u8]) -> Option<PngMeta> {
     Some(meta)
 }
 
-fn icc_color_space(icc: &[u8]) -> Option<ImageColorSpace> {
+pub(crate) fn icc_color_space(icc: &[u8]) -> Option<ImageColorSpace> {
     if icc.len() < 128 || &icc[36..40] != b"acsp" {
         return None;
     }
@@ -1524,9 +1591,14 @@ fn webp_icc(raw: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn decode_image_rgba(raw: &[u8], lut: Option<&[u8; 256]>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let img = crate::decode::decode_with_limits(raw).ok().map(|(img, _)| img)?;
-    let rgba = img.to_rgba8();
+fn embedded_rgba(raw: &[u8], expected: (u32,u32)) -> Option<image::RgbaImage> {
+    let (img, _) = crate::decode::decode_with_limits(raw).ok()?;
+    if (img.width(), img.height()) != expected { return None; }
+    Some(img.into_rgba8())
+}
+
+fn decode_image_rgba(raw: &[u8], expected: (u32,u32), lut: Option<&[u8; 256]>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let rgba = embedded_rgba(raw, expected)?;
     rgba_streams(&rgba, lut)
 }
 
@@ -1556,9 +1628,8 @@ fn rgba_streams(rgba: &image::RgbaImage, lut: Option<&[u8; 256]>) -> Option<(Vec
     Some((rgb, smask))
 }
 
-fn decode_image_gray_raw(raw: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let img = crate::decode::decode_with_limits(raw).ok().map(|(img, _)| img)?;
-    let rgba = img.to_rgba8();
+fn decode_image_gray_raw(raw: &[u8], expected: (u32,u32)) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let rgba = embedded_rgba(raw, expected)?;
     let mut gray = Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize));
     let mut alpha = Vec::with_capacity((rgba.width() as usize) * (rgba.height() as usize));
     let mut has_alpha = false;
@@ -1578,9 +1649,8 @@ fn decode_image_gray_raw(raw: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     Some((gray, smask))
 }
 
-fn decode_image_gray(raw: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let img = crate::decode::decode_with_limits(raw).ok().map(|(img, _)| img)?;
-    let rgba = img.to_rgba8();
+fn decode_image_gray(raw: &[u8], expected: (u32,u32)) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let rgba = embedded_rgba(raw, expected)?;
     gray_streams(&rgba)
 }
 
@@ -1608,6 +1678,64 @@ fn gray_streams(rgba: &image::RgbaImage) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_order_transform_and_inset_gradient_survive_export() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120">
+          <defs><linearGradient id="l"><stop offset="25%" stop-color="red"/>
+          <stop offset="75%" stop-color="blue"/></linearGradient></defs>
+          <rect x="14" y="24" width="78" height="72" transform="scale(3 1)"
+            fill="url(#l)" stroke="black" stroke-width="10" paint-order="stroke fill"/></svg>"##;
+        let parsed = crate::decode::parse_svg(svg, None).unwrap();
+        let vp = build_vector_page(&parsed.tree, 320, 120, false).unwrap();
+        let ops = String::from_utf8(vp.content).unwrap();
+        assert!(ops.contains(" cm\n") && ops.contains("10 w\n"), "{ops}");
+        assert!(ops.find("\nS\n").unwrap() < ops.find("\nf\n").unwrap());
+        let stops = &vp.shadings[0].stops;
+        assert_eq!(stops.iter().map(|s| s.0).collect::<Vec<_>>(), [0., 0.25, 0.75, 1.]);
+        assert_eq!(stops[0].1, stops[1].1);
+        assert_eq!(stops[2].1, stops[3].1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_transparency_is_scoped_to_its_span() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120">
+          <text x="20" y="86" font-family="Arial" font-size="63"><tspan fill-opacity="0">AAA</tspan><tspan x="173" fill-opacity="1">BBB</tspan></text></svg>"#;
+        let parsed = crate::decode::parse_svg(svg, None).unwrap();
+        let vp = build_vector_page(&parsed.tree, 320, 120, false).unwrap();
+        let ops = String::from_utf8(vp.content).unwrap();
+        let after = ops.split_once(" gs\n").unwrap().1;
+        let (_, second) = after.split_once("ET\n").unwrap();
+        assert!(second.find("Q\n").unwrap() < second.find("BT\n").unwrap(), "{ops}");
+    }
+
+    #[test]
+    fn nested_opacity_uses_transparency_forms_on_a_fractional_canvas() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10.6" height="300">
+            <g opacity=".5"><rect width="8" height="300"/>
+              <g opacity=".7"><rect x="3" width="7" height="300"/></g>
+            </g></svg>"#;
+        let parsed = crate::decode::parse_svg(svg, None).unwrap();
+        let vp = build_vector_page(&parsed.tree, 11, 300, false).unwrap();
+        assert!(vp.images.is_empty());
+        assert_eq!(vp.groups.len(), 2);
+        assert!((vp.content_height - 300.0 * 11.0 / 10.6).abs() < 0.001);
+        let pdf = crate::pdf::page_pdf(crate::pdf::PdfPage::Vector(vp)).unwrap();
+        assert_eq!(pdf.windows(14).filter(|v| *v == b"/Subtype /Form").count(), 2);
+    }
+
+    #[test]
+    fn png_profile_checks_size_end_and_integrity() {
+        let compressed = crate::util::deflate_zlib(&[9; 256], 1);
+        assert_eq!(inflate_profile(&compressed).unwrap(), [9; 256]);
+        assert!(inflate_profile(&compressed[..compressed.len() - 2]).is_none());
+        assert!(inflate_profile(b"invalid").is_none());
+        for size in [ICC_LIMIT, ICC_LIMIT + 1] {
+            let data = crate::util::deflate_zlib(&vec![1; size], 1);
+            assert_eq!(inflate_profile(&data).is_some(), size == ICC_LIMIT);
+        }
+    }
 
     #[test]
     #[cfg(windows)]
@@ -1661,9 +1789,10 @@ mod tests {
     #[test]
     fn small_embedded_images_still_decode_through_the_limits() {
         let png = include_bytes!("../tests/fixtures/8x8.png");
-        assert!(decode_image_rgba(png, None).is_some(), "rgba path must keep working");
-        assert!(decode_image_gray(png).is_some(), "gray path must keep working");
-        assert!(decode_image_gray_raw(png).is_some(), "gray raw path must keep working");
+        assert!(decode_image_rgba(png, (8,8), None).is_some(), "rgba path must keep working");
+        assert!(decode_image_gray(png, (8,8)).is_some(), "gray path must keep working");
+        assert!(decode_image_gray_raw(png, (8,8)).is_some(), "gray raw path must keep working");
+        assert!(decode_image_rgba(png, (9,8), None).is_none());
     }
 
     fn base64_encode(bytes: &[u8]) -> String {

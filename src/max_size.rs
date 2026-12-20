@@ -3,10 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) const MIN_LONG_SIDE: u32 = 500;
-pub(crate) const FAST_JUMP_RATIO: f64 = 2.5;
-pub(crate) const QUALITY_UNDERFILL_RATIO: f64 = 0.80;
-pub(crate) const CAP_SAFETY_MARGIN: f64 = 0.95;
-pub(crate) const CAP_CORRECTIVE_MARGIN: f64 = 0.92;
 
 pub(crate) fn quality_floor(format: crate::ImageFormat) -> Option<u8> {
     match format {
@@ -31,128 +27,43 @@ pub(crate) fn quality_adjustment_allowed(config: &crate::Config, is_vector_pdf: 
         && quality_floor(config.format).is_some()
 }
 
-pub(crate) fn estimate_quality_factor(format: crate::ImageFormat, from_q: u8, to_q: u8) -> f64 {
-    if to_q >= from_q {
-        return 1.0;
-    }
-    let delta = (from_q - to_q) as f64;
-    let per_point = match format {
-        crate::ImageFormat::Jpeg | crate::ImageFormat::Pdf | crate::ImageFormat::Jxl => 0.014,
-        crate::ImageFormat::WebP => 0.012,
-        crate::ImageFormat::Avif => 0.010,
-        _ => 0.0,
-    };
-    (1.0 - per_point * delta).clamp(0.45, 1.0)
-}
-
-pub(crate) fn compute_overage_ratio(adjustable_bytes: u64, fixed_bytes: u64, max_bytes: u64) -> f64 {
-    if adjustable_bytes == 0 {
-        return if fixed_bytes <= max_bytes { 1.0 } else { f64::INFINITY };
-    }
-    let avail = max_bytes.saturating_sub(fixed_bytes);
-    if avail == 0 {
-        f64::INFINITY
-    } else {
-        adjustable_bytes as f64 / avail as f64
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QualityPlan {
-    Skip,
-    FastJumpToResize { floor: u8 },
-    TryQuality(u8),
-}
-
-pub(crate) fn plan_initial_quality_step(
-    current_q: u8,
-    floor: u8,
-    adjustable_bytes: u64,
-    fixed_bytes: u64,
-    max_bytes: u64,
-) -> QualityPlan {
-    if adjustable_bytes == 0 || current_q <= floor {
-        return QualityPlan::Skip;
-    }
-    if adjustable_bytes.saturating_add(fixed_bytes) <= max_bytes {
-        return QualityPlan::Skip;
-    }
-    let ratio = compute_overage_ratio(adjustable_bytes, fixed_bytes, max_bytes);
-    if ratio > FAST_JUMP_RATIO {
-        return QualityPlan::FastJumpToResize { floor };
-    }
-    let next_q = if ratio <= 1.15 {
-        current_q.saturating_sub(5).max(floor)
-    } else if ratio <= 1.30 {
-        current_q.saturating_sub(10).max(floor)
-    } else if ratio <= 1.45 {
-        current_q.saturating_sub(15).max(floor)
-    } else {
-        floor
-    };
-    if next_q >= current_q {
-        QualityPlan::Skip
-    } else {
-        QualityPlan::TryQuality(next_q)
-    }
-}
-
-pub(crate) fn plan_second_quality_step(
-    q0: u8,
-    adj0: u64,
-    q1: u8,
-    adj1: u64,
-    fixed_bytes: u64,
-    floor: u8,
-    max_bytes: u64,
-) -> QualityPlan {
-    if adj1 == 0 || q1 <= floor {
-        return QualityPlan::Skip;
-    }
-    if adj1.saturating_add(fixed_bytes) <= max_bytes {
-        return QualityPlan::Skip;
-    }
-    let avail = max_bytes.saturating_sub(fixed_bytes);
-    if avail == 0 {
-        return QualityPlan::FastJumpToResize { floor };
-    }
-    let ratio1 = adj1 as f64 / avail as f64;
-    if ratio1 > FAST_JUMP_RATIO {
-        return QualityPlan::FastJumpToResize { floor };
-    }
-    if q0 > q1 && adj1 < adj0 {
-        let slope = (adj0 - adj1) as f64 / (q0 - q1) as f64;
-        let est_at_floor = (adj1 as f64 - slope * (q1 - floor) as f64).max(0.0);
-        if est_at_floor > avail as f64 * 1.15 {
-            return QualityPlan::FastJumpToResize { floor };
-        }
-        let target_adj = avail as f64 * 0.97;
-        let needed_drop = ((adj1 as f64 - target_adj).max(0.0) / slope).ceil() as u8;
-        let q_est = q1.saturating_sub(needed_drop.max(5)).max(floor);
-        let q2 = if q_est <= floor.saturating_add(3) { floor } else { q_est };
-        if q2 < q1 {
-            return QualityPlan::TryQuality(q2);
-        }
-    }
-    plan_initial_quality_step(q1, floor, adj1, fixed_bytes, max_bytes)
-}
-
-pub(crate) fn plan_midpoint_quality(
-    q0: u8,
-    floor: u8,
-    total_after_floor: u64,
-    max_bytes: u64,
+// An estimate only chooses the next measurement. A result is accepted only
+// after checking the actual byte count, including fixed pages and metadata.
+fn quality_between(
+    high: u8, low: u8, high_bytes: u64, low_bytes: u64, available: u64,
 ) -> Option<u8> {
-    if total_after_floor > max_bytes || q0 <= floor.saturating_add(1) {
+    if low_bytes == 0 || high <= low.saturating_add(1) || high_bytes <= available
+        || low_bytes as f64 >= available as f64 * 0.94
+    {
         return None;
     }
-    if (total_after_floor as f64) < (max_bytes as f64 * QUALITY_UNDERFILL_RATIO) {
-        let mid = floor + (q0 - floor) / 2;
-        if mid > floor && mid < q0 {
-            return Some(mid);
-        }
+    let ratio = high_bytes as f64 / low_bytes as f64;
+    let target = available as f64 * 0.96 / low_bytes as f64;
+    // Near a codec's size cliff a log extrapolation can overshoot badly.
+    let fraction = if ratio > 8.0 { (target - 1.0) / (ratio - 1.0) }
+        else { target.ln() / ratio.ln() };
+    Some(low + ((high - low) as f64 * fraction).floor().clamp(1.0, f64::from(high - low - 1)) as u8)
+}
+
+pub(crate) fn search_quality(
+    initial: u8, floor: u8, adjustable: u64, fixed: u64, limit: u64,
+    mut measure: impl FnMut(u8) -> Option<u64>,
+) {
+    if initial <= floor || adjustable == 0 || adjustable.saturating_add(fixed) <= limit {
+        return;
     }
-    None
+    // Establish whether full resolution fits. If it doesn't, all the remaining
+    // passes can be used for dimensions, with no guess about quality savings.
+    let Some(total) = measure(floor) else { return };
+    let available = limit.saturating_sub(fixed);
+    let mut lower = (floor, total.saturating_sub(fixed));
+    let mut upper = (initial, adjustable);
+    for _ in 0..3 {
+        let Some(q) = quality_between(upper.0, lower.0, upper.1, lower.1, available) else { break };
+        let Some(size) = measure(q) else { break };
+        let point = (q, size.saturating_sub(fixed));
+        if size <= limit { lower = point; } else { upper = point; }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,14 +71,13 @@ pub(crate) struct SizeItem {
     pub(crate) out_bytes: u64,
     pub(crate) long_side: u32,
     pub(crate) can_resize: bool,
-    pub(crate) quality_factor: f64,
 }
 
 pub(crate) fn estimate_total_bytes(items: &[SizeItem], cap_long_side: u32) -> f64 {
     items
         .iter()
         .map(|item| {
-            let base = item.out_bytes as f64 * item.quality_factor;
+            let base = item.out_bytes as f64;
             if !item.can_resize || item.long_side <= cap_long_side || item.long_side == 0 {
                 base
             } else {
@@ -212,13 +122,45 @@ pub(crate) fn plan_cap_long_side(
     Some(lo)
 }
 
-pub(crate) fn resolve_corrective_cap(prev_cap: u32, estimated_cap: u32) -> u32 {
-    if estimated_cap < prev_cap {
-        estimated_cap.max(MIN_LONG_SIDE)
-    } else {
-        ((prev_cap as f64 * 0.85).round() as u32)
-            .min(prev_cap.saturating_sub(1))
-            .max(MIN_LONG_SIDE)
+// Keep a fitting candidate in staging while probing a larger one. Preserve
+// the last pass for the minimum side if no measured result has fitted yet.
+pub(crate) fn search_caps(
+    items: &[SizeItem], limit: u64, mut measure: impl FnMut(u32) -> Option<u64>,
+) {
+    let Some(mut cap) = plan_cap_long_side(items, limit, 0.975) else { return };
+    let largest = items.iter().filter(|i| i.can_resize).map(|i| i.long_side).max().unwrap();
+    let fixed = items.iter().filter(|i| !i.can_resize || i.long_side <= MIN_LONG_SIDE)
+        .map(|i| i.out_bytes).fold(0u64, u64::saturating_add);
+    let available = limit.saturating_sub(fixed) as f64;
+    let mut upper = (largest, estimate_total_bytes(items, largest) - fixed as f64);
+    let mut lower = None;
+    for attempt in 0..3 {
+        if attempt == 2 && lower.is_none() { cap = MIN_LONG_SIDE; }
+        let Some(size) = measure(cap) else { break };
+        let bytes = size.saturating_sub(fixed) as f64;
+        if size <= limit {
+            if bytes >= 0.94 * available || bytes == 0.0 { break; }
+            lower = Some((cap, bytes));
+        } else {
+            if cap == MIN_LONG_SIDE { break; }
+            upper = (cap, bytes);
+        }
+        if let Some((lo, small)) = lower {
+            if upper.0 <= lo + 1 { break; }
+            let t = (0.97 * available / small).ln() / (upper.1 / small).ln();
+            cap = (lo as f64 * (upper.0 as f64 / lo as f64).powf(t)).floor() as u32;
+            cap = cap.clamp(lo + 1, upper.0 - 1);
+        } else {
+            let adjustable = estimate_total_bytes(items, cap) - fixed as f64;
+            let initial = estimate_total_bytes(items, largest) - fixed as f64;
+            let elasticity = if initial > bytes && adjustable > 0.0 && adjustable < initial {
+                ((bytes / initial).ln() / (adjustable / initial).ln()).clamp(0.5, 1.0)
+            } else {
+                1.0
+            };
+            let target = fixed as f64 + adjustable * (0.94 * available / bytes).powf(1.0 / elasticity);
+            cap = plan_cap_long_side(items, target as u64, 1.0).unwrap().min(cap - 1);
+        }
     }
 }
 
@@ -491,6 +433,17 @@ mod tests {
     }
 
     #[test]
+    fn quality_refinement_uses_measured_sizes_and_respects_the_quality_bracket() {
+        let q = quality_between(85, 40, 59_657_926, 10_750_000, 20_000_000).unwrap();
+        assert_eq!(q, 55);
+        assert!(quality_between(85, 40, 59_657_926, 10_750_000, 16_000_000).unwrap() < q);
+        for (high, low, cap) in [(12, 4, 12), (20, 0, 10), (20, 10, 10), (20, 12, 10), (20, 1, 0)] {
+            assert_eq!(quality_between(85, 40, high, low, cap), None);
+        }
+        assert_eq!(quality_between(41, 40, 100, 10, 50), None);
+    }
+
+    #[test]
     fn quality_floors_match_agreed_thresholds() {
         use crate::ImageFormat;
         assert_eq!(quality_floor(ImageFormat::Jpeg), Some(60));
@@ -528,82 +481,63 @@ mod tests {
     }
 
     #[test]
-    fn initial_quality_step_follows_overage_tiers_fixed_weight_and_fast_jump() {
-        // Already fits -> Skip
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 400_000, 100_000, 500_000),
-            QualityPlan::Skip
-        );
-        // Already at or below floor -> Skip
-        assert_eq!(
-            plan_initial_quality_step(60, 60, 700_000, 0, 500_000),
-            QualityPlan::Skip
-        );
-        assert_eq!(
-            plan_initial_quality_step(50, 60, 700_000, 0, 500_000),
-            QualityPlan::Skip
-        );
-        // <= 15% over -> -5
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 1_150_000, 0, 1_000_000),
-            QualityPlan::TryQuality(80)
-        );
-        // 15%..=30% over -> -10
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 1_250_000, 0, 1_000_000),
-            QualityPlan::TryQuality(75)
-        );
-        // 30%..=45% over -> -15
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 1_400_000, 0, 1_000_000),
-            QualityPlan::TryQuality(70)
-        );
-        // > 45% and <= 2.5x -> floor
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 2_000_000, 0, 1_000_000),
-            QualityPlan::TryQuality(60)
-        );
-        // > 2.5x -> fast jump directly to resize at floor
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 2_600_000, 0, 1_000_000),
-            QualityPlan::FastJumpToResize { floor: 60 }
-        );
-        // Fixed weight F shifts effective ratio: avail = 1_000_000 - 600_000 = 400_000;
-        // adj = 1_100_000 -> ratio = 2.75 > 2.5 -> fast jump!
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 1_100_000, 600_000, 1_000_000),
-            QualityPlan::FastJumpToResize { floor: 60 }
-        );
-        // Fixed weight alone exceeds max_bytes -> fast jump
-        assert_eq!(
-            plan_initial_quality_step(85, 60, 200_000, 1_200_000, 1_000_000),
-            QualityPlan::FastJumpToResize { floor: 60 }
-        );
+    fn measured_quality_and_resize_share_a_bounded_pass_budget() {
+        let mut trials = Vec::new();
+        search_quality(85, 40, 59_657_926, 0, 20_000_000, |q| {
+            trials.push(q);
+            Some(if q == 40 { 10_724_174 } else { 19_836_327 })
+        });
+        assert_eq!(trials, [40, 55]);
+        // A fitting batch, a locked quality or fixed-only inputs need no probes.
+        for (start, adj, fixed) in [(85, 60, 40), (60, 120, 0), (85, 0, 120)] {
+            search_quality(start, 60, adj, fixed, 100, |_| panic!("unexpected pass"));
+        }
+        let mut attempts = Vec::new();
+        search_quality(85, 60, 1000, 200, 700, |q| {
+            attempts.push(q);
+            Some(if q == 60 { 430 } else { 730 })
+        });
+        assert!(attempts.len() <= 4 && attempts[1] > attempts[2]);
+        let items = [SizeItem { out_bytes: 4_000_000, long_side: 2000, can_resize: true }];
+        let mut caps = Vec::new();
+        search_caps(&items, 1_000_000, |c| {
+            caps.push(c);
+            Some(if caps.len() == 1 { 520_000 } else { 980_000 })
+        });
+        assert_eq!(caps.len(), 2);
+        assert!(caps[1] > caps[0] && caps[1] < 2000);
+        caps.clear();
+        search_caps(&items, 1_000_000, |c| { caps.push(c); Some(1_200_000) });
+        assert_eq!(caps.len(), 3);
+        assert_eq!(caps.last(), Some(&MIN_LONG_SIDE));
+        assert!(caps.windows(2).all(|p| p[0] > p[1]));
     }
 
     #[test]
-    fn midpoint_quality_bounces_back_only_on_significant_underfill() {
-        // 70% of max (< 80%) -> midpoint between 60 and 85 is 72
-        assert_eq!(plan_midpoint_quality(85, 60, 700_000, 1_000_000), Some(72));
-        // 85% of max (>= 80%) -> keep floor
-        assert_eq!(plan_midpoint_quality(85, 60, 850_000, 1_000_000), None);
-        // Exceeded -> None
-        assert_eq!(plan_midpoint_quality(85, 60, 1_100_000, 1_000_000), None);
-        // WebP 55..85 -> 70
-        assert_eq!(plan_midpoint_quality(85, 55, 500_000, 1_000_000), Some(70));
-        // AVIF 40..85 -> 62
-        assert_eq!(plan_midpoint_quality(85, 40, 500_000, 1_000_000), Some(62));
-    }
-
-    #[test]
-    fn second_quality_step_extrapolates_or_fast_jumps_when_floor_wont_suffice() {
-        // q0=85 -> 1_200_000, q1=75 -> 1_080_000 (12_000/pt). At floor=60 est=900_000 <= 1_000_000 -> TryQuality
-        let plan = plan_second_quality_step(85, 1_200_000, 75, 1_080_000, 0, 60, 1_000_000);
-        assert!(matches!(plan, QualityPlan::TryQuality(q) if (60..75).contains(&q)));
-
-        // q0=85 -> 2_000_000, q1=75 -> 1_900_000 (10_000/pt). At floor=60 est=1_750_000 >> 1_150_000 -> FastJump
-        let plan = plan_second_quality_step(85, 2_000_000, 75, 1_900_000, 0, 60, 1_000_000);
-        assert_eq!(plan, QualityPlan::FastJumpToResize { floor: 60 });
+    fn scan_pdf_uses_the_measured_size_curve_before_the_last_probe() {
+        let mut pages: Vec<_> = [1058673, 654054, 692528, 1008506, 972350, 482184,
+            1056702, 985125, 994320, 847551].into_iter().enumerate()
+            .map(|(i, out_bytes)| SizeItem {
+                long_side: if i == 1 { 5888 } else { 4096 }, out_bytes, can_resize: true,
+            }).collect();
+        pages.push(SizeItem { long_side: 0, out_bytes: 6410, can_resize: false });
+        for limit in [2_900_000, 3_000_000, 3_100_000] {
+            let mut caps = Vec::new();
+            let mut best = 0;
+            search_caps(&pages, limit, |cap| {
+                caps.push(cap);
+                let bytes = match cap {
+                    2412 => 3_859_652,
+                    2061 => 3_022_100,
+                    2016 => 2_907_707,
+                    500 => 274_051,
+                    _ => (2_907_707.0 * (cap as f64 / 2016.0).powf(1.7)) as u64,
+                };
+                if bytes <= limit { best = best.max(bytes); }
+                Some(bytes)
+            });
+            assert!(caps.len() <= 3 && best >= limit * 90 / 100, "{caps:?} {best}");
+        }
     }
 
     #[test]
@@ -613,9 +547,8 @@ mod tests {
             out_bytes: 4_000_000,
             long_side: 2000,
             can_resize: true,
-            quality_factor: 1.0,
         }];
-        let cap = plan_cap_long_side(&single, 1_000_000, CAP_SAFETY_MARGIN).unwrap();
+        let cap = plan_cap_long_side(&single, 1_000_000, 0.95).unwrap();
         assert_eq!(cap, 974);
         assert!(estimate_total_bytes(&single, cap) <= 950_000.0);
         assert!(estimate_total_bytes(&single, cap + 1) > 950_000.0);
@@ -624,51 +557,23 @@ mod tests {
         // Target = 1 MB * 0.95 = 950 KB -> small (100 KB) + fixed (200 KB) = 300 KB untouched,
         // big needs to drop to 650 KB -> L = 4000 * sqrt(650/4000) = 1612
         let mixed = [
-            SizeItem { out_bytes: 100_000, long_side: 600, can_resize: true, quality_factor: 1.0 },
-            SizeItem { out_bytes: 4_000_000, long_side: 4000, can_resize: true, quality_factor: 1.0 },
-            SizeItem { out_bytes: 200_000, long_side: 4000, can_resize: false, quality_factor: 1.0 },
+            SizeItem { out_bytes: 100_000, long_side: 600, can_resize: true },
+            SizeItem { out_bytes: 4_000_000, long_side: 4000, can_resize: true },
+            SizeItem { out_bytes: 200_000, long_side: 4000, can_resize: false },
         ];
-        let cap = plan_cap_long_side(&mixed, 1_000_000, CAP_SAFETY_MARGIN).unwrap();
+        let cap = plan_cap_long_side(&mixed, 1_000_000, 0.95).unwrap();
         assert_eq!(cap, 1612);
 
-        // Fast-jump quality_factor < 1.0 raises the planned cap_long_side
-        let fast_jump = [SizeItem {
-            out_bytes: 4_000_000,
-            long_side: 2000,
-            can_resize: true,
-            quality_factor: estimate_quality_factor(crate::ImageFormat::Jpeg, 85, 60),
-        }];
-        let cap_fj = plan_cap_long_side(&fast_jump, 1_000_000, CAP_SAFETY_MARGIN).unwrap();
-        assert!(cap_fj > 974 && cap_fj < 2000, "quality savings should permit larger cap, got {cap_fj}");
-
         // Unreachable limit clamps at MIN_LONG_SIDE (500)
-        assert_eq!(plan_cap_long_side(&single, 1_000, CAP_SAFETY_MARGIN), Some(MIN_LONG_SIDE));
+        assert_eq!(plan_cap_long_side(&single, 1_000, 0.95), Some(MIN_LONG_SIDE));
 
         // All images already <= 500px -> None
         let already_small = [SizeItem {
             out_bytes: 200_000,
             long_side: 500,
             can_resize: true,
-            quality_factor: 1.0,
         }];
-        assert_eq!(plan_cap_long_side(&already_small, 50_000, CAP_SAFETY_MARGIN), None);
-    }
-
-    #[test]
-    fn resolve_corrective_cap_uses_estimate_or_gentle_step_down() {
-        // Estimate below prev_cap -> use estimate (clamped to MIN_LONG_SIDE).
-        assert_eq!(resolve_corrective_cap(2000, 1500), 1500);
-        assert_eq!(resolve_corrective_cap(2000, 300), MIN_LONG_SIDE);
-
-        // Estimate >= prev_cap -> step down ~15%, never jumping straight to MIN_LONG_SIDE.
-        assert_eq!(resolve_corrective_cap(2000, 2000), 1700);
-        assert_eq!(resolve_corrective_cap(2000, 2400), 1700);
-        assert_eq!(resolve_corrective_cap(1000, 1000), 850);
-
-        // Near MIN_LONG_SIDE -> clamped at MIN_LONG_SIDE.
-        assert_eq!(resolve_corrective_cap(550, 550), MIN_LONG_SIDE);
-        assert_eq!(resolve_corrective_cap(501, 501), MIN_LONG_SIDE);
-        assert_eq!(resolve_corrective_cap(MIN_LONG_SIDE, MIN_LONG_SIDE), MIN_LONG_SIDE);
+        assert_eq!(plan_cap_long_side(&already_small, 50_000, 0.95), None);
     }
 
     #[test]

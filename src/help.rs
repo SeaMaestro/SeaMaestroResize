@@ -1,7 +1,6 @@
 use unicode_width::UnicodeWidthStr;
 
-use crate::lang::HelpRow;
-use crate::msg;
+use crate::lang::{messages, Lang};
 
 const GREEN: &str = "\x1b[92m";
 const YELLOW: &str = "\x1b[93m";
@@ -74,12 +73,6 @@ pub(crate) fn boxed(lines: &str) -> String {
     out.join("\n")
 }
 
-fn two_col(label: &str, value: &str, label_w: usize) -> String {
-    let w = UnicodeWidthStr::width(label);
-    let pad = label_w.saturating_sub(w);
-    format!("{}{}│ {}", label, " ".repeat(pad), value)
-}
-
 fn wrap_value(value: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
@@ -145,107 +138,210 @@ fn wrap_line(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn print_pair_wrapped(label: &str, value: &str, label_w: usize, width: usize) {
-    let value_w = width.saturating_sub(label_w + 2);
-    let chunks = wrap_value(value, value_w);
-    if chunks.is_empty() {
-        eprintln!("  ║  {}  ║", pad_right(&two_col(label, "", label_w), width));
-        return;
+// Both the drag-and-drop manual and clap help use the same rows.
+const WIDTH: usize = 80;
+struct Manual {
+    lines: Vec<String>,
+    framed: bool,
+}
+
+impl Manual {
+    fn line(&mut self, line: &str, color: &str) {
+        if self.framed {
+            let padded = fit_cell(line, WIDTH);
+            self.lines.push(format!("  ║  {}  ║", if color.is_empty() { padded } else { paint(&padded, color) }));
+        } else {
+            self.lines.push(line.trim_end().to_owned());
+        }
     }
-    let first_prefix = format!("{}{}│ ", label, " ".repeat(label_w.saturating_sub(label.width())));
-    let cont_prefix = format!("{}│ ", " ".repeat(label_w));
-    eprintln!("  ║  {}{}  ║", first_prefix, pad_right(&chunks[0], value_w));
-    for chunk in chunks.iter().skip(1) {
-        eprintln!("  ║  {}{}  ║", cont_prefix, pad_right(chunk, value_w));
+
+    fn title(&mut self, text: &str) {
+        if self.framed {
+            self.lines.push(format!("  ╠{}╣", "─".repeat(WIDTH + 4)));
+        } else {
+            self.lines.push(String::new());
+        }
+        self.line(text, GREEN);
+    }
+
+    fn text(&mut self, text: &str) {
+        for line in text.lines().flat_map(|line| wrap_line(line, WIDTH)) {
+            self.line(&line, "");
+        }
+    }
+
+    fn row(&mut self, preset: &str, cli: &str, description: &str) {
+        let left = format!("{} │ {} │ ", pad_right(preset, 16), pad_right(cli, 20));
+        for (i, line) in wrap_value(description, WIDTH - 42).iter().enumerate() {
+            let prefix = if i == 0 { &left } else { "                 │                      │ " };
+            self.line(&format!("{prefix}{line}"), "");
+        }
     }
 }
 
-#[allow(non_snake_case)]
-fn print_rows(rows: &[HelpRow], W: usize) {
-    let mid = "─".repeat(84);
-    let mut first = true;
-    let mut i = 0usize;
-    while i < rows.len() {
-        match &rows[i] {
-            HelpRow::Title(t) => {
-                if !first {
-                    eprintln!("  ╠{}╣", mid);
-                }
-                for line in wrap_line(t, W) {
-                    eprintln!("  ║  {}  ║", paint(&pad_right(&line, W), GREEN));
-                }
-                if first {
-                    eprintln!("  ╠{}╣", mid);
-                    first = false;
-                }
-                i += 1;
-            }
-            HelpRow::HiText(t) => {
-                for line in wrap_line(t, W) {
-                    eprintln!("  ║  {}  ║", paint(&pad_right(&line, W), YELLOW));
-                }
-                i += 1;
-            }
-            HelpRow::Text(t) => {
-                for line in wrap_line(t, W) {
-                    eprintln!("  ║  {}  ║", pad_right(&line, W));
-                }
-                i += 1;
-            }
-            HelpRow::Pair(..) => {
-                let start = i;
-                let mut label_w = 0usize;
-                while i < rows.len() {
-                    if let HelpRow::Pair(l, _) = &rows[i] {
-                        label_w = label_w.max(l.width());
-                        i += 1;
-                    } else {
-                        break;
+pub(crate) fn manual(lang: Lang, cut: bool, framed: bool) -> String {
+    let m = messages(lang);
+    let g = &m.guide;
+    let anim = crate::animation::help(lang);
+    let mut h = Manual { lines: Vec::new(), framed };
+    if framed {
+        h.lines.push(format!("  ╔{}╗", "═".repeat(WIDTH + 4)));
+    } else {
+        let title = if cut { m.banner_title_cut } else { m.banner_title };
+        h.text(&format!("{title} {}\n{}\n{}", env!("CARGO_PKG_VERSION"), m.banner_tagline, m.banner_by));
+    }
+    h.line(g.start, GREEN);
+    h.text(g.rename);
+    if cut {
+        h.text("SeaMaestroCut.exe → PNG     SeaMaestroCut_nocut_jpg.exe → JPEG Q85 · Progressive");
+        h.text(m.cut_example);
+    } else {
+        h.text("SeaMaestro.exe → JPEG Q85 · Progressive");
+        h.text("SeaMaestro1500.exe → 1500 px · JPEG Q85 · Progressive");
+    }
+    h.text("SeaMaestro800webp.exe → 800 px · WebP     SeaMaestro_merge.exe → PDF");
+    h.text("SeaMaestro_gif.exe → GIF     SeaMaestro_png.exe → PNG");
+    if !cut {
+        for line in wrap_line(m.cut_hint, WIDTH) {
+            h.line(&line, YELLOW);
+        }
+    }
+    h.title(m.h_resize);
+    h.line(&format!("{} │ {} │ {}", pad_right("EXE  (_ / -)",16), pad_right("CLI",20), g.action), YELLOW);
+    for ((name, option), desc) in [
+        ("800", "--size 800"), ("w800", "--size w800"), ("h600", "--size h600"),
+        ("800x600", "--size 800x600"), ("50p / 50pct", "--size 50pct"), ("0", "--size 0"),
+    ].into_iter().zip(g.sizes) {
+        h.row(name, option, desc);
+    }
+    h.title(m.h_print);
+    h.row("w20cm / h100mm", "--size w20cm", g.print[0]);
+    h.row("w20cm_h10cm", "--size w20cm_h10cm", g.print[1]);
+    h.row("dpi300", "--dpi 300", m.dpi_help);
+    h.title(&crate::animation::label(lang).to_uppercase());
+    h.row("gif / apng", "--format gif", anim[4]);
+    h.row("jpg / png / webp", "--format png", anim[5]);
+    h.row("animate", "--animate", anim[0]);
+    h.row("delay500", "--delay 500", anim[1]);
+    h.row("loop0", "--loop 0", anim[2]);
+    h.row("frames", "--frames", anim[3]);
+    if cut { h.row("cut", "--cut", anim[6]); }
+    h.text(match lang {
+        Lang::En => "One clip, JPG / PNG / WebP. The filename becomes a prefix for numbered frames.",
+        Lang::Ru => "Один ролик, JPG / PNG / WebP. К имени добавляется номер кадра.",
+        Lang::Uk => "Один ролик, JPG / PNG / WebP. До назви додається номер кадру.",
+        Lang::De => "Ein Clip, JPG / PNG / WebP. Die Bildnummer wird an den Dateinamen angehängt.",
+        Lang::Es => "Un clip, JPG / PNG / WebP. Se añade al nombre el número de fotograma.",
+        Lang::Fr => "Un clip, JPG / PNG / WebP. Le numéro de l’image est ajouté au nom du fichier.",
+        Lang::El => "Ένα κλιπ, JPG / PNG / WebP. Ο αριθμός καρέ προστίθεται στο όνομα αρχείου.",
+        Lang::Fil => "Isang clip, JPG / PNG / WebP. Idinaragdag ang numero ng frame sa pangalan.",
+    });
+    h.text("photo.jpg --format webp --output pic.webp  →  pic.webp");
+    h.text("clip.gif --output pic.webp  →  pic_000001.webp, pic_000002.webp, …");
+    h.text("clip.gif --animate --output movie.webp  →  movie.webp");
+    h.text("clip.gif --animate --output movie.png  →  movie.png (APNG)");
+    h.text("SeaMaestro_animate_webp.exe  =  --animate --format webp");
+    h.text("A/ + B/ → SeaMaestroResized/A.gif + SeaMaestroResized/B.gif");
+    h.title(g.parameters);
+    h.row("jpg / png / webp", "--format jpeg", m.format_help);
+    h.row("q85", "--quality 85", m.quality_help);
+    h.row("max17mb", "--max 17MB", m.max_help);
+    h.row("bw", "--bw", m.bw_help);
+    h.row("lossless", "--lossless", m.lossless_help);
+    h.row("baseline", "--baseline", m.baseline_help);
+    h.row("sharp", "--sharpen", m.sharpen_help);
+    h.row("trim / trim20px", "--trim 20px", m.trim_help);
+    h.row("bgwhite", "--bg white", m.bg_help);
+    h.title(g.documents);
+    h.row("scan", "--scan", m.scan_help);
+    h.row("crop", "--crop", m.crop_help);
+    h.row("merge", "--merge", m.merge_help);
+    if cut {
+        h.title(m.h_cut);
+        h.row("cut", "--cut", m.cut_help);
+        h.row("nocut", "--nocut", m.nocut_help);
+        h.row("soft", "--soft", m.soft_help);
+        h.row("hard", "--hard", m.hard_help);
+        h.row("plain", "--plain", m.plain_help);
+        h.row("norefine", "--norefine", m.no_refine_help);
+        h.row("epauto / epcpu", "--ep auto", m.ep_help);
+        h.row("threads4", "--threads 4", m.threads_help);
+        h.row("tile", "--tile", m.tile_help);
+    }
+    h.title(g.output);
+    h.row("name", "--name", m.name_help);
+    h.row("exif", "--exif", m.keep_exif_help);
+    h.row("—", "--output PATH", m.output_help);
+    h.row("—", "--preview DIR", m.preview_help);
+    h.title(m.h_misc);
+    h.row("nopause", "--nopause", m.no_pause_help);
+    h.row("shanty", "--shanty", m.shanty_help);
+    h.row("—", "--help / --version", g.flags);
+    h.title(g.languages);
+    h.row("ru", "--lang ru", "en · ru · uk · de · es · fr · el · fil");
+    h.title(m.h_input);
+    h.text("JPEG JXL PNG APNG WebP AVIF ICO TIFF QOI BMP GIF SVG SVGZ HEIC HEIF HIF\nTGA PNM PBM PGM PPM PAM DDS HDR EXR FF\nRAW  CR2 CR3 CRW NEF NRW ARW SRF SR2 DNG RAF ORF PEF RW2 MRW MEF ERF KDC DCS DCR SRW IIQ 3FR MOS X3F ARI");
+    h.title(g.formats);
+    h.text("JPEG (jpg) · PNG · WebP · AVIF · JXL · GIF · APNG · TIFF (tif) · ICO · QOI · BMP · PDF");
+    h.title(g.examples);
+    h.text(r#"SeaMaestro_q80_w800_webp.exe = --quality 80 --size w800 --format webp
+SeaMaestro_trim5p_png.exe    = --trim 5% --format png
+SeaMaestro_max17mb_merge.exe = --max 17MB --merge
+SeaMaestro.exe --merge --scan scans\
+SeaMaestro.exe --format gif --delay 500 --loop 0 photos\
+cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp""#);
+    if framed {
+        h.lines.push(format!("  ╚{}╝", "═".repeat(WIDTH + 4)));
+    }
+    h.lines.join("\n")
+}
+
+pub(crate) fn print_help_table() {
+    eprintln!("{}", manual(*crate::LANG.read().unwrap(), cfg!(feature = "bg"), true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn both_guides_cover_the_visible_flags_in_every_language() {
+        for lang in [Lang::En, Lang::Ru, Lang::Uk, Lang::De, Lang::Es, Lang::Fr, Lang::El, Lang::Fil] {
+            let m = messages(lang);
+            for cut in [false, true] {
+                for framed in [false, true] {
+                    let text = manual(lang, cut, framed);
+                    for arg in crate::Cli::command().get_arguments().filter(|a| !a.is_hide_set()) {
+                        let Some(name) = arg.get_long() else { continue };
+                        if !cut && arg.get_help_heading() == Some("CUT") && name != "bg" { continue; }
+                        assert!(text.contains(&format!("--{name}")), "{lang:?} {name}");
                     }
-                }
-                for row in &rows[start..i] {
-                    if let HelpRow::Pair(l, v) = row {
-                        print_pair_wrapped(l, v, label_w, W);
+                    assert_eq!(text.contains("--norefine"), cut);
+                    assert!(text.contains("--baseline"));
+                    assert!(m.format_help.contains("JPEG Q85 · Progressive"));
+                    assert!(crate::animation::help(lang)[5].contains("JPEG Q85 · Progressive"));
+                    assert!(text.contains("JPEG Q85 · Progressive"));
+                    assert!(!text.contains("--progressive"));
+                    let heading = text.find("EXE  (_ / -)").unwrap();
+                    assert!(text.find(m.h_resize).unwrap() < heading && heading < text.find("--size 800").unwrap());
+                    assert!(text.find(m.h_input).unwrap() < text.find(m.guide.formats).unwrap());
+                    assert!(text.find(m.guide.formats).unwrap() < text.find(m.guide.examples).unwrap());
+                    if !cut {
+                        assert!(text.find(m.cut_hint).unwrap() < text.find(m.h_resize).unwrap());
+                    }
+                    let animation = text.find(&crate::animation::label(lang).to_uppercase()).unwrap();
+                    assert!(text.find(m.h_print).unwrap() < animation);
+                    assert!(animation < text.find(m.guide.parameters).unwrap());
+                    for s in ["--max 17MB", "trim20px", "w20cm_h10cm", "JPEG Q85", "APNG", "pic_000001.webp", "--animate --output movie.png", "< photo.jpg > out.webp"] {
+                        assert!(text.contains(s), "{lang:?} {s}");
+                    }
+                    assert!(!text.contains("*.jpg"));
+                    if framed && !colors_enabled() {
+                        for line in text.lines() { assert_eq!(text_width(line), WIDTH + 8, "{line}"); }
                     }
                 }
             }
         }
     }
-}
-
-pub(crate) fn print_help_table() {
-    let m = msg();
-    let top = "═".repeat(84);
-    let mid = "─".repeat(84);
-    const W: usize = 80;
-    let intro = if cfg!(feature = "bg") {
-        m.help_intro_cut
-    } else {
-        m.help_intro_normal
-    };
-    eprintln!("  ╔{}╗", top);
-    if intro.is_empty() {
-        print_rows(m.help_table, W);
-    } else {
-        print_rows(intro, W);
-        eprintln!("  ╠{}╣", mid);
-        print_rows(m.help_table, W);
-    }
-    let lang = *crate::LANG.read().unwrap();
-    let rows = crate::animation::help(lang);
-    eprintln!("  ╠{}╣", mid);
-    print_rows(&[
-        HelpRow::Title(crate::animation::label(lang)),
-        HelpRow::Pair("gif / apng", rows[4]),
-        HelpRow::Pair("png / jpg / webp", rows[5]),
-        HelpRow::Pair("animate / --animate", rows[0]),
-        HelpRow::Pair("delay500 / --delay 500", rows[1]),
-        HelpRow::Pair("loop0 / --loop 0", rows[2]),
-        HelpRow::Pair("frames / --frames", rows[3]),
-        HelpRow::Text("SeaMaestro_gif.exe   SeaMaestro_png.exe   SeaMaestro_animate_webp.exe"),
-    ], W);
-    if cfg!(feature = "bg") {
-        print_rows(&[HelpRow::Pair("cut / --cut", rows[6])], W);
-    }
-    eprintln!("  ╚{}╝", top);
 }

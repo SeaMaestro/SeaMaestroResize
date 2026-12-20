@@ -1,15 +1,35 @@
-//! Write complete, composited frames. Only the current encoded frame is retained.
+//! Write complete, composited frames.
 use super::*;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{Scope, ScopedJoinHandle};
+
 type Sink<'a> = &'a mut BufWriter<fs::File>;
 
-pub(super) enum Writer<'a> {
+pub(super) struct Writer<'a> {
+    queue: SyncSender<Job>,
+    writer: Option<ScopedJoinHandle<'a, Result<()>>>,
+    config: std::sync::Arc<Config>,
+    parallel: bool,
+}
+
+type Stage<'a> = &'a mut (dyn FnMut(&[u8]) -> Result<()> + Send);
+
+enum Output<'a> {
     Gif(gif::Encoder<Sink<'a>>),
+    Files(Stage<'a>),
     Png(Box<png::Writer<Sink<'a>>>),
     WebP {
         out: Sink<'a>,
         alpha: bool,
         bytes: u64,
     },
+}
+
+enum Ready {
+    Gif(gif::Frame<'static>),
+    File(Vec<u8>),
+    Png(RgbaImage, Delay),
+    WebP(Vec<u8>, bool, u32, u32, Delay),
 }
 
 fn duration(d: Delay, unit: u64, max: u32) -> Result<u32> {
@@ -32,6 +52,7 @@ fn seconds(d: Delay) -> Result<(u16, u16)> {
     }
     a /= x;
     b /= x;
+    ensure!(a <= 65535 * b, "APNG frame duration > 65535 s");
     if a > 65535 || b > 65535 {
         let scale = (65535 * b / a.max(1)).clamp(1, 65535);
         a = ((a * scale + b / 2) / b).max(1);
@@ -42,6 +63,23 @@ fn seconds(d: Delay) -> Result<(u16, u16)> {
 fn u24(v: u32) -> [u8; 3] {
     let [a, b, c, _] = v.to_le_bytes();
     [a, b, c]
+}
+
+#[test]
+fn delay_bounds_and_transparent_palette_are_preserved() {
+    for (n, d, expected) in [(0, 1, (0, 1)), (100, 1, (1, 10)), (1, 10_000, (1, 65535)),
+                              (65535000, 1, (65535, 1)), (1000, 24, (1, 24))] {
+        assert_eq!(seconds(Delay::from_numer_denom_ms(n, d)).unwrap(), expected);
+    }
+    assert!(seconds(Delay::from_numer_denom_ms(65535001, 1)).is_err());
+    let mut rgba = RgbaImage::from_fn(257, 1, |x, _| {
+        image::Rgba([x as u8, 160, 30, if x == 256 { 0 } else { 255 }])
+    });
+    let mut frame = gif::Frame::from_rgba_speed(257, 1, &mut rgba, 1);
+    gif_transparency(&mut frame, &rgba);
+    let clear = frame.transparent.unwrap();
+    assert_eq!(frame.buffer[256], clear);
+    assert!(!frame.buffer[..256].contains(&clear));
 }
 
 // Some readers clear a disposed frame to opaque black if that frame had
@@ -91,16 +129,64 @@ fn gif_transparency(frame: &mut gif::Frame<'_>, rgba: &RgbaImage) {
     frame.transparent = Some(clear);
 }
 
+// Keep disposal, palette sampling and frame order identical to serial encoding.
+// Release permits on the writer thread, even while the next source waits for RAM.
+enum Job {
+    Parallel(Receiver<Result<(Ready, MemPermit<'static>)>>),
+    Canvas(RgbaImage, Delay, MemPermit<'static>),
+    Inline(DynamicImage, Delay, SyncSender<()>),
+    Drain(SyncSender<()>),
+}
+
+fn prepare_gif(mut rgba: RgbaImage, delay: Delay) -> Result<gif::Frame<'static>> {
+    let (w, h) = rgba.dimensions();
+    for pixel in rgba.pixels_mut() {
+        if pixel[3] < 128 {
+            pixel.0 = [0; 4];
+        } else {
+            pixel[3] = 255;
+        }
+    }
+    let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, 1);
+    gif_transparency(&mut frame, &rgba);
+    frame.delay = duration(delay, 10, 65535)? as u16;
+    frame.dispose = gif::DisposalMethod::Background;
+    frame.make_lzw_pre_encoded();
+    Ok(frame)
+}
+
+fn prepare(img: DynamicImage, delay: Delay, c: &Config) -> Result<Ready> {
+    if c.motion.frames {
+        return Ok(Ready::File(encode_to_vec(&img, c, None, None)?));
+    }
+    let rgba = img.into_rgba8();
+    Ok(match c.format {
+        Gif => Ready::Gif(prepare_gif(rgba, delay)?),
+        Png => Ready::Png(rgba, delay),
+        WebP => {
+            let (w, h) = rgba.dimensions();
+            let alpha = rgba.pixels().any(|p| p[3] < 255);
+            let bytes = encode_to_vec(&DynamicImage::ImageRgba8(rgba), c, None, None)?;
+            Ready::WebP(bytes, alpha, w, h, delay)
+        }
+        _ => unreachable!(),
+    })
+}
+
 impl<'a> Writer<'a> {
     pub(super) fn new(
         out: Sink<'a>,
+        scope: &'a Scope<'a, '_>,
         (w, h): (u32, u32),
         c: &Config,
         count: u32,
         plays: u32,
+        progress: Option<ProgressBar>,
     ) -> Result<Self> {
         ensure!(w > 0 && h > 0 && w <= 32768 && h <= 32768, "{w}×{h}");
-        Ok(match c.format {
+        let max_plays = match c.format { Gif => 65_536, WebP => 65_535, _ => u32::MAX };
+        ensure!(plays <= max_plays, "{} · {} · --loop {plays} > {max_plays} → --loop 0…65535", label(c.lang), c.format.extension());
+        let output = match c.format {
             Gif => {
                 let mut enc = gif::Encoder::new(out, w as u16, h as u16, &[])?;
                 match plays {
@@ -108,7 +194,7 @@ impl<'a> Writer<'a> {
                     1 => {}
                     n => enc.set_repeat(gif::Repeat::Finite((n - 1).try_into()?))?,
                 }
-                Self::Gif(enc)
+                Output::Gif(enc)
             }
             Png => {
                 let mut enc = png::Encoder::new(out, w, h);
@@ -116,7 +202,7 @@ impl<'a> Writer<'a> {
                 enc.set_depth(png::BitDepth::Eight);
                 enc.set_animated(count, plays)?;
                 enc.validate_sequence(true);
-                Self::Png(Box::new(enc.write_header()?))
+                Output::Png(Box::new(enc.write_header()?))
             }
             WebP => {
                 ensure!(w <= 16383 && h <= 16383, "WebP 16383×16383");
@@ -125,48 +211,126 @@ impl<'a> Writer<'a> {
                 out.write_all(&u24(h - 1))?;
                 out.write_all(b"ANIM\x06\0\0\0\0\0\0\0")?;
                 out.write_all(&u16::try_from(plays)?.to_le_bytes())?;
-                Self::WebP {
+                Output::WebP {
                     out,
                     alpha: false,
                     bytes: 44,
                 }
             }
             _ => unreachable!(),
-        })
+        };
+        Self::start(scope, output, c, progress, count)
     }
 
-    pub(super) fn frame(&mut self, mut rgba: RgbaImage, delay: Delay, c: &Config) -> Result<()> {
-        let (w, h) = rgba.dimensions();
-        match self {
-            Self::Gif(enc) => {
-                // GIF has binary transparency. Avoid turning soft Cut edges opaque.
-                for pixel in rgba.pixels_mut() {
-                    if pixel[3] < 128 {
-                        pixel.0 = [0; 4]
-                    } else {
-                        pixel[3] = 255
+    pub(super) fn files(
+        scope: &'a Scope<'a, '_>, stage: Stage<'a>, c: &Config, progress: Option<ProgressBar>, count: u32,
+    ) -> Result<Self> {
+        Self::start(scope, Output::Files(stage), c, progress, count)
+    }
+
+    fn start(
+        scope: &'a Scope<'a, '_>, mut output: Output<'a>, c: &Config, progress: Option<ProgressBar>, count: u32,
+    ) -> Result<Self> {
+        let config = std::sync::Arc::new(c.clone());
+        let inline = config.clone();
+        let threads = rayon::current_num_threads();
+        #[cfg(windows)]
+        let threads = process_cpu_mask().map_or(threads, |mask| threads.min(mask.count_ones() as usize));
+        let slots = threads.saturating_sub(1).min(7);
+        if c.profile { eprintln!("  frame_queue_slots={slots}"); }
+        let (queue, jobs) = mpsc::sync_channel(slots);
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut written = 0;
+            for job in jobs {
+                match job {
+                    Job::Drain(done) => {
+                        let _ = done.send(());
+                        continue;
+                    }
+                    _ if written >= count => bail!("frames > {count}"),
+                    Job::Parallel(frame) => {
+                        let (ready, _permit) = frame.recv()??;
+                        output.write(ready)?;
+                    }
+                    Job::Canvas(rgba, delay, _permit) => output.write(Ready::Png(rgba, delay))?,
+                    Job::Inline(img, delay, done) => {
+                        output.write(prepare(img, delay, &inline)?)?;
+                        let _ = done.send(());
                     }
                 }
-                let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, 1);
-                gif_transparency(&mut frame, &rgba);
-                frame.delay = duration(delay, 10, 65535)? as u16;
-                frame.dispose = gif::DisposalMethod::Background;
-                enc.write_frame(&frame)?;
+                written += 1;
+                if let Some(bar) = &progress { bar.inc(1); }
             }
-            Self::Png(enc) => {
+            ensure!(written == count, "frames {written}/{count}");
+            output.finish()
+        })?;
+        Ok(Self { queue, writer: Some(writer), config, parallel: slots > 0 })
+    }
+
+    pub(super) fn frame(&mut self, img: DynamicImage, delay: Delay) -> Result<()> {
+        let (w, h) = (img.width(), img.height());
+        let pixels = u64::from(w) * u64::from(h);
+        let need = encode_need_for(w, h, self.config.format).max(pixels * 20);
+        let budget = mem_budget();
+        if pixels >= 65_536 && self.parallel
+            && need <= budget.total() / 4 && budget.try_acquire(need)
+        {
+            let permit = MemPermit { budget, need };
+            if self.config.format == Png && !self.config.motion.frames {
+                if self.queue.send(Job::Canvas(img.into_rgba8(), delay, permit)).is_err() {
+                    return self.writer_error();
+                }
+                return Ok(());
+            }
+            let (send, frame) = mpsc::sync_channel(1);
+            if self.queue.send(Job::Parallel(frame)).is_err() {
+                return self.writer_error();
+            }
+            let c = self.config.clone();
+            rayon::spawn_fifo(move || {
+                let _ = send.send(run_safely(|| Ok((prepare(img, delay, &c)?, permit))));
+            });
+        } else {
+            let (done, wait) = mpsc::sync_channel(0);
+            if self.queue.send(Job::Inline(img, delay, done)).is_err() || wait.recv().is_err() {
+                return self.writer_error();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain(&mut self) -> Result<()> {
+        let (done, wait) = mpsc::sync_channel(0);
+        if self.queue.send(Job::Drain(done)).is_err() || wait.recv().is_err() {
+            return self.writer_error();
+        }
+        Ok(())
+    }
+
+    fn writer_error(&mut self) -> Result<()> {
+        self.writer.take().context("frame writer")?.join()
+            .map_err(|e| anyhow::anyhow!("{}", panic_message(e)))??;
+        anyhow::bail!("frame writer closed before accepting all frames")
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        drop(self.queue);
+        self.writer.context("frame writer")?.join().map_err(|e| anyhow::anyhow!("{}", panic_message(e)))?
+    }
+}
+
+impl Output<'_> {
+    fn write(&mut self, frame: Ready) -> Result<()> {
+        match (self, frame) {
+            (Self::Gif(enc), Ready::Gif(frame)) => enc.write_lzw_pre_encoded_frame(&frame)?,
+            (Self::Files(stage), Ready::File(bytes)) => stage(&bytes)?,
+            (Self::Png(enc), Ready::Png(rgba, delay)) => {
                 let (n, d) = seconds(delay)?;
                 enc.set_frame_delay(n, d)?;
                 enc.write_image_data(&rgba)?;
             }
-            Self::WebP {
-                out,
-                alpha,
-                bytes: total,
-            } => {
-                *alpha = *alpha || rgba.pixels().any(|p| p[3] < 255);
-                // The normal still encoder already handles lossless, quality and alpha.
-                // Keep its ALPH + VP8 or VP8L subchunks, strip the outer RIFF and VP8X.
-                let bytes = encode_to_vec(&DynamicImage::ImageRgba8(rgba), c, None, None)?;
+            (Self::WebP { out, alpha, bytes: total }, Ready::WebP(bytes, has_alpha, w, h, delay)) => {
+                *alpha |= has_alpha;
                 let chunks = bytes.get(12..).context("WebP RIFF")?;
                 let data = if chunks.starts_with(b"VP8X") {
                     chunks.get(18..).context("WebP VP8X")?
@@ -190,15 +354,15 @@ impl<'a> Writer<'a> {
                 out.write_all(&[2])?; // overwrite, including transparent pixels
                 out.write_all(data)?;
             }
+            _ => unreachable!(),
         }
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<()> {
+    fn finish(self) -> Result<()> {
         match self {
-            Self::Gif(enc) => {
-                enc.into_inner()?;
-            }
+            Self::Gif(enc) => { enc.into_inner()?; }
+            Self::Files(_) => {}
             Self::Png(enc) => enc.finish()?,
             Self::WebP { out, alpha, bytes } => {
                 ensure!(out.stream_position()? == bytes, "WebP RIFF size");

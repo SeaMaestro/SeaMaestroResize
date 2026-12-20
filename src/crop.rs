@@ -91,7 +91,9 @@ const EDGE_REFINE_MAX_REACH: f32 = 1.05;
 
 mod paper;
 
-pub(crate) fn deskew(img: image::DynamicImage, focal: Option<u32>) -> image::DynamicImage {
+pub(crate) fn deskew(
+    img: image::DynamicImage, focal: Option<u32>, reserve: impl FnOnce(u64, u64) -> bool,
+) -> image::DynamicImage {
     let (w, h) = (img.width(), img.height());
     if w < 16 || h < 16 {
         return img;
@@ -100,7 +102,7 @@ pub(crate) fn deskew(img: image::DynamicImage, focal: Option<u32>) -> image::Dyn
         Some(c) => c,
         None => return img,
     };
-    if !img.color().has_alpha() && std::env::var_os(SCORE_MODE_ENV).is_none()
+    if !img.color().has_alpha() && !tuning_enabled()
         && paper::ambiguous(&corners, w as f32, h as f32)
     {
         if crop_debug() {
@@ -108,7 +110,7 @@ pub(crate) fn deskew(img: image::DynamicImage, focal: Option<u32>) -> image::Dyn
         }
         return img;
     }
-    warp(&img, &corners, focal).unwrap_or(img)
+    warp(&img, &corners, focal, reserve).unwrap_or(img)
 }
 
 struct Hypothesis {
@@ -175,6 +177,22 @@ impl Scratch {
     }
 }
 
+fn crop_setting(key: &str) -> Result<String, std::env::VarError> {
+    if cfg!(feature = "crop-tuning") || key == HYP_DBG_ENV {
+        std::env::var(key)
+    } else if key == SCORE_MODE_ENV && crop_debug() && std::env::var(key).as_deref() == Ok("region") {
+        Ok("region".to_owned())
+    } else {
+        Err(std::env::VarError::NotPresent)
+    }
+}
+
+fn tuning_enabled() -> bool {
+    crop_setting(SCORE_MODE_ENV).is_ok_and(|v| matches!(
+        v.trim().to_ascii_lowercase().as_str(), "legacy" | "0" | "region" | "new" | "1"
+    ))
+}
+
 fn crop_debug() -> bool {
     match std::env::var("SEAMAESTRO_CROP_DEBUG") {
         Ok(v) => !v.is_empty() && v != "0",
@@ -183,7 +201,7 @@ fn crop_debug() -> bool {
 }
 
 fn region_score_enabled() -> bool {
-    match std::env::var(SCORE_MODE_ENV) {
+    match crop_setting(SCORE_MODE_ENV) {
         Ok(v) => matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "region" | "new" | "1"
@@ -193,21 +211,21 @@ fn region_score_enabled() -> bool {
 }
 
 fn env_u8(key: &str, default: u8) -> u8 {
-    match std::env::var(key) {
+    match crop_setting(key) {
         Ok(v) => v.trim().parse::<u8>().unwrap_or(default),
         Err(_) => default,
     }
 }
 
 fn env_f32(key: &str, default: f32) -> f32 {
-    match std::env::var(key) {
-        Ok(v) => v.trim().parse::<f32>().unwrap_or(default),
+    match crop_setting(key) {
+        Ok(v) => v.trim().parse::<f32>().ok().filter(|n| n.is_finite()).unwrap_or(default),
         Err(_) => default,
     }
 }
 
 fn env_u32(key: &str, default: u32) -> u32 {
-    match std::env::var(key) {
+    match crop_setting(key) {
         Ok(v) => v.trim().parse::<u32>().unwrap_or(default),
         Err(_) => default,
     }
@@ -265,7 +283,7 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>)
     let dw = ((w as f32 * scale).round() as u32).max(2);
     let dh = ((h as f32 * scale).round() as u32).max(2);
 
-    let small = if !img.color().has_alpha() && std::env::var_os(SCORE_MODE_ENV).is_none() {
+    let small = if !img.color().has_alpha() && !tuning_enabled() {
         let proxy = img.resize_exact(dw, dh, image::imageops::FilterType::Triangle);
         let gray = proxy.to_luma8();
         let rgb = proxy.into_rgb8();
@@ -727,7 +745,7 @@ fn sheet_contrast_area_index(hyp: &[Hypothesis]) -> Option<usize> {
 }
 
 fn pick_mode_area_contrast() -> bool {
-    match std::env::var(PICK_MODE_ENV) {
+    match crop_setting(PICK_MODE_ENV) {
         Ok(v) => matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "areactr" | "area_contrast" | "ctr"
@@ -773,14 +791,14 @@ fn pick_index_mode(
 }
 
 fn edge_refine_enabled() -> bool {
-    match std::env::var(EDGE_REFINE_ENV) {
+    match crop_setting(EDGE_REFINE_ENV) {
         Ok(v) => !v.is_empty() && v != "0",
         Err(_) => false,
     }
 }
 
 fn region_edge_seed_legacy() -> bool {
-    match std::env::var(REGION_EDGE_SEED_SRC_ENV) {
+    match crop_setting(REGION_EDGE_SEED_SRC_ENV) {
         Ok(v) => {
             let v = v.trim().to_ascii_lowercase();
             v == "legacy" || v == "1"
@@ -3063,7 +3081,10 @@ fn warp_degeneracy(h: &[f32; 9], dw: f32, dh: f32) -> (f32, f32) {
 }
 
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4], focal: Option<u32>) -> Option<image::DynamicImage> {
+fn warp(
+    img: &image::DynamicImage, corners: &[(f32, f32); 4], focal: Option<u32>,
+    reserve: impl FnOnce(u64, u64) -> bool,
+) -> Option<image::DynamicImage> {
     let top = dist(corners[0], corners[1]);
     let bottom = dist(corners[2], corners[3]);
     let left = dist(corners[0], corners[3]);
@@ -3082,7 +3103,7 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4], focal: Option<u32>
     // Preserve the pixel budget. Unstable geometry leaves apparent side
     // lengths untouched. The file's raw focal length alone is not a scale.
     let mut dims = (dwf, dhf);
-    if !img.color().has_alpha() && std::env::var_os(SCORE_MODE_ENV).is_none() {
+    if !img.color().has_alpha() && !tuning_enabled() {
         let (w, h) = (img.width() as f32, img.height() as f32);
         if let Some(r) = paper::ratio(corners, w, h, focal, dwf / dhf) {
             let area = (dwf * dhf).min(w * h);
@@ -3131,17 +3152,18 @@ fn warp(img: &image::DynamicImage, corners: &[(f32, f32); 4], focal: Option<u32>
         return None;
     }
 
-    let budget = crate::decode::mem_budget();
     let channels = if img.color().has_alpha() { 4 } else { 3 };
-    let need = ((dw as u64) * (dh as u64) + (img.width() as u64) * (img.height() as u64)) * channels;
-    if !budget.try_acquire(need) {
+    let conversion = match img {
+        image::DynamicImage::ImageRgb8(_) | image::DynamicImage::ImageRgba8(_) => 0,
+        _ => u64::from(img.width()) * u64::from(img.height()) * channels,
+    };
+    let need = u64::from(dw) * u64::from(dh) * channels + conversion;
+    if !reserve(img.as_bytes().len() as u64, need) {
         if crop_debug() {
             eprintln!("  [crop] warp fallback reason=budget need={} MiB -> original", need / (1024 * 1024));
         }
         return None;
     }
-    let _permit = crate::decode::MemPermit { budget, need };
-
     if channels == 4 {
         let owned;
         let rgba = match img {
@@ -3708,6 +3730,22 @@ mod tests {
         let br = (96.0f32, 104.0f32);
         let bl = (12.0f32, 100.0f32);
         assert_eq!(order_corners(&[br, bl, tl, tr]), [tl, tr, br, bl]);
+    }
+
+    #[test]
+    fn quad_edges_and_exits_are_winding_independent() {
+        let mut q = [(0., 0.), (90., 0.), (90., 60.), (0., 60.)];
+        for _ in 0..2 {
+            let sign = quad_orientation(&q);
+            assert!(quad_contains(&q, sign, 0., 0.));
+            assert!(quad_contains(&q, sign, 90., 30.));
+            assert!(!quad_contains(&q, sign, 90.01, 30.));
+            assert_eq!(ray_quad_exit(&q, 40., 20., 1., 0.), 50.);
+            assert_eq!(ray_quad_exit(&q, 40., 20., 0., -1.), 20.);
+            assert_eq!(ray_quad_exit(&q, 40., 20., 0., 0.), -1.);
+            assert_eq!(point_seg_dist((93., 64.), (90., 0.), (90., 60.)), 5.);
+            q.reverse();
+        }
     }
 
     #[test]

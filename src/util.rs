@@ -4,7 +4,7 @@ pub(crate) fn fmt_num(v: f32) -> String {
     }
     let s = format!("{:.8}", v);
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() {
+    if s.is_empty() || s == "-0" {
         "0".to_string()
     } else {
         s.to_string()
@@ -17,7 +17,7 @@ pub(crate) fn fmt_num3(v: f64) -> String {
     }
     let s = format!("{:.3}", v);
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() {
+    if s.is_empty() || s == "-0" {
         "0".to_string()
     } else {
         s.to_string()
@@ -30,7 +30,7 @@ pub(crate) fn fmt_num6(v: f64) -> String {
     }
     let s = format!("{:.6}", v);
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() {
+    if s.is_empty() || s == "-0" {
         "0".to_string()
     } else {
         s.to_string()
@@ -54,6 +54,7 @@ pub(crate) fn deflate_zlib(data: &[u8], level: u32) -> Vec<u8> {
     enc.finish().unwrap()
 }
 
+#[cfg(test)]
 pub(crate) fn inflate_zlib(data: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();

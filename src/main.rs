@@ -68,6 +68,7 @@ extern "system" {
 
 #[cfg(target_os = "windows")]
 fn is_on_removable_drive(path: &Path) -> bool {
+    let path = normalize_path(path);
     let path_str = path.to_string_lossy();
     if path_str.len() < 3
         || path_str.as_bytes().get(1) != Some(&b':')
@@ -151,11 +152,15 @@ thread_local! {
 // Poll only at safe work boundaries. Never suspend an active native call
 // or wait indefinitely with an image, cache entry or session held.
 fn check_running_memory() -> Result<()> {
+    wait_for_memory(|| live_headroom() > 0)
+}
+
+fn wait_for_memory(mut ready: impl FnMut() -> bool) -> Result<()> {
     for _ in 0..30 {
-        if live_headroom() > 0 { return Ok(()); }
+        if ready() { return Ok(()); }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    anyhow::ensure!(live_headroom() > 0, "{}", msg().err_memory_pressure);
+    anyhow::ensure!(ready(), "{}", msg().err_memory_pressure);
     Ok(())
 }
 
@@ -457,64 +462,10 @@ fn should_use_cli(args: &[String]) -> bool {
 }
 
 fn cli_command() -> clap::Command {
-    let m = msg();
-    let title = if cfg!(feature = "bg") { m.banner_title_cut } else { m.banner_title };
-    let mut cmd = Cli::command();
-    cmd = cmd.about(format!(
-        "{}\n{}\n{} Version: {}\n🖂  seamaestro@proton.me\n⎇  https://github.com/SeaMaestro/SeaMaestroResize",
-        title, m.banner_tagline, m.banner_by, env!("CARGO_PKG_VERSION")
-    ));
     let lang = *LANG.read().unwrap();
-    let anim = animation::help(lang);
-    let mut examples = format!(
-        "{}\n\n  {}\n    gif / apng    {}\n    png / jpg / webp    {}\n    SeaMaestro_gif.exe   SeaMaestro_png.exe   SeaMaestro_animate_webp.exe\n    --animate --format webp --delay 500 --loop 0   =   animate_webp_delay500_loop0",
-        m.after_help, animation::label(lang), anim[4], anim[5],
-    );
-    if cfg!(feature = "bg") {
-        examples.push_str(&format!("\n    --cut    {}\n    {}", anim[6], m.cut_example));
-    } else {
-        examples.push_str(&format!("\n\n  {}", m.cut_hint));
-    }
-    cmd = cmd.after_help(examples);
-    cmd = cmd
-        .mut_arg("animate", |a| a.help(anim[0]).help_heading(m.h_resize))
-        .mut_arg("delay", |a| a.help(anim[1]).help_heading(m.h_resize))
-        .mut_arg("plays", |a| a.help(anim[2]).help_heading(m.h_resize))
-        .mut_arg("frames", |a| a.help(anim[3]).help_heading(m.h_resize))
-        .mut_arg("size", |a| a.help(m.size_help).help_heading(m.h_resize))
-        .mut_arg("max", |a| a.help(m.max_help).help_heading(m.h_resize))
-        .mut_arg("dpi", |a| a.help(m.dpi_help).help_heading(m.h_print))
-        .mut_arg("quality", |a| a.help(m.quality_help).help_heading(m.h_resize))
-        .mut_arg("format", |a| a.help(m.format_help).help_heading(m.h_resize))
-        .mut_arg("bw", |a| a.help(m.bw_help).help_heading(m.h_resize))
-        .mut_arg("lossless", |a| a.help(m.lossless_help).help_heading(m.h_resize))
-        .mut_arg("progressive", |a| a.help(m.progressive_help).help_heading(m.h_resize))
-        .mut_arg("sharpen", |a| a.help(m.sharpen_help).help_heading(m.h_resize))
-        .mut_arg("scan", |a| a.help(m.scan_help).help_heading(m.h_resize))
-        .mut_arg("crop", |a| a.help(m.crop_help).help_heading(m.h_resize))
-        .mut_arg("trim", |a| a.help(m.trim_help).help_heading(m.h_resize))
-        .mut_arg("no_pause", |a| a.help(m.no_pause_help).help_heading(m.h_misc))
-        .mut_arg("merge", |a| a.help(m.merge_help).help_heading(m.h_misc))
-        .mut_arg("output", |a| a.help(m.output_help).help_heading(m.h_misc))
-        .mut_arg("shanty", |a| a.help(m.shanty_help).help_heading(m.h_misc))
-        .mut_arg("keep_exif", |a| a.help(m.keep_exif_help).help_heading(m.h_misc))
-        .mut_arg("lang", |a| a.help_heading(m.h_misc))
-        .mut_arg("files", |a| a.help_heading(m.h_input))
-        .mut_arg("cut", |a| a.help(m.cut_help).help_heading(m.h_cut))
-        .mut_arg("ep", |a| a.help(m.ep_help).help_heading(m.h_cut))
-        .mut_arg("threads", |a| a.help(m.threads_help).help_heading(m.h_cut))
-        .mut_arg("de_fringe", |a| a.help(m.plain_help).help_heading(m.h_cut))
-        .mut_arg("soft", |a| a.help(m.soft_help).help_heading(m.h_cut))
-        .mut_arg("hard", |a| a.help(m.hard_help).help_heading(m.h_cut))
-        .mut_arg("nocut", |a| a.help(m.nocut_help).help_heading(m.h_cut))
-        .mut_arg("tile", |a| a.help(m.tile_help).help_heading(m.h_cut))
-        .mut_arg("no_refine", |a| a.help(m.no_refine_help).help_heading(m.h_cut))
-        .mut_arg("bg", |a| a.help(m.bg_help).help_heading(m.h_misc))
-        .mut_arg("preview", |a| a.help(m.preview_help).help_heading(m.h_misc))
-        .mut_arg("name", |a| a.help(m.name_help).help_heading(m.h_misc));
+    let cmd = Cli::command().override_help(help::manual(lang, cfg!(feature = "bg"), false));
     #[cfg(not(feature = "bg"))]
-    {
-        cmd = cmd
+    let cmd = cmd
             .mut_arg("cut", |a| a.hide(true))
             .mut_arg("ep", |a| a.hide(true))
             .mut_arg("threads", |a| a.hide(true))
@@ -523,8 +474,7 @@ fn cli_command() -> clap::Command {
             .mut_arg("hard", |a| a.hide(true))
             .mut_arg("nocut", |a| a.hide(true))
             .mut_arg("tile", |a| a.hide(true))
-        .mut_arg("no_refine", |a| a.hide(true));
-    }
+            .mut_arg("no_refine", |a| a.hide(true));
     cmd
 }
 
@@ -536,6 +486,12 @@ fn next_shanty() -> &'static str {
 }
 
 static HAD_ERRORS: AtomicBool = AtomicBool::new(false);
+static PARTIAL_OUTPUTS: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn note_partial_output(warning: String) {
+    HAD_ERRORS.store(true, Ordering::Relaxed);
+    PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).insert(warning);
+}
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -566,20 +522,7 @@ enum EpChoice {
 #[derive(Parser)]
 #[command(
     name = "SeaMaestro",
-    version,
-    after_help = "INPUT: JPEG JXL PNG APNG WebP AVIF ICO TIFF QOI BMP GIF SVG SVGZ HEIC HEIF HIF\nTGA PNM PBM PGM PPM PAM DDS HDR EXR FF\nRAW: CR2 CR3 CRW NEF NRW ARW SRF SR2 DNG RAF ORF PEF\nRW2 MRW MEF ERF KDC DCS DCR SRW IIQ 3FR MOS X3F ARI\n\
-    OUTPUT: webp jpeg avif png apng jxl ico tiff qoi bmp gif pdf\n\n  \
-    CLI EXAMPLES:\n    \
-    SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg\n    \
-    SeaMaestro.exe --max 17MB photos\\\n    \
-    SeaMaestro.exe --trim 20px --format png logo.png\n    \
-    SeaMaestro.exe --merge --scan scans\\\n    \
-    cmd.exe /d /c \"SeaMaestro.exe --format webp < photo.jpg > out.webp\"\n\n  \
-    EXE RENAME EXAMPLES (Windows):\n    \
-    SeaMaestro_q80_w800_webp.exe      → quality 80, 800px wide, WebP\n    \
-    SeaMaestro1920jpgq85.exe          → 1920px long edge, JPEG, quality 85\n    \
-    SeaMaestro_max17mb_merge.exe      → merged PDFs up to 17 MB total\n    \
-    SeaMaestro_trim5p_png.exe         → trim transparent margins (+5%), PNG"
+    version
 )]
 struct Cli {
     #[arg(long)]
@@ -599,13 +542,15 @@ struct Cli {
     dpi: u32,
     #[arg(long, default_value_t = 85, value_parser = clap::value_parser!(u8).range(1..=100), help_heading = "RESIZE")]
     quality: u8,
-    #[arg(long, value_enum, help_heading = "RESIZE")]
+    #[arg(long, value_enum, ignore_case = true, help_heading = "RESIZE")]
     format: Option<ImageFormat>,
     #[arg(long, help_heading = "RESIZE")]
     bw: bool,
     #[arg(long, help_heading = "RESIZE")]
     lossless: bool,
     #[arg(long, help_heading = "RESIZE")]
+    baseline: bool,
+    #[arg(long, hide = true)]
     progressive: bool,
     #[arg(long, help_heading = "RESIZE")]
     sharpen: bool,
@@ -678,6 +623,7 @@ pub(crate) struct Config {
     pub(crate) format: ImageFormat,
     grayscale: bool,
     pub(crate) lossless: bool,
+    pub(crate) baseline: bool,
     pub(crate) progressive: bool,
     sharpen: bool,
     scan: bool,
@@ -689,6 +635,7 @@ pub(crate) struct Config {
     shanty: bool,
     keep_exif: bool,
     merge: bool,
+    missing_pages: std::sync::Arc<HashMap<String, usize>>,
     output_is_dir: bool,
     pub(crate) cut: bool,
     #[cfg(feature = "bg")]
@@ -927,6 +874,7 @@ impl ImageFormat {
 
 // ── InputEntry ────────────────────────────────────────────────
 
+#[derive(Clone)]
 struct InputEntry {
     file: PathBuf,
     root: PathBuf,
@@ -956,6 +904,9 @@ fn main() -> std::process::ExitCode {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(cpus).build_global();
     match run() {
         Ok(config) => {
+            for warning in PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                eprintln!("  ⚠ {warning}");
+            }
             if !config.no_pause && std::io::stdin().is_terminal() {
                 pause();
             }
@@ -1066,6 +1017,7 @@ pub(crate) fn config_default() -> Config {
         format: ImageFormat::Jpeg,
         grayscale: false,
         lossless: false,
+        baseline: false,
         progressive: false,
         sharpen: false,
         scan: false,
@@ -1077,6 +1029,7 @@ pub(crate) fn config_default() -> Config {
         shanty: false,
         keep_exif: false,
         merge: false,
+        missing_pages: Default::default(),
         output_is_dir: false,
         cut: false,
         #[cfg(feature = "bg")]
@@ -1095,6 +1048,31 @@ pub(crate) fn config_default() -> Config {
         print_w_cm: None,
         print_h_cm: None,
     }
+}
+
+fn validate_cut_provider(config: &Config) -> Result<()> {
+    if config.motion.provider_named && (!config.cut || !cfg!(feature = "bg")) {
+        anyhow::bail!("{}", msg().err_ep_requires_cut);
+    }
+    Ok(())
+}
+
+fn validate_jpeg_mode(config: &Config) -> Result<()> {
+    if !config.baseline {
+        return Ok(());
+    }
+    let m = msg();
+    if config.progressive {
+        anyhow::bail!("{}", m.err_jpeg_mode.replacen("{}", "--progressive", 1));
+    }
+    if config.lossless {
+        anyhow::bail!("{}", m.err_jpeg_mode.replacen("{}", "--lossless", 1));
+    }
+    if !matches!(config.format, ImageFormat::Jpeg | ImageFormat::Pdf) {
+        let fmt = if config.motion.apng { "APNG".into() } else { config.format.extension().to_uppercase() };
+        anyhow::bail!("{}", m.err_baseline_format.replacen("{}", &fmt, 1));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_max_config(config: &Config) -> Result<()> {
@@ -1148,6 +1126,9 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
     }
     if vs("lossless") {
         config.lossless = cli.lossless;
+    }
+    if vs("baseline") {
+        config.baseline = cli.baseline;
     }
     if vs("progressive") {
         config.progressive = cli.progressive;
@@ -1214,6 +1195,7 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
         config.bg_color = cli.bg.clone();
     }
     if vs("ep") {
+        config.motion.provider_named = true;
         config.ep = match cli.ep {
             EpChoice::Cpu => 1,
             EpChoice::Dml => 2,
@@ -1226,7 +1208,8 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
     let format_set = vs("format");
     if format_set {
         config.motion.named = true;
-        config.motion.apng = matches.get_raw("format").and_then(|mut it| it.next()).is_some_and(|s| s == "apng");
+        config.motion.apng = matches.get_raw("format").and_then(|mut it| it.next())
+            .is_some_and(|s| s.eq_ignore_ascii_case("apng"));
         if let Some(f) = cli.format {
             config.format = f;
         }
@@ -1261,11 +1244,8 @@ fn run() -> Result<Config> {
     if use_cli {
         let matches = cli_command().get_matches_from(&args);
         let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-        if let Some(ref l) = cli.lang {
-            if let Some(l) = lang::Lang::from_code(l) {
-                set_lang(l);
-            }
-        }
+        let detected = cli.lang.as_deref().and_then(lang::Lang::from_code).unwrap_or(detected);
+        set_lang(detected);
         let mut config = match env::current_exe()
             .ok()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -1283,20 +1263,16 @@ fn run() -> Result<Config> {
         if !unknown.is_empty() {
             eprintln!("  {}", msg().note_unknown_tokens.replacen("{}", &unknown.join(", "), 1));
         }
-        if config.cut && !config.format.carries_alpha() && config.bg_color.is_none() {
-            config.bg_color = Some("white".to_string());
-            eprintln!("  {}", msg().note_drop_bg_white);
-        }
         if let Some(ref s) = cli.size {
             config.target_size = None;
             config.print_w_cm = None;
             config.print_h_cm = None;
             if s == "42" {
                 eprintln!("  {}", msg().the_answer);
-                config.target_size = Some(Size::Width(42));
+                config.target_size = Some(Size::LongEdge(42));
             } else if s == "666" {
                 eprintln!("  {}", msg().kraken);
-                config.target_size = Some(Size::Width(666));
+                config.target_size = Some(Size::LongEdge(666));
             } else if s == "0" {
                 config.target_size = None;
             } else if let Ok(w) = s.parse::<u32>() {
@@ -1307,10 +1283,18 @@ fn run() -> Result<Config> {
             }
         }
         resolve_print(&mut config)?;
+        validate_cut_provider(&config)?;
         animation::resolve_merge(&mut config)?;
+        if config.merge || config.motion.named || config.progressive || config.lossless {
+            validate_jpeg_mode(&config)?;
+        }
+        if config.cut && !config.format.carries_alpha() && config.bg_color.is_none() {
+            config.bg_color = Some("white".to_string());
+            eprintln!("  {}", msg().note_drop_bg_white);
+        }
         validate_max_config(&config)?;
 
-        let mut collected = collect_input_files(&cli.files);
+        let mut collected = collect_input_files(&cli.files, &mut config)?;
         if collected.error_count != 0 {
             HAD_ERRORS.store(true, Ordering::Relaxed);
         }
@@ -1353,11 +1337,15 @@ fn run() -> Result<Config> {
             animation::check_stdin(&config, data)?;
         }
         if collected.supplied_count > 0 {
-            if animation::dispatch(&mut collected, &config)? {
+            if animation::dispatch(&mut collected, &mut config)? {
                 return Ok(config);
             }
             resolve_invocation_output(&mut config, &collected)?;
+            if let Some(path) = config.explicit_output_file() {
+                validate_file_format(&config, path)?;
+            }
         }
+        validate_jpeg_mode(&config)?;
         if collected.entries.is_empty() && stdin_buf.is_none() {
             eprintln!("  {}", msg().no_input_files);
             eprintln!("  {}\n", msg().drop_hint);
@@ -1370,6 +1358,7 @@ fn run() -> Result<Config> {
         if stdin_buf.is_some() {
             if let Some(raw_out) = config.output.as_deref() {
                 validate_stdin_output_target(raw_out)?;
+                validate_file_format(&config, Path::new(raw_out))?;
             }
         }
         #[cfg(not(feature = "bg"))]
@@ -1433,9 +1422,10 @@ fn run() -> Result<Config> {
     let mut config = Config::from_exe_name()?;
     rename::apply_cut_format_default(&mut config);
     set_lang(config.lang);
+    validate_cut_provider(&config)?;
     animation::resolve_merge(&mut config)?;
     validate_max_config(&config)?;
-    let mut collected = collect_input_files(&args[1..]);
+    let mut collected = collect_input_files(&args[1..], &mut config)?;
     if collected.error_count != 0 {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -1443,9 +1433,10 @@ fn run() -> Result<Config> {
     if !unknown.is_empty() {
         eprintln!("  {}", msg().note_unknown_tokens.replacen("{}", &unknown.join(", "), 1));
     }
-    if !collected.entries.is_empty() && animation::dispatch(&mut collected, &config)? {
+    if !collected.entries.is_empty() && animation::dispatch(&mut collected, &mut config)? {
         return Ok(config);
     }
+    validate_jpeg_mode(&config)?;
     if config.cut && !config.format.carries_alpha() && config.bg_color.is_none() {
         config.bg_color = Some("white".to_string());
         eprintln!("  {}", msg().note_drop_bg_white);
@@ -1494,6 +1485,7 @@ struct CollectedInputs {
     supplied_count: usize,
     any_dir_supplied: bool,
     error_count: usize,
+    failed_files: Vec<InputEntry>,
 }
 
 impl CollectedInputs {
@@ -1637,6 +1629,25 @@ fn check_target_against_originals(
     Ok(())
 }
 
+// An explicitly named file must describe the bytes we are about to write.
+// Extensionless paths and custom extensions are still valid for scripts.
+fn validate_file_format(config: &Config, path: &Path) -> Result<()> {
+    if let Some(fmt) = path.extension().and_then(|s| s.to_str())
+        .and_then(|ext| ImageFormat::from_str(&ext.to_ascii_lowercase()))
+    {
+        if fmt != config.format {
+            if config.baseline && !matches!(fmt, ImageFormat::Jpeg | ImageFormat::Pdf) {
+                anyhow::bail!("{}", msg().err_baseline_format.replacen("{}", &fmt.extension().to_uppercase(), 1));
+            }
+            let ext = path.extension().unwrap_or_default().to_string_lossy();
+            anyhow::bail!("{} — {}", path.display(), fill_braces(msg().err_output_format, &[
+                ext.to_string(), ext.to_ascii_lowercase(), config.format.extension().into(),
+            ]));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_invocation_output(config: &mut Config, collected: &CollectedInputs) -> Result<()> {
     config.output_is_dir = false;
     let Some(raw) = config.output.as_deref() else {
@@ -1646,6 +1657,11 @@ fn resolve_invocation_output(config: &mut Config, collected: &CollectedInputs) -
     let dir_workflow = collected.directory_output();
     let probe = probe_output_destination(raw)?;
 
+    if config.merge && dir_workflow && !trailing_sep && matches!(probe, DestProbe::Absent)
+        && Path::new(raw).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    {
+        anyhow::bail!("{} · --merge --output <DIR> · {raw}", msg().label_merge);
+    }
     if dir_workflow || trailing_sep || matches!(probe, DestProbe::Dir) {
         match probe {
             DestProbe::Dir | DestProbe::Absent => {
@@ -1767,7 +1783,8 @@ fn collect_jwalk_entries<I>(
     }
 }
 
-fn collect_input_files(paths: &[String]) -> CollectedInputs {
+fn collect_input_files(paths: &[String], config: &mut Config) -> Result<CollectedInputs> {
+    let mut failed_files = Vec::new();
     let mut result = Vec::new();
     let mut any_dir_supplied = false;
     let mut error_count = 0;
@@ -1801,6 +1818,14 @@ fn collect_input_files(paths: &[String]) -> CollectedInputs {
             }
             Err(err) => {
                 error_count += 1;
+                if !has_trailing_dir_sep(raw)
+                    && path.extension().and_then(|s| s.to_str())
+                        .is_some_and(|ext| SUPPORTED_INPUT_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))) {
+                    let parent = path.parent().unwrap_or(Path::new("."));
+                    failed_files.push(InputEntry {
+                        file: path.to_owned(), root: parent.to_owned(), direct_file: true,
+                    });
+                }
                 eprintln!(
                     "  {} — {}",
                     msg().err_input_access.replacen("{}", raw, 1),
@@ -1809,12 +1834,21 @@ fn collect_input_files(paths: &[String]) -> CollectedInputs {
             }
         }
     }
-    CollectedInputs {
+    if config.merge && error_count > 0 {
+        anyhow::ensure!(failed_files.len() == error_count, "{}", msg().incomplete_pdf);
+        let mut missing = HashMap::new();
+        for entry in &failed_files {
+            *missing.entry(normalized_path_key(&entry.root)).or_insert(0usize) += 1;
+        }
+        config.missing_pages = missing.into();
+    }
+    Ok(CollectedInputs {
         entries: result,
         supplied_count: paths.len(),
         any_dir_supplied,
         error_count,
-    }
+        failed_files,
+    })
 }
 
 // ── group_by_root ─────────────────────────────────────────────
@@ -2200,6 +2234,7 @@ fn out_sub_suffix(config: &Config) -> &'static str {
     }
 }
 
+#[cfg(feature = "bg")]
 pub(crate) const CUT_MAX_FRINGE_SIDE: u32 = 4096;
 
 pub(crate) const CUT_MAX_WORKERS: usize = 2;
@@ -2212,10 +2247,10 @@ fn cut_workers_for_budget(budget: u64, per_frame: u64, cpus: usize) -> usize {
     by_ram.clamp(1, CUT_MAX_WORKERS).min(cpus.max(1))
 }
 
-fn probe_frame_need(path: &Path, config: &Config) -> Option<u64> {
+fn probe_frame_need(path: &Path, config: &Config, probe_bytes: u64) -> Option<u64> {
     use std::io::Read;
     let file = std::fs::File::open(fs_path(path)).ok()?;
-    let mut limited = Read::take(file, CUT_PROBE_BYTES);
+    let mut limited = Read::take(file, probe_bytes);
     let mut head = Vec::new();
     limited.read_to_end(&mut head).ok()?;
     let (w, h) = crate::decode::probe_dims(&head)?;
@@ -2228,7 +2263,7 @@ fn probe_frame_need(path: &Path, config: &Config) -> Option<u64> {
 fn batch_frame_need(entries: &[InputEntry], config: &Config) -> u64 {
     let mut worst = 0u64;
     for entry in entries.iter().take(CUT_PROBE_FILES) {
-        if let Some(need) = probe_frame_need(&entry.file, config) {
+        if let Some(need) = probe_frame_need(&entry.file, config, CUT_PROBE_BYTES) {
             worst = worst.max(need);
         }
     }
@@ -2243,7 +2278,20 @@ fn cut_workers(entries: &[InputEntry], config: &Config, cpus: usize) -> usize {
             }
         }
     }
-    cut_workers_for_budget(crate::decode::budget_total(), batch_frame_need(entries, config), cpus)
+    let budget = crate::decode::budget_total();
+    #[cfg(feature = "bg")]
+    let budget = budget.min(cut::frame_headroom(config.ep, live_headroom()));
+    let workers = cut_workers_for_budget(budget, batch_frame_need(entries, config), cpus);
+    #[cfg(feature = "bg")]
+    if config.profile {
+        eprintln!("  cut_file_workers={} frame_budget_mib={}", workers.min(entries.len()), budget >> 20);
+    }
+    workers
+}
+
+fn jxl_serial_batch(budget: u64, needs: impl Iterator<Item = Option<u64>>) -> bool {
+    let mut needs = needs.peekable();
+    needs.peek().is_some() && needs.all(|n| n.is_some_and(|n| n > budget / 2))
 }
 
 fn cut_stage_need(width: u32, height: u32, config: &Config) -> u64 {
@@ -2251,8 +2299,12 @@ fn cut_stage_need(width: u32, height: u32, config: &Config) -> u64 {
         return 0;
     }
     let pixels = width as u64 * height as u64;
-    let per_pixel = if config.de_fringe && width.max(height) <= CUT_MAX_FRINGE_SIDE { 64 } else { 16 };
-    pixels.saturating_mul(per_pixel)
+    let base = pixels.saturating_mul(16);
+    #[cfg(feature = "bg")]
+    if config.de_fringe {
+        return base.saturating_add(cut::fringe_need(width, height));
+    }
+    base
 }
 
 fn cut_stage_dims(decode: (u32, u32), target: (u32, u32), config: &Config) -> (u32, u32) {
@@ -2282,7 +2334,7 @@ fn should_flatten(config: &Config) -> bool {
         return true;
     }
     match config.bg_color.as_deref() {
-        Some(text) => !matches!(bgcolor::parse_color(text), Ok(None)),
+        Some(text) => matches!(bgcolor::parse_color(text), Ok(Some(_))),
         None => false,
     }
 }
@@ -2434,7 +2486,7 @@ fn cut_frame_config(config: &Config, pb: &Option<ProgressBar>, index: usize) -> 
 }
 
 fn voyage_summary(total: usize, elapsed: std::time::Duration, errors: usize,
-                  in_total: u64, out_total: u64, cut: bool) {
+                  in_total: u64, out_total: u64, _cut: bool) {
     let m = msg();
     eprintln!("\n  ═══════════════════════════════════════════════");
     eprintln!("  {}", m.voyage_complete.replacen("{}", &total.to_string(), 1).replacen("{}", &format_elapsed(elapsed), 1));
@@ -2444,19 +2496,14 @@ fn voyage_summary(total: usize, elapsed: std::time::Duration, errors: usize,
 
     let (diff_str, pct_total, arrow) = if in_total > out_total {
         let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "↑")
+        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "-")
     } else if out_total > in_total {
         let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "↓")
+        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "+")
     } else {
         (String::new(), 0.0, "=")
     };
 
-    let arrow = if cut {
-        if in_total > out_total { "-" } else { "+" }
-    } else {
-        arrow
-    };
     if in_total == out_total {
         eprintln!("  {}", m.cargo_line_nochange
             .replacen("{}", &human_size(in_total), 1)
@@ -2545,8 +2592,7 @@ fn process_all(entries: Vec<InputEntry>, config: &Config, mut input_errors: usiz
             let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
             set_avif_threads(total, cpus);
             captain_log(total);
-            let pb = make_progress_bar(total, config.cut);
-            process_files_with_max(&final_tasks, &output_bases, config, max_bytes, cpus, pb, start);
+            process_files_with_max(&final_tasks, &output_bases, config, max_bytes, cpus, input_errors, start);
             return;
         }
     }
@@ -2627,7 +2673,7 @@ where
 {
     let total = entries.len();
     let grouped = group_by_root(entries);
-    let single_file_mode = total == 1 && entries[0].direct_file;
+    let single_file_mode = total == 1 && entries[0].direct_file && !config.motion.batch;
     let multi_root = grouped.len() > 1;
     let relocate_anchor: Option<&Path> = config.output_dir();
 
@@ -2884,10 +2930,24 @@ fn process_files_with_shared(
     let total = entries.len();
     if total == 0 { captain_log(0); return; }
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let max_workers = if config.cut { cut_workers(entries, config, cpus) } else { cpus };
+    let max_workers = if config.cut {
+        cut_workers(entries, config, cpus)
+    } else if config.format == ImageFormat::Jxl && total > 1 && cpus > 1
+        && !config.merge && config.max_bytes.is_none()
+        && jxl_serial_batch(crate::decode::budget_total(), entries.iter().take(CUT_PROBE_FILES)
+            .map(|entry| probe_frame_need(&entry.file, config, 128 * 1024)))
+    {
+        1
+    } else {
+        cpus
+    };
+    if config.profile && config.format == ImageFormat::Jxl {
+        eprintln!("  jxl_file_workers={} codec_threads={}", max_workers.min(total),
+            encode::codec_threads_for(total, max_workers));
+    }
     set_avif_threads(total, max_workers);
 
-    if config.merge && total > 1 {
+    if config.merge && (total > 1 || !config.missing_pages.is_empty()) {
         process_merge_with_dirs(entries, config, shared_used_out_dirs);
         return;
     }
@@ -2909,14 +2969,33 @@ fn process_files_with_shared(
 
     captain_log(total);
     let m = msg();
-    let pb = make_progress_bar(total, config.cut);
-
     if let Some(max_bytes) = config.max_bytes {
-        process_files_with_max(&final_tasks, &[output_base], config, max_bytes, max_workers, pb, start);
+        process_files_with_max(&final_tasks, &[output_base], config, max_bytes, max_workers, input_errors, start);
         return;
     }
+    let pb = make_progress_bar(total, config.cut);
 
-    let progress = Arc::new(AtomicUsize::new(0));
+    let (failed, in_total, out_total) = run_planned_files(&final_tasks, config, max_workers, pb, 0);
+    let errors = input_errors + failed;
+    voyage_summary(total, start.elapsed(), errors, in_total, out_total, config.cut);
+    eprintln!("  {}", m.output_label.replacen("{}", &output_base.display().to_string(), 1));
+    finish_voyage(config.cut, errors == 0);
+    if errors > 0 {
+        HAD_ERRORS.store(true, Ordering::Relaxed);
+    }
+}
+
+// Mixed batches share this worker loop, but report a single combined result.
+fn run_planned_files(
+    final_tasks: &[(PathBuf, PathBuf)],
+    config: &Config,
+    max_workers: usize,
+    pb: Option<ProgressBar>,
+    completed: usize,
+) -> (usize, u64, u64) {
+    let m = msg();
+    let total = completed + final_tasks.len();
+    let progress = Arc::new(AtomicUsize::new(completed));
     let stat_in = Arc::new(AtomicU64::new(0));
     let stat_out = Arc::new(AtomicU64::new(0));
     let preview_avoid: Option<HashSet<String>> = config
@@ -2925,7 +3004,7 @@ fn process_files_with_shared(
         .filter(|s| !s.is_empty())
         .map(|_| {
             let mut set = HashSet::with_capacity(final_tasks.len() * 2);
-            for (input, out) in &final_tasks {
+            for (input, out) in final_tasks {
                 set.insert(normalized_path_key(input));
                 set.insert(normalized_path_key(out));
             }
@@ -2935,7 +3014,6 @@ fn process_files_with_shared(
     let task_idx = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let task_idx = &task_idx;
-    let final_tasks = &final_tasks;
     let preview_avoid = preview_avoid.as_ref();
     let progress = &progress;
     let stat_in = &stat_in;
@@ -3070,7 +3148,7 @@ fn process_files_with_shared(
 
     let in_total = stat_in.load(Ordering::Relaxed);
     let out_total = stat_out.load(Ordering::Relaxed);
-    let mut errors = input_errors;
+    let mut errors = 0;
 
     for (_, (input, result, _)) in &results {
         let fl = input.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -3082,12 +3160,7 @@ fn process_files_with_shared(
         }
     }
 
-    voyage_summary(total, start.elapsed(), errors, in_total, out_total, config.cut);
-    eprintln!("  {}", m.output_label.replacen("{}", &output_base.display().to_string(), 1));
-    finish_voyage(config.cut, errors == 0);
-    if errors > 0 {
-        HAD_ERRORS.store(true, Ordering::Relaxed);
-    }
+    (errors, in_total, out_total)
 }
 
 // ── --max engine ──────────────────────────────────────────────
@@ -4024,14 +4097,10 @@ fn recompute_max_entry_paths(entries: &mut [TaskOutcome], config: &Config) {
     }
 }
 
-fn is_better_reduction(cand: &CandidateSet, best: &CandidateSet, max_bytes: u64) -> bool {
-    let cand_fits = cand.out_total <= max_bytes;
-    let best_fits = best.out_total <= max_bytes;
-    match (cand_fits, best_fits) {
-        (true, false) => true,
-        (false, true) => false,
-        _ => cand.out_total < best.out_total,
-    }
+// Every refinement probes above the best known fitting setting.
+// A failed or oversized retry must never displace a complete fitting result.
+fn prefer_max_result(bytes: u64, best: u64, limit: u64, errors: usize) -> bool {
+    if best <= limit { errors == 0 && bytes <= limit } else { bytes < best }
 }
 
 fn run_max_engine(
@@ -4120,411 +4189,74 @@ fn run_max_engine(
         applied_cap: None,
         reencode_failed: HashSet::new(),
     };
-    let mut current = best.clone();
     let mut passes = 1usize;
-
-    // ── Stage 4: adaptive quality reduction + fast jump ────────
-    let mut fast_jump_to_floor: Option<u8> = None;
-
-    if ok_count_0 > 0 && best.out_total > max_bytes {
+    if ok_count_0 > 0 && out_total_0 > max_bytes {
         if let Some(floor) = max_size::quality_floor(config.format) {
-            let adj_bytes_0: u64 = current
-                .entries
-                .iter()
-                .filter_map(|o| match o {
-                    TaskOutcome::Ok(e) if e.can_adjust_quality && e.current_quality > floor => {
-                        Some(e.out_bytes)
-                    }
-                    _ => None,
-                })
-                .fold(0u64, u64::saturating_add);
-            let fixed_q_0 = current.out_total.saturating_sub(adj_bytes_0);
-            let q0 = config.quality;
-
-            match max_size::plan_initial_quality_step(q0, floor, adj_bytes_0, fixed_q_0, max_bytes) {
-                max_size::QualityPlan::Skip => {}
-                max_size::QualityPlan::FastJumpToResize { floor } => {
-                    fast_jump_to_floor = Some(floor);
+            let full = best.clone();
+            let adjustable = full.entries.iter().filter_map(|o| match o {
+                TaskOutcome::Ok(e) if e.can_adjust_quality && e.current_quality > floor => Some(e.out_bytes),
+                _ => None,
+            }).fold(0u64, u64::saturating_add);
+            max_size::search_quality(config.quality, floor, adjustable,
+                out_total_0.saturating_sub(adjustable), max_bytes, |quality| {
+                let plan: Vec<_> = full.entries.iter().enumerate().filter_map(|(idx, outcome)| {
+                    let TaskOutcome::Ok(e) = outcome else { return None };
+                    if !e.can_adjust_quality || e.current_quality <= quality { return None; }
+                    let mut cfg = config.clone();
+                    cfg.quality = quality;
+                    Some((idx, cfg, None))
+                }).collect();
+                if plan.is_empty() { return None; }
+                let mut candidate = reencode_subset(
+                    &full, passes, staging_dir, ext, &plan, max_workers, pb, stage4_cache.as_ref(),
+                );
+                passes += 1;
+                candidate.applied_quality = Some(quality);
+                let bytes = candidate.out_total;
+                if prefer_max_result(bytes, best.out_total, max_bytes, candidate.reencode_errors()) {
+                    best = candidate;
                 }
-                max_size::QualityPlan::TryQuality(q1) => {
-                    let plan1: Vec<(usize, Config, Option<u32>)> = current
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, o)| match o {
-                            TaskOutcome::Ok(e) if e.can_adjust_quality && e.current_quality > q1 => {
-                                let mut fc = config.clone();
-                                fc.quality = q1;
-                                Some((idx, fc, None))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-
-                    if !plan1.is_empty() {
-                        let mut cand1 = reencode_subset(
-                            &current,
-                            passes,
-                            staging_dir,
-                            ext,
-                            &plan1,
-                            max_workers,
-                            pb,
-                            stage4_cache.as_ref(),
-                        );
-                        passes += 1;
-                        cand1.applied_quality = Some(q1);
-                        if is_better_reduction(&cand1, &best, max_bytes) {
-                            best = cand1.clone();
-                        }
-                        current = cand1;
-                        max_size::prune_unused_staged_files(
-                            staging_dir,
-                            &collect_staged_keep_paths(&[&best, &current]),
-                        );
-
-                        if current.out_total <= max_bytes {
-                            // Midpoint bounce-back if a jump to floor significantly underfilled.
-                            if q1 == floor {
-                                if let Some(q_mid) = max_size::plan_midpoint_quality(
-                                    q0,
-                                    floor,
-                                    current.out_total,
-                                    max_bytes,
-                                ) {
-                                    let plan_mid: Vec<(usize, Config, Option<u32>)> = current
-                                        .entries
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(idx, o)| match o {
-                                            TaskOutcome::Ok(e)
-                                                if e.can_adjust_quality && e.current_quality != q_mid =>
-                                            {
-                                                let mut fc = config.clone();
-                                                fc.quality = q_mid;
-                                                Some((idx, fc, None))
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect();
-                                    if !plan_mid.is_empty() {
-                                        let mut cand_mid = reencode_subset(
-                                            &current,
-                                            passes,
-                                            staging_dir,
-                                            ext,
-                                            &plan_mid,
-                                            max_workers,
-                                            pb,
-                                            stage4_cache.as_ref(),
-                                        );
-                                        passes += 1;
-                                        cand_mid.applied_quality = Some(q_mid);
-                                        if cand_mid.out_total <= max_bytes {
-                                            best = cand_mid;
-                                        }
-                                        current = best.clone();
-                                        max_size::prune_unused_staged_files(
-                                            staging_dir,
-                                            &collect_staged_keep_paths(&[&best, &current]),
-                                        );
-                                    }
-                                }
-                            }
-                        } else if q1 > floor {
-                            // Attempt 2 in Stage 4 (at most 2 quality passes total).
-                            let adj_bytes_1: u64 = current
-                                .entries
-                                .iter()
-                                .filter_map(|o| match o {
-                                    TaskOutcome::Ok(e)
-                                        if e.can_adjust_quality && e.current_quality > floor =>
-                                    {
-                                        Some(e.out_bytes)
-                                    }
-                                    _ => None,
-                                })
-                                .fold(0u64, u64::saturating_add);
-                            let fixed_q_1 = current.out_total.saturating_sub(adj_bytes_1);
-                            match max_size::plan_second_quality_step(
-                                q0,
-                                adj_bytes_0,
-                                q1,
-                                adj_bytes_1,
-                                fixed_q_1,
-                                floor,
-                                max_bytes,
-                            ) {
-                                max_size::QualityPlan::Skip => {}
-                                max_size::QualityPlan::FastJumpToResize { floor } => {
-                                    fast_jump_to_floor = Some(floor);
-                                }
-                                max_size::QualityPlan::TryQuality(q2) => {
-                                    let plan2: Vec<(usize, Config, Option<u32>)> = current
-                                        .entries
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(idx, o)| match o {
-                                            TaskOutcome::Ok(e)
-                                                if e.can_adjust_quality && e.current_quality > q2 =>
-                                            {
-                                                let mut fc = config.clone();
-                                                fc.quality = q2;
-                                                Some((idx, fc, None))
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect();
-                                    if !plan2.is_empty() {
-                                        let mut cand2 = reencode_subset(
-                                            &current,
-                                            passes,
-                                            staging_dir,
-                                            ext,
-                                            &plan2,
-                                            max_workers,
-                                            pb,
-                                            stage4_cache.as_ref(),
-                                        );
-                                        passes += 1;
-                                        cand2.applied_quality = Some(q2);
-                                        if is_better_reduction(&cand2, &best, max_bytes) {
-                                            best = cand2.clone();
-                                        }
-                                        current = cand2;
-                                        max_size::prune_unused_staged_files(
-                                            staging_dir,
-                                            &collect_staged_keep_paths(&[&best, &current]),
-                                        );
-                                        if current.out_total > max_bytes && q2 > floor {
-                                            fast_jump_to_floor = Some(floor);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                max_size::prune_unused_staged_files(staging_dir, &collect_staged_keep_paths(&[&full, &best]));
+                Some(bytes)
+            });
         }
     }
-
-    // Drop Stage 4 decoded cache immediately before Stage 5 / finalization.
     let stage4_cache_hits = stage4_cache.as_ref().map_or(0, |c| c.hits());
     drop(stage4_cache);
 
-    // ── Stage 5: resolution capping (`cap_long_side`) ──────────
+    // Every cap starts from the same full-resolution candidate. Increasing
+    // the cap can restore a previously resized small file without encoding it.
     if ok_count_0 > 0 && best.out_total > max_bytes {
-        let size_items: Vec<max_size::SizeItem> = current
-            .entries
-            .iter()
-            .filter_map(|o| match o {
-                TaskOutcome::Ok(e) => {
-                    let q_factor = match fast_jump_to_floor {
-                        Some(fq) if e.can_adjust_quality && e.current_quality > fq => {
-                            max_size::estimate_quality_factor(config.format, e.current_quality, fq)
-                        }
-                        _ => 1.0,
-                    };
-                    Some(max_size::SizeItem {
-                        out_bytes: e.out_bytes,
-                        long_side: e.long_side(),
-                        can_resize: e.can_resize,
-                        quality_factor: q_factor,
-                    })
-                }
-                TaskOutcome::Err(_) => None,
-            })
-            .collect();
-
-        let cap1 = max_size::plan_cap_long_side(&size_items, max_bytes, max_size::CAP_SAFETY_MARGIN);
-        let mut any_resized_1 = false;
-        let plan_r1: Vec<(usize, Config, Option<u32>)> = current
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, o)| match o {
-                TaskOutcome::Ok(e) => {
-                    let needs_resize = cap1.is_some_and(|cap| e.can_resize && e.long_side() > cap);
-                    let needs_quality = fast_jump_to_floor
-                        .is_some_and(|fq| e.can_adjust_quality && e.current_quality > fq);
-                    if !needs_resize && !needs_quality {
-                        return None;
-                    }
-                    let mut fc = config.clone();
-                    if let Some(fq) = fast_jump_to_floor {
-                        if e.can_adjust_quality {
-                            fc.quality = fq.min(e.current_quality);
-                        }
-                    } else if e.can_adjust_quality {
-                        fc.quality = e.current_quality;
-                    }
-                    let applied_cap = if needs_resize {
-                        let cap = cap1.unwrap();
-                        fc.target_size = capped_target_size(config.target_size.as_ref(), cap);
-                        let base_long = pass0_long_sides.get(idx).copied().unwrap_or(0).max(e.long_side());
-                        fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap);
-                        any_resized_1 = true;
-                        Some(cap)
-                    } else {
-                        None
-                    };
-                    Some((idx, fc, applied_cap))
-                }
-                TaskOutcome::Err(_) => None,
-            })
-            .collect();
-
-        if !plan_r1.is_empty() {
-            let mut cand_r1 = reencode_subset(
-                &current,
-                passes,
-                staging_dir,
-                ext,
-                &plan_r1,
-                max_workers,
-                pb,
-                None,
+        let full = best.clone();
+        let items: Vec<_> = full.entries.iter().filter_map(|o| match o {
+            TaskOutcome::Ok(e) => Some(max_size::SizeItem {
+                out_bytes: e.out_bytes, long_side: e.long_side(), can_resize: e.can_resize,
+            }),
+            TaskOutcome::Err(_) => None,
+        }).collect();
+        max_size::search_caps(&items, max_bytes, |cap| {
+            let plan: Vec<_> = full.entries.iter().enumerate().filter_map(|(idx, outcome)| {
+                let TaskOutcome::Ok(e) = outcome else { return None };
+                if !e.can_resize || e.long_side() <= cap { return None; }
+                let mut cfg = config.clone();
+                if e.can_adjust_quality { cfg.quality = e.current_quality; }
+                cfg.target_size = capped_target_size(config.target_size.as_ref(), cap);
+                cfg.trim_pad_scale = stage5_trim_pad_scale(pass0_long_sides[idx].max(e.long_side()), cap);
+                Some((idx, cfg, Some(cap)))
+            }).collect();
+            if plan.is_empty() { return None; }
+            let mut candidate = reencode_subset(
+                &full, passes, staging_dir, ext, &plan, max_workers, pb, None,
             );
             passes += 1;
-            cand_r1.applied_quality = fast_jump_to_floor.or(current.applied_quality);
-            cand_r1.applied_cap = if any_resized_1 { cap1 } else { current.applied_cap };
-            if is_better_reduction(&cand_r1, &best, max_bytes) {
-                best = cand_r1.clone();
+            candidate.applied_cap = Some(cap);
+            let bytes = candidate.out_total;
+            if prefer_max_result(bytes, best.out_total, max_bytes, candidate.reencode_errors()) {
+                best = candidate;
             }
-            current = cand_r1;
-            max_size::prune_unused_staged_files(
-                staging_dir,
-                &collect_staged_keep_paths(&[&best, &current]),
-            );
-
-            let mut last_cap = if any_resized_1 { cap1 } else { None };
-
-            // Corrective pass if still over max_bytes and above MIN_LONG_SIDE.
-            if best.out_total > max_bytes {
-                if let Some(prev_cap) = cap1.filter(|&c| c > max_size::MIN_LONG_SIDE) {
-                    let size_items_2: Vec<max_size::SizeItem> = current
-                        .entries
-                        .iter()
-                        .filter_map(|o| match o {
-                            TaskOutcome::Ok(e) => Some(max_size::SizeItem {
-                                out_bytes: e.out_bytes,
-                                long_side: e.long_side(),
-                                can_resize: e.can_resize,
-                                quality_factor: 1.0,
-                            }),
-                            TaskOutcome::Err(_) => None,
-                        })
-                        .collect();
-
-                    if let Some(estimated_cap) = max_size::plan_cap_long_side(
-                        &size_items_2,
-                        max_bytes,
-                        max_size::CAP_CORRECTIVE_MARGIN,
-                    ) {
-                        let cap2 = max_size::resolve_corrective_cap(prev_cap, estimated_cap);
-                        let mut any_resized_2 = false;
-                        let plan_r2: Vec<(usize, Config, Option<u32>)> = current
-                            .entries
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, o)| match o {
-                                TaskOutcome::Ok(e) if e.can_resize && e.long_side() > cap2 => {
-                                    let mut fc = config.clone();
-                                    if e.can_adjust_quality {
-                                        fc.quality = e.current_quality;
-                                    }
-                                    fc.target_size =
-                                        capped_target_size(config.target_size.as_ref(), cap2);
-                                    let base_long = pass0_long_sides.get(idx).copied().unwrap_or(0).max(e.long_side());
-                                    fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap2);
-                                    any_resized_2 = true;
-                                    Some((idx, fc, Some(cap2)))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-
-                        if !plan_r2.is_empty() {
-                            let mut cand_r2 = reencode_subset(
-                                &current,
-                                passes,
-                                staging_dir,
-                                ext,
-                                &plan_r2,
-                                max_workers,
-                                pb,
-                                None,
-                            );
-                            passes += 1;
-                            cand_r2.applied_quality = current.applied_quality;
-                            cand_r2.applied_cap =
-                                if any_resized_2 { Some(cap2) } else { current.applied_cap };
-                            if any_resized_2 {
-                                last_cap = Some(cap2);
-                            }
-                            if is_better_reduction(&cand_r2, &best, max_bytes) {
-                                best = cand_r2.clone();
-                            }
-                            current = cand_r2;
-                            max_size::prune_unused_staged_files(
-                                staging_dir,
-                                &collect_staged_keep_paths(&[&best, &current]),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Never declare --max unreachable while resizable entries remain above MIN_LONG_SIDE
-            // (e.g. narrow 4000x1 panoramas whose byte size scales linearly rather than quadratically).
-            if best.out_total > max_bytes && last_cap.is_some_and(|c| c > max_size::MIN_LONG_SIDE) {
-                let floor_cap = max_size::MIN_LONG_SIDE;
-                let plan_floor: Vec<(usize, Config, Option<u32>)> = current
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, o)| match o {
-                        TaskOutcome::Ok(e) if e.can_resize && e.long_side() > floor_cap => {
-                            let mut fc = config.clone();
-                            if e.can_adjust_quality {
-                                fc.quality = e.current_quality;
-                            }
-                            fc.target_size =
-                                capped_target_size(config.target_size.as_ref(), floor_cap);
-                            let base_long = pass0_long_sides.get(idx).copied().unwrap_or(0).max(e.long_side());
-                            fc.trim_pad_scale = stage5_trim_pad_scale(base_long, floor_cap);
-                            Some((idx, fc, Some(floor_cap)))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                if !plan_floor.is_empty() {
-                    let mut cand_floor = reencode_subset(
-                        &current,
-                        passes,
-                        staging_dir,
-                        ext,
-                        &plan_floor,
-                        max_workers,
-                        pb,
-                        None,
-                    );
-                    passes += 1;
-                    cand_floor.applied_quality = current.applied_quality;
-                    cand_floor.applied_cap = Some(floor_cap);
-                    if is_better_reduction(&cand_floor, &best, max_bytes) {
-                        best = cand_floor;
-                    }
-                    current = best.clone();
-                    max_size::prune_unused_staged_files(
-                        staging_dir,
-                        &collect_staged_keep_paths(&[&best, &current]),
-                    );
-                }
-            }
-        }
+            max_size::prune_unused_staged_files(staging_dir, &collect_staged_keep_paths(&[&full, &best]));
+            Some(bytes)
+        });
     }
 
     max_size::prune_unused_staged_files(staging_dir, &collect_staged_keep_paths(&[&best]));
@@ -4564,6 +4296,12 @@ fn run_max_engine(
     }
 
     let limit_met = ok_count > 0 && out_total <= max_bytes;
+    let applied_quality = published_quality(best.applied_quality, final_entries.iter().filter_map(|item| {
+        match item {
+            TaskOutcome::Ok(e) if e.can_adjust_quality => Some(e.current_quality),
+            _ => None,
+        }
+    }));
     MaxEngineResult {
         entries: final_entries,
         ok_count,
@@ -4575,7 +4313,7 @@ fn run_max_engine(
         limit_met,
         passes,
         stage4_cache_hits,
-        applied_quality: best.applied_quality,
+        applied_quality,
         applied_cap: best.applied_cap,
     }
 }
@@ -4669,7 +4407,7 @@ fn write_final_preview(
             };
             let raw_ref = raw_opt.as_deref().unwrap();
             let jxl = JxlPrepared::prepare(raw_ref)
-                .ok_or_else(|| anyhow::anyhow!("{}", msg().err_decode))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", msg().err_decode.replacen("{}", "JPEG XL", 1)))?;
             let (img, _, _) = jxl.decode(false)?;
             drop(raw_opt);
             drop(decode_permit);
@@ -4681,6 +4419,23 @@ fn write_final_preview(
             img
         };
         write_preview_avoiding(&img, config, &stem, preview_avoid)
+    }
+}
+
+fn quality_span(mut values: impl Iterator<Item = u8>) -> Option<(u8, u8)> {
+    let q = values.next()?;
+    Some(values.fold((q, q), |(lo, hi), v| (lo.min(v), hi.max(v))))
+}
+
+fn published_quality(requested: Option<u8>, values: impl Iterator<Item = u8>) -> Option<u8> {
+    requested?;
+    let (lo, hi) = quality_span(values)?;
+    (lo == hi).then_some(lo)
+}
+
+fn show_mixed_quality(values: impl Iterator<Item = u8>) {
+    if let Some((lo, hi)) = quality_span(values).filter(|(lo, hi)| lo != hi) {
+        eprintln!("  {}", msg().max_detail_quality.replacen("{}", &format!("{lo}–{hi}"), 1));
     }
 }
 
@@ -4732,11 +4487,12 @@ fn process_files_with_max(
     config: &Config,
     max_bytes: u64,
     max_workers: usize,
-    pb: Option<ProgressBar>,
+    input_errors: usize,
     start: std::time::Instant,
 ) {
     let m = msg();
     let total = final_tasks.len();
+    let pb = make_progress_bar(total, config.cut);
 
     let staging_anchor = if let Some(ref out) = config.output {
         if config.output_is_dir {
@@ -4774,6 +4530,7 @@ fn process_files_with_max(
         max_workers,
         &pb,
     );
+    if config.profile { eprintln!("  max_passes={}", outcome.passes); }
 
     if let Some(pb) = pb {
         pb.finish_and_clear();
@@ -4799,7 +4556,7 @@ fn process_files_with_max(
     } else {
         None
     };
-    let mut errors = outcome.error_count;
+    let mut errors = outcome.error_count.saturating_add(input_errors);
 
     // Final per-file log (once) and optional --preview (once).
     for (idx, item) in outcome.entries.iter().enumerate() {
@@ -4929,7 +4686,7 @@ fn process_files_with_max(
             m.cargo_discharged
                 .replacen("{}", &human_size(in_total - out_total), 1),
             pct,
-            "↑",
+            "-",
         )
     } else if out_total > in_total {
         let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
@@ -4937,7 +4694,7 @@ fn process_files_with_max(
             m.cargo_took_on
                 .replacen("{}", &human_size(out_total - in_total), 1),
             pct,
-            "↓",
+            "+",
         )
     } else {
         (String::new(), 0.0, "=")
@@ -4963,6 +4720,10 @@ fn process_files_with_max(
     }
 
     if outcome.ok_count > 0 {
+        show_mixed_quality(outcome.entries.iter().filter_map(|item| match item {
+            TaskOutcome::Ok(e) if e.can_adjust_quality => Some(e.current_quality),
+            _ => None,
+        }));
         let max_actual_side = outcome
             .entries
             .iter()
@@ -5087,6 +4848,7 @@ fn is_jpeg_bytes(raw: &[u8]) -> bool {
 
 #[derive(Clone, Copy)]
 struct Preflight {
+    svg_percent: Option<f64>,
     target: (u32, u32),
     exact: bool,
     dct_n: Option<u32>,
@@ -5119,7 +4881,14 @@ fn preflight_with_orient(
     } else {
         None
     };
-    Preflight { target: (tw, th), exact, dct_n }
+    let svg_percent = match config.target_size {
+        Some(Size::Percent(p)) if is_svg && (config.crop || config.trim.is_some())
+            && native.0.max(native.1) > trim::MAX_CANVAS_DIM => {
+            Some(p * f64::from(native.0.max(native.1)) / f64::from(trim::MAX_CANVAS_DIM))
+        }
+        _ => None,
+    };
+    Preflight { target: (tw, th), exact, dct_n, svg_percent }
 }
 
 fn preflight(raw: &[u8], config: &Config, is_svg: bool, native: (u32, u32)) -> Preflight {
@@ -5130,7 +4899,7 @@ fn preflight(raw: &[u8], config: &Config, is_svg: bool, native: (u32, u32)) -> P
     } else {
         exif_orientation(raw)
     };
-    preflight_with_orient(is_jpeg_bytes(raw), config, is_svg, native, orient)
+    preflight_with_orient(can_scale_jpeg(raw), config, is_svg, native, orient)
 }
 
 fn downscale_depth(img: image::DynamicImage, config: &Config) -> image::DynamicImage {
@@ -5175,7 +4944,7 @@ fn smart_decode(
 ) -> Result<Decoded> {
     if let Some(n) = preflight.dct_n {
         let (img, icc) = crate::jpeg_dct::decode_scaled_jpeg(raw, n, 8)
-            .ok_or_else(|| anyhow::anyhow!("{}", msg().err_decode))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", msg().err_decode.replacen("{}", "JPEG", 1)))?;
         let exif = if config.keep_exif { crate::decode::extract_exif(raw) } else { None };
         return Ok(Decoded { img, icc, exif, permit: None });
     }
@@ -5257,6 +5026,20 @@ fn probe_resize_pixel_info(raw: &[u8], is_svg: bool, config: &Config) -> (u64, u
     (4, 4, true)
 }
 
+fn planned_sharpen_peak(w: u32, h: u32, channels: u64, config: &Config) -> u64 {
+    let alpha = matches!(channels, 2 | 4);
+    let keep_alpha = alpha && !should_flatten(config);
+    let channels = if config.grayscale {
+        1 + u64::from(keep_alpha)
+    } else if alpha && !keep_alpha {
+        3
+    } else {
+        channels
+    };
+    let scratch = if keep_alpha { 8 } else { 4 };
+    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(2 * channels + scratch)
+}
+
 fn cover_crop_box(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f64, f64, f64, f64) {
     let w0 = src_w.max(1) as f64;
     let h0 = src_h.max(1) as f64;
@@ -5309,7 +5092,14 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
         (1, 16)
     };
 
-    let decode_need = decode_raster.saturating_mul(in_mult).saturating_add(in_oh * 1024 * 1024);
+    let mut decode_need = decode_raster.saturating_mul(in_mult).saturating_add(in_oh * 1024 * 1024);
+    if (decode_w < orig_w || decode_h < orig_h) && is_jpeg_bytes(raw) {
+        if let Some((0xc2, sof)) = jpeg_frame_header(raw) {
+            let coefficients = u64::from(sof.width.next_multiple_of(32))
+                * u64::from(sof.height.next_multiple_of(32)) * 2 * sof.components as u64;
+            decode_need = decode_need.saturating_add(coefficients);
+        }
+    }
     let (raw_bpp, eff_bpp, may_have_alpha) = probe_resize_pixel_info(raw, is_svg, config);
     let downscale_need = if raw_bpp > eff_bpp {
         (base_dims.0 as u64)
@@ -5393,10 +5183,19 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
         (r_need, ew, eh)
     };
     let encode_need = encode_need_for(enc_w, enc_h, config.format);
+    let sharpen_reserve = if config.sharpen && config.format.preserves_16bit() && !config.cut {
+        crate::decode::high_depth_channels(raw).map_or(0, |channels| {
+            planned_sharpen_peak(enc_w, enc_h, channels, config)
+                .min(crate::decode::budget_total().saturating_sub(raw.len() as u64))
+        })
+    } else {
+        0
+    };
     decode_need
         .max(downscale_need)
         .max(stage_need)
         .max(encode_need)
+        .max(sharpen_reserve)
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
 
@@ -5470,6 +5269,7 @@ fn try_grow_permit_with_evict(
 }
 
 struct StageBudget<'a> {
+    input: Option<&'a Path>,
     permit: &'a mut MemPermit<'static>,
     held_already: u64,
     evictor: Option<&'a dyn MemEvictor>,
@@ -5527,8 +5327,25 @@ fn apply_stages(
                     next
                 }
             }
-            Stage::Sharpen => sharpen_par(img, 3),
-            Stage::Crop => crate::crop::deskew(img, camera.focal_35mm),
+            Stage::Sharpen => {
+                let weighted = weighted_sharpen(&img);
+                let scratch = sharpen_scratch(&img, weighted);
+                let available = live_headroom();
+                if scratch > available {
+                    return Err(mem_too_large_err(scratch, available));
+                }
+                stage_budget.ensure_peak((img.as_bytes().len() as u64).saturating_add(scratch))?;
+                sharpen_par(img, 3, weighted)
+            }
+            Stage::Crop => crate::crop::deskew(img, camera.focal_35mm, |resident, additional| {
+                let peak = resident.saturating_add(additional).saturating_add(stage_budget.held_already);
+                if additional <= live_headroom() && stage_budget.ensure_peak(peak).is_ok() {
+                    return true;
+                }
+                let path = stage_budget.input.unwrap_or(Path::new("-"));
+                note_partial_output(format!("{} — {}", path.display(), msg().crop_low_memory));
+                false
+            }),
             Stage::Scan => crate::scan::smart_scan(img),
         };
     }
@@ -5545,7 +5362,17 @@ fn ensure_dir(out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn can_scale_jpeg(raw: &[u8]) -> bool {
+    is_jpeg_bytes(raw) && jpeg_frame_header(raw).is_some_and(|(_, sof)| matches!(sof.components, 1 | 3))
+}
+
 fn jpeg_sof_info(raw: &[u8]) -> Option<(u32, u32, bool)> {
+    let (marker, sof) = jpeg_frame_header(raw)?;
+    (marker == 0xC0 && matches!(sof.components, 1 | 3))
+        .then_some((sof.width, sof.height, sof.components == 1))
+}
+
+fn jpeg_frame_header(raw: &[u8]) -> Option<(u8, crate::metadata::JpegSofHeader)> {
     if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
         return None;
     }
@@ -5563,7 +5390,7 @@ fn jpeg_sof_info(raw: &[u8]) -> Option<(u32, u32, bool)> {
         }
         let marker = raw[j];
         match marker {
-            0xC0 => {
+            0xC0..=0xC2 => {
                 if j + 3 > raw.len() {
                     return None;
                 }
@@ -5572,16 +5399,13 @@ fn jpeg_sof_info(raw: &[u8]) -> Option<(u32, u32, bool)> {
                     return None;
                 }
                 let sof = crate::metadata::parse_jpeg_sof_body(
-                    0xC0,
+                    marker,
                     &raw[j + 3..j + 1 + len],
                     None,
                 )?;
-                if sof.components != 1 && sof.components != 3 {
-                    return None;
-                }
-                return Some((sof.width, sof.height, sof.components == 1));
+                return Some((marker, sof));
             }
-            0x00 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE
+            0x00 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE
             | 0xCF | 0xD0..=0xD9 | 0xDA => return None,
             0x01 => i = j + 1,
             _ => {
@@ -5622,6 +5446,8 @@ fn passthrough_jpeg_pdf(raw: &[u8], config: &Config) -> Option<crate::pdf::PdfPa
     } else {
         strip_jpeg_metadata(raw)?
     };
+    let icc = crate::svg_pdf::jpeg_icc(&data)
+        .filter(|p| crate::pdf::raster_profile(p, gray).is_some());
     let mut page = crate::pdf::PdfPage::Raster {
         width,
         height,
@@ -5629,6 +5455,7 @@ fn passthrough_jpeg_pdf(raw: &[u8], config: &Config) -> Option<crate::pdf::PdfPa
         page_h: height as f64,
         gray,
         dct: true,
+        icc,
         data,
     };
     page.apply_print_page(config);
@@ -5745,6 +5572,12 @@ fn post_decode_stage_need(
     encode_need
         .max(downscale_need)
         .max(stage_need)
+        .max(if config.sharpen && config.format.preserves_16bit() && !config.cut
+            && matches!((eff_bpp, eff_alpha), (2 | 6, false) | (4 | 8, true)) {
+            planned_sharpen_peak(enc_w, enc_h, eff_bpp / 2, config)
+        } else {
+            0
+        })
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
 
@@ -5790,6 +5623,13 @@ fn finish_pipeline_stages(
     decode_secs: std::time::Duration,
     stage_budget: &mut StageBudget<'_>,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
+    let adjusted;
+    let config = if let Some(percent) = preflight.svg_percent {
+        adjusted = Config { target_size: Some(Size::Percent(percent)), ..config.clone() };
+        &adjusted
+    } else {
+        config
+    };
     let mut upscale = None;
     let mut already_oriented = false;
     check_running_memory()?;
@@ -5871,7 +5711,14 @@ fn finish_pipeline_stages(
             Some(text) => bgcolor::parse_color(text)?.unwrap_or(bgcolor::WHITE),
             None => bgcolor::WHITE,
         };
-        decoded.img = bgcolor::flatten_to_color(&decoded.img, rgb);
+        if config.format.preserves_16bit() {
+            decoded.img = downscale_depth(decoded.img, config);
+            let pixels = u64::from(decoded.img.width()) * u64::from(decoded.img.height());
+            stage_budget.ensure_peak((decoded.img.as_bytes().len() as u64).saturating_add(pixels.saturating_mul(6)))?;
+            decoded.img = bgcolor::flatten_high_depth(&decoded.img, rgb);
+        } else {
+            decoded.img = bgcolor::flatten_to_color(&decoded.img, rgb);
+        }
     }
     let stages = build_stages(config);
     #[cfg(feature = "bg")]
@@ -5940,7 +5787,7 @@ fn run_pipeline(
     let is_svg = svg.is_some();
     let mut pf = preflight(raw, config, is_svg, native);
     let decode_dims = match pf.dct_n {
-        Some(n) => ((native.0 * n / 8).max(1), (native.1 * n / 8).max(1)),
+        Some(n) => jpeg_dct::scaled_dims(native, n),
         None => native,
     };
     let cut_dims = cut_stage_dims(decode_dims, pf.target, config);
@@ -5985,7 +5832,7 @@ fn run_pipeline(
         actual
     };
     if !dims_known {
-        pf = preflight_with_orient(is_jpeg_bytes(raw), config, is_svg, actual, raw_orient);
+        pf = preflight_with_orient(can_scale_jpeg(raw), config, is_svg, actual, raw_orient);
         let stage_need =
             post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
         let post_full = stage_need.saturating_add(raw.len() as u64);
@@ -5999,7 +5846,7 @@ fn run_pipeline(
         permit.need = need;
     } else {
         if !is_svg && pf.dct_n.is_none() && actual != native {
-            pf = preflight_with_orient(is_jpeg_bytes(raw), config, false, actual, raw_orient);
+            pf = preflight_with_orient(can_scale_jpeg(raw), config, false, actual, raw_orient);
         }
         let stage_need =
             post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
@@ -6013,6 +5860,7 @@ fn run_pipeline(
     }
 
     let mut stage_budget = StageBudget {
+        input: path,
         permit: &mut permit,
         held_already: held.map_or(0, |p| p.need),
         evictor: None,
@@ -6056,7 +5904,7 @@ fn run_pipeline_owned_with_evict(
     let is_svg = svg.is_some();
     let mut pf = preflight(&raw, config, is_svg, native);
     let decode_dims = match pf.dct_n {
-        Some(n) => ((native.0 * n / 8).max(1), (native.1 * n / 8).max(1)),
+        Some(n) => jpeg_dct::scaled_dims(native, n),
         None => native,
     };
     let cut_dims = cut_stage_dims(decode_dims, pf.target, config);
@@ -6113,7 +5961,7 @@ fn run_pipeline_owned_with_evict(
                     dims_known = false;
                 } else {
                     let r_decode_dims = match pf.dct_n {
-                        Some(n) => ((r_native.0 * n / 8).max(1), (r_native.1 * n / 8).max(1)),
+                        Some(n) => jpeg_dct::scaled_dims(r_native, n),
                         None => r_native,
                     };
                     let r_cut_dims = cut_stage_dims(r_decode_dims, pf.target, config);
@@ -6157,7 +6005,7 @@ fn run_pipeline_owned_with_evict(
         let is_svg_now = svg.is_some();
         let orient = !is_svg_now && !is_heif(raw_ref) && !is_avif(raw_ref);
         let camera = if orient { capture(raw_ref) } else { Capture::default() };
-        let was_jpeg = is_jpeg_bytes(raw_ref);
+        let was_jpeg = can_scale_jpeg(raw_ref);
         (decoded, orient, camera, was_jpeg, is_svg_now)
     };
     let decode_secs = t_decode.elapsed();
@@ -6204,6 +6052,7 @@ fn run_pipeline_owned_with_evict(
     }
 
     let mut stage_budget = StageBudget {
+        input: Some(path),
         permit: &mut permit,
         held_already: 0,
         evictor,
@@ -6760,7 +6609,7 @@ fn clamp_dims_proportional(w: f64, h: f64, max_dim: u32) -> (u32, u32) {
 
 fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
     let ((tw, th), exact) = svg_target_dims(native, config.target_size.as_ref());
-    if config.trim.is_none() {
+    if config.trim.is_none() && !(config.crop && matches!(config.target_size, Some(Size::Percent(_)))) {
         return ((tw, th), exact);
     }
     let (nw, nh) = (native.0.max(1), native.1.max(1));
@@ -6813,48 +6662,105 @@ fn resize_dynamic(
     }
 }
 
-fn sharpen_par(mut img: image::DynamicImage, threshold: i32) -> image::DynamicImage {
-    let done = if let Some(g) = img.as_mut_luma8() {
-        let (w, h) = (g.width() as usize, g.height() as usize);
-        unsharp_plane(g.as_mut(), w, h, 1, threshold);
-        true
-    } else if let Some(la) = img.as_mut_luma_alpha8() {
-        let (w, h) = (la.width() as usize, la.height() as usize);
-        unsharp_plane(la.as_mut(), w, h, 2, threshold);
-        true
-    } else if let Some(rgb) = img.as_mut_rgb8() {
-        let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-        unsharp_plane(rgb.as_mut(), w, h, 3, threshold);
-        true
-    } else if let Some(rgba) = img.as_mut_rgba8() {
-        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-        unsharp_plane(rgba.as_mut(), w, h, 4, threshold);
-        true
-    } else {
-        false
-    };
-    if done {
-        img
-    } else {
-        img.unsharpen(1.0, threshold)
+fn sharpen_alpha<T>(buf: &mut [T], w: usize, h: usize, channels: usize, threshold: i32, max: u32)
+where T: Copy + Into<f32> + TryFrom<u32> + Send + Sync {
+    let taps = [0.054488f32, 0.244201, 0.402620, 0.244201, 0.054488];
+    let alpha = channels - 1;
+    let stride = w * channels;
+    let mut tmp = vec![[0.0f32; 2]; w * h];
+    let limit = threshold as f32 * (max / 255) as f32;
+    for c in 0..alpha {
+        tmp.par_chunks_mut(w).enumerate().for_each(|(y,row)| {
+            let src = &buf[y*stride..(y+1)*stride];
+            for (x,pair) in row.iter_mut().enumerate() {
+                let (mut value, mut weight) = (0.0f32, 0.0f32);
+                for (i,t) in taps.iter().enumerate() {
+                    let pos = (x+i).saturating_sub(2).min(w-1) * channels;
+                    let a = src[pos+alpha].into() * t;
+                    value += src[pos+c].into() * a;
+                    weight += a;
+                }
+                *pair = [value, weight];
+            }
+        });
+        buf.par_chunks_mut(stride).enumerate().for_each(|(y,row)| {
+            for (x,pixel) in row.chunks_exact_mut(channels).enumerate() {
+                if pixel[alpha].into() == 0.0 { continue; }
+                let (mut value, mut weight) = (0.0f32, 0.0f32);
+                for (i,t) in taps.iter().enumerate() {
+                    let [v,a] = tmp[(y+i).saturating_sub(2).min(h-1)*w+x];
+                    value += v*t;
+                    weight += a*t;
+                }
+                let orig = pixel[c].into();
+                let diff = orig - value / weight;
+                if diff.abs() >= limit {
+                    let sharpened = (orig+diff).clamp(0.0,max as f32).round() as u32;
+                    if let Ok(v) = T::try_from(sharpened) { pixel[c] = v; }
+                }
+            }
+        });
     }
 }
 
-fn unsharp_plane(buf: &mut [u8], w: usize, h: usize, ch: usize, threshold: i32) {
+fn weighted_sharpen(img: &image::DynamicImage) -> bool {
+    use image::DynamicImage::*;
+    match img {
+        ImageRgba8(p) => p.pixels().any(|v| v[3] != u8::MAX),
+        ImageLumaA8(p) => p.pixels().any(|v| v[1] != u8::MAX),
+        ImageRgba16(p) => p.pixels().any(|v| v[3] != u16::MAX),
+        ImageLumaA16(p) => p.pixels().any(|v| v[1] != u16::MAX),
+        _ => false,
+    }
+}
+
+fn sharpen_scratch(img: &image::DynamicImage, weighted: bool) -> u64 {
+    u64::from(img.width()) * u64::from(img.height()) * if weighted { 8 } else { 4 }
+}
+
+fn sharpen_par(mut img: image::DynamicImage, threshold: i32, weighted: bool) -> image::DynamicImage {
+    use image::DynamicImage::*;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 { return img; }
+    let byte = |v: f32| v as u8;
+    let word = |v: f32| v as u16;
+    match &mut img {
+        ImageRgba8(p) if weighted => sharpen_alpha(p.as_mut(), w, h, 4, threshold, 255),
+        ImageLumaA8(p) if weighted => sharpen_alpha(p.as_mut(), w, h, 2, threshold, 255),
+        ImageRgba16(p) if weighted => sharpen_alpha(p.as_mut(), w, h, 4, threshold, 65535),
+        ImageLumaA16(p) if weighted => sharpen_alpha(p.as_mut(), w, h, 2, threshold, 65535),
+        ImageLuma8(p) => unsharp_plane(p.as_mut(), w, h, 1, threshold, 255, byte),
+        ImageLumaA8(p) => unsharp_plane(p.as_mut(), w, h, 2, threshold, 255, byte),
+        ImageRgb8(p) => unsharp_plane(p.as_mut(), w, h, 3, threshold, 255, byte),
+        ImageRgba8(p) => unsharp_plane(p.as_mut(), w, h, 4, threshold, 255, byte),
+        ImageLuma16(p) => unsharp_plane(p.as_mut(), w, h, 1, threshold, 65535, word),
+        ImageLumaA16(p) => unsharp_plane(p.as_mut(), w, h, 2, threshold, 65535, word),
+        ImageRgb16(p) => unsharp_plane(p.as_mut(), w, h, 3, threshold, 65535, word),
+        ImageRgba16(p) => unsharp_plane(p.as_mut(), w, h, 4, threshold, 65535, word),
+        _ => return img.unsharpen(1.0, threshold),
+    }
+    img
+}
+
+fn unsharp_plane<T: Copy + Into<f32> + Send + Sync>(
+    buf: &mut [T], w: usize, h: usize, ch: usize, threshold: i32,
+    max: u32, cast: impl Fn(f32) -> T + Sync,
+) {
+    let limit = threshold as f32 * (max / 255) as f32;
     let taps = [0.054488f32, 0.244201, 0.402620, 0.244201, 0.054488];
     let r = 2isize;
     let stride = w * ch;
     let mut tmp = vec![0f32; w * h];
     let ncolor = if ch == 2 || ch == 4 { ch - 1 } else { ch };
     for c in 0..ncolor {
-        let src_plane: &[u8] = buf;
+        let src_plane: &[T] = buf;
         tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             let src = &src_plane[y * stride..(y + 1) * stride];
             for (x, item) in row.iter_mut().enumerate().take(w) {
                 let mut acc = 0f32;
                 for (k, t) in taps.iter().enumerate() {
                     let xx = (x as isize + k as isize - r).clamp(0, (w - 1) as isize) as usize;
-                    acc += src[xx * ch + c] as f32 * t;
+                    acc += src[xx * ch + c].into() * t;
                 }
                 *item = acc;
             }
@@ -6866,10 +6772,10 @@ fn unsharp_plane(buf: &mut [u8], w: usize, h: usize, ch: usize, threshold: i32) 
                     let yy = (y as isize + k as isize - r).clamp(0, (h - 1) as isize) as usize;
                     acc += tmp[yy * w + x] * t;
                 }
-                let o = row[x * ch + c] as f32;
+                let o = row[x * ch + c].into();
                 let diff = o - acc;
-                let amt = if diff.abs() >= threshold as f32 { diff } else { 0.0 };
-                row[x * ch + c] = (o + amt).clamp(0.0, 255.0).round() as u8;
+                let amt = if diff.abs() >= limit { diff } else { 0.0 };
+                row[x * ch + c] = cast((o + amt).clamp(0.0, max as f32).round());
             }
         });
     }
@@ -7145,7 +7051,10 @@ fn banner_with(config: &Config, extra: &[(&str, String)]) {
     let fmt_str = match config.format {
         ImageFormat::Png if config.motion.apng => "APNG".to_string(),
         ImageFormat::WebP if config.lossless => m.fmt_webp_lossless.to_string(),
-        ImageFormat::Jpeg if config.progressive => m.fmt_jpeg_progressive.to_string(),
+        ImageFormat::Jpeg if config.baseline => "JPEG · Baseline".to_string(),
+        ImageFormat::Jpeg => "JPEG · Progressive".to_string(),
+        ImageFormat::Pdf if config.baseline => "PDF · JPEG Baseline".to_string(),
+        ImageFormat::Pdf if !config.lossless => "PDF · JPEG Progressive".to_string(),
         f => f.extension().to_uppercase(),
     };
     let title = if config.cut { m.banner_title_cut } else { m.banner_title };
@@ -7168,9 +7077,6 @@ fn banner_with(config: &Config, extra: &[(&str, String)]) {
     }
     if is_lossless_mode(config) {
         pairs.push((m.label_lossless, m.on.to_string()));
-    }
-    if config.progressive && config.format == ImageFormat::Jpeg {
-        pairs.push((m.label_progressive, m.on.to_string()));
     }
     if config.grayscale {
         pairs.push((m.label_grayscale, m.on.to_string()));
@@ -7519,11 +7425,9 @@ fn merge_path_plans(
     common_base: &Path,
     out_dir: &Path,
 ) -> Vec<(usize, PathBuf, String)> {
-    let root_name = common_base
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+    let root_name = common_base.file_name().map(|s| s.to_string_lossy().into_owned())
+        .or_else(|| std::env::current_dir().ok()?.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "SeaMaestro".to_owned());
 
     let rels: Vec<(usize, Vec<String>, bool)> = groups
         .iter()
@@ -7628,19 +7532,71 @@ pub(crate) fn effective_threads(threads: usize) -> usize {
     threads.min(cap)
 }
 
-fn merge_chunk_workers(slice_len: usize, config: &Config) -> usize {
-    if config.cut {
-        1
-    } else {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let max_w = match effective_threads(config.threads) {
-            0 => cpus.min(64),
-            t => t,
-        };
-        max_w.min(slice_len).max(1)
+#[cfg(windows)]
+fn process_cpu_mask() -> Option<usize> {
+    process_cpu_masks().map(|(allowed, _)| allowed)
+}
+
+#[cfg(windows)]
+fn process_cpu_masks() -> Option<(usize, usize)> {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessAffinityMask(process: *mut std::ffi::c_void, allowed: *mut usize, system: *mut usize) -> i32;
     }
+    let (mut allowed, mut system) = (0, 0);
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) };
+    let mask = allowed & system;
+    (ok != 0 && mask != 0).then_some((mask, system))
+}
+
+#[cfg(windows)]
+fn merge_physical_cores(allowed: usize) -> Option<usize> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ProcessorInfo {
+        mask: usize,
+        relationship: i32,
+        details: [u64; 2],
+    }
+    extern "system" {
+        fn GetLogicalProcessorInformation(buffer: *mut ProcessorInfo, length: *mut u32) -> i32;
+    }
+    let mut records = vec![ProcessorInfo::default(); 512];
+    let mut bytes = std::mem::size_of_val(records.as_slice()) as u32;
+    let stride = std::mem::size_of::<ProcessorInfo>();
+    if unsafe { GetLogicalProcessorInformation(records.as_mut_ptr(), &mut bytes) } == 0
+        || !(bytes as usize).is_multiple_of(stride)
+    {
+        return None;
+    }
+    let cores = records.get(..bytes as usize / stride)?.iter()
+        .filter(|r| r.relationship == 0 && r.mask & allowed != 0).count();
+    (cores > 0).then_some(cores)
+}
+
+fn merge_auto_workers(logical: usize, physical: Option<usize>) -> usize {
+    logical.min(physical.unwrap_or(logical)).clamp(1, 64)
+}
+
+fn merge_chunk_workers(slice_len: usize, config: &Config) -> usize {
+    let limit = if config.cut {
+        1
+    } else if config.threads != 0 {
+        effective_threads(config.threads)
+    } else {
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        #[cfg(windows)]
+        let (cpus, physical) = {
+            let mask = process_cpu_mask().unwrap_or(usize::MAX);
+            (cpus.min(mask.count_ones() as usize), merge_physical_cores(mask))
+        };
+        #[cfg(not(windows))]
+        let physical = None;
+        merge_auto_workers(cpus, physical)
+    };
+    let workers = limit.min(slice_len).max(1);
+    if config.profile { eprintln!("  merge_workers={workers}"); }
+    workers
 }
 
 struct PlannedMergeGroup<'a> {
@@ -7663,6 +7619,33 @@ struct ActiveMergeSink {
     guard: Option<TempFileGuard>,
     written: usize,
     failed: bool,
+}
+
+fn expected_pages(config: &Config, first: &Path, collected: usize) -> usize {
+    if config.missing_pages.is_empty() { return collected; }
+    let dir = first.parent().unwrap_or(Path::new("."));
+    collected + config.missing_pages.get(&normalized_path_key(dir)).copied().unwrap_or(0)
+}
+
+fn merge_output_path(path: &Path, written: usize, total: usize) -> PathBuf {
+    if written == total {
+        return path.to_owned();
+    }
+    let suffix = format!("_INCOMPLETE_{written}-of-{total}.pdf");
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut remaining = 230usize.saturating_sub(suffix.len());
+    let prefix: String = stem.chars().take_while(|c| {
+        if c.len_utf16() > remaining { return false; }
+        remaining -= c.len_utf16();
+        true
+    }).collect();
+    path.with_file_name(format!("{prefix}{suffix}"))
+}
+
+fn report_partial_pdf(path: &Path, written: usize, total: usize) {
+    if written < total {
+        note_partial_output(format!("{} — {} {written}/{total}", path.display(), msg().incomplete_pdf));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7807,14 +7790,7 @@ fn merge_groups_to_pdfs(
             let opened: Result<(TempFileGuard, crate::pdf::PdfSink<std::io::BufWriter<fs::File>>)> =
                 match create_exclusive_temp_near(&out_file) {
                     Ok((guard, file)) => match crate::pdf::PdfSink::from_file(file) {
-                        Ok(mut sink) => match sink.write_catalog() {
-                            Ok(()) => Ok((guard, sink)),
-                            Err(e) => {
-                                drop(sink);
-                                drop(guard);
-                                Err(e)
-                            }
-                        },
+                        Ok(sink) => Ok((guard, sink)),
                         Err(e) => {
                             drop(guard);
                             Err(e)
@@ -7886,9 +7862,13 @@ fn merge_groups_to_pdfs(
                                 Ok(size) => {
                                     drop(sink);
                                     if let Some(mut guard) = act.guard.take() {
-                                        match publish_temp_no_replace(guard.path(), &act.out_file, 0) {
-                                            Ok(_) => {
+                                        let pages = &planned_groups[item.group_idx].ordered;
+                                        let expected = expected_pages(config, &pages[0].file, pages.len());
+                                        let dest = merge_output_path(&act.out_file, act.written, expected);
+                                        match publish_temp_no_replace(guard.path(), &dest, 0) {
+                                            Ok(published) => {
                                                 guard.disarm();
+                                                report_partial_pdf(&published, act.written, expected);
                                                 stat_out.fetch_add(size, Ordering::Relaxed);
                                             }
                                             Err(e) => {
@@ -8119,10 +8099,10 @@ fn process_merge_with_dirs(
 
     let (diff_str, pct_total, arrow) = if in_total > out_total {
         let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "↑")
+        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "-")
     } else if out_total > in_total {
         let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "↓")
+        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "+")
     } else {
         (String::new(), 0.0, "=")
     };
@@ -8203,10 +8183,8 @@ fn process_one_to_pdf_path_with_cache(
         file_permit,
         evictor,
     )?;
-    let page = crate::pdf::make_page(&decoded.img, config)?;
+    let page = crate::pdf::make_page(&decoded.img, config, decoded.icc.as_deref())?;
     if let Some((cache, key)) = cache_insert {
-        // PDF merge pages do not embed ICC or EXIF, so release those before caching.
-        decoded.icc = None;
         decoded.exif = None;
         cache.try_insert_decoded(key, decoded);
     } else {
@@ -8243,7 +8221,7 @@ fn encode_pdf_page_from_cache(
         drop(encode_permit);
         return Ok(None);
     };
-    let page = crate::pdf::make_page(&borrow.decoded().img, file_cfg)?;
+    let page = crate::pdf::make_page(&borrow.decoded().img, file_cfg, borrow.decoded().icc.as_deref())?;
     drop(borrow);
     drop(encode_permit);
     Ok(Some((page, prev_upscale)))
@@ -8282,6 +8260,7 @@ struct StagedPdfPage {
     dct: bool,
     stream_offset: Option<u64>,
     stream_len: Option<usize>,
+    icc_stream: Option<(u64, usize)>,
     prev_pdf_path: PathBuf,
     current_quality: u8,
     can_adjust_quality: bool,
@@ -8292,6 +8271,24 @@ struct StagedPdfPage {
 }
 
 impl StagedPdfPage {
+    fn read_raster(
+        &self, cache: &mut HashMap<PathBuf, fs::File>, offset: u64, len: usize,
+    ) -> Result<crate::pdf::PdfPage> {
+        let icc = self.icc_stream.map(|(pos, size)| {
+            read_pdf_stream(cache, &self.prev_pdf_path, pos, size)
+        }).transpose()?;
+        Ok(crate::pdf::PdfPage::Raster {
+            width: self.width,
+            height: self.height,
+            page_w: self.page_w,
+            page_h: self.page_h,
+            gray: self.gray,
+            dct: self.dct,
+            icc,
+            data: read_pdf_stream(cache, &self.prev_pdf_path, offset, len)?,
+        })
+    }
+
     fn long_side(&self) -> u32 {
         self.width.max(self.height)
     }
@@ -8470,6 +8467,7 @@ fn page_meta_from_written(
             gray,
             dct,
             data,
+            ..
         } => StagedPdfPage {
             input_path: input_path.to_path_buf(),
             in_bytes,
@@ -8482,6 +8480,7 @@ fn page_meta_from_written(
             dct: *dct,
             stream_offset: wp.raster_stream.map(|(o, _)| o),
             stream_len: wp.raster_stream.map(|(_, l)| l),
+            icc_stream: wp.icc_stream,
             prev_pdf_path: pdf_path.to_path_buf(),
             current_quality: config.quality,
             can_adjust_quality: max_size::quality_adjustment_allowed(config, false),
@@ -8502,6 +8501,7 @@ fn page_meta_from_written(
             dct: false,
             stream_offset: None,
             stream_len: None,
+            icc_stream: None,
             prev_pdf_path: pdf_path.to_path_buf(),
             current_quality: config.quality,
             can_adjust_quality: false,
@@ -8643,17 +8643,7 @@ fn build_staged_merge_groups(
             let staged_pdf = staged_merge_pdf_path(staging_dir, 0, item.group_idx);
             let staged_fs = fs_path(&staged_pdf);
             let opened = match crate::pdf::PdfSink::create_exclusive(&staged_fs) {
-                Ok(mut sink) => {
-                    let guard = TempFileGuard::new(staged_fs);
-                    match sink.write_catalog() {
-                        Ok(()) => Ok((sink, guard)),
-                        Err(e) => {
-                            drop(sink);
-                            drop(guard);
-                            Err(format!("{:#}", e))
-                        }
-                    }
-                }
+                Ok(sink) => Ok((sink, TempFileGuard::new(staged_fs))),
                 Err(e) => Err(format!("{:#}", e)),
             };
             active = Some(match opened {
@@ -8939,17 +8929,7 @@ fn rebuild_merge_candidate(
             let new_pdf = staged_merge_pdf_path(staging_dir, pass_id, item.group_idx);
             let new_fs = fs_path(&new_pdf);
             let opened = match crate::pdf::PdfSink::create_exclusive(&new_fs) {
-                Ok(mut sink) => {
-                    let guard = TempFileGuard::new(new_fs);
-                    match sink.write_catalog() {
-                        Ok(()) => Ok((sink, guard)),
-                        Err(e) => {
-                            drop(sink);
-                            drop(guard);
-                            Err(e)
-                        }
-                    }
-                }
+                Ok(sink) => Ok((sink, TempFileGuard::new(new_fs))),
                 Err(e) => Err(e),
             };
             let local_failed_pages: HashSet<(usize, usize)> = reencode_failed_pages
@@ -9035,23 +9015,15 @@ fn rebuild_merge_candidate(
                                         } else {
                                             eprintln!("{}", warn);
                                         }
-                                        match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
-                                            Ok(data) => {
-                                                let page = crate::pdf::PdfPage::Raster {
-                                                    width: prev_p.width,
-                                                    height: prev_p.height,
-                                                    page_w: prev_p.page_w,
-                                                    page_h: prev_p.page_h,
-                                                    gray: prev_p.gray,
-                                                    dct: prev_p.dct,
-                                                    data,
-                                                };
+                                        match prev_p.read_raster(&mut file_cache, off, len) {
+                                            Ok(page) => {
                                                 match act.sink.as_mut().unwrap().write_page(&page, act.written) {
                                                     Ok(wp) => {
                                                         let mut kept = prev_p.clone();
                                                         kept.prev_pdf_path = act.new_pdf.clone();
                                                         kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
                                                         kept.stream_len = wp.raster_stream.map(|(_, l)| l);
+                                                        kept.icc_stream = wp.icc_stream;
                                                         act.new_pages.push(MergePageOutcome::Ok(kept));
                                                         act.written += 1;
                                                         act.reused_pages += 1;
@@ -9087,23 +9059,15 @@ fn rebuild_merge_candidate(
                         } else {
                             // Unchanged raster page: reuse compressed stream directly from prev_pdf_path.
                             if let (Some(off), Some(len)) = (prev_p.stream_offset, prev_p.stream_len) {
-                                match read_pdf_stream(&mut file_cache, &prev_p.prev_pdf_path, off, len) {
-                                    Ok(data) => {
-                                        let page = crate::pdf::PdfPage::Raster {
-                                            width: prev_p.width,
-                                            height: prev_p.height,
-                                            page_w: prev_p.page_w,
-                                            page_h: prev_p.page_h,
-                                            gray: prev_p.gray,
-                                            dct: prev_p.dct,
-                                            data,
-                                        };
+                                match prev_p.read_raster(&mut file_cache, off, len) {
+                                    Ok(page) => {
                                         match act.sink.as_mut().unwrap().write_page(&page, act.written) {
                                             Ok(wp) => {
                                                 let mut kept = prev_p.clone();
                                                 kept.prev_pdf_path = act.new_pdf.clone();
                                                 kept.stream_offset = wp.raster_stream.map(|(o, _)| o);
                                                 kept.stream_len = wp.raster_stream.map(|(_, l)| l);
+                                                kept.icc_stream = wp.icc_stream;
                                                 act.new_pages.push(MergePageOutcome::Ok(kept));
                                                 act.written += 1;
                                                 act.reused_pages += 1;
@@ -9327,20 +9291,6 @@ fn rebuild_merge_candidate(
     )
 }
 
-fn is_better_merge_reduction(
-    cand: &MergeCandidateSet,
-    best: &MergeCandidateSet,
-    max_bytes: u64,
-) -> bool {
-    let cand_fits = cand.out_total <= max_bytes;
-    let best_fits = best.out_total <= max_bytes;
-    match (cand_fits, best_fits) {
-        (true, false) => true,
-        (false, true) => false,
-        _ => cand.out_total < best.out_total,
-    }
-}
-
 fn merge_adjustable_bytes(set: &MergeCandidateSet, floor: u8) -> u64 {
     set.groups
         .iter()
@@ -9354,7 +9304,7 @@ fn merge_adjustable_bytes(set: &MergeCandidateSet, floor: u8) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-fn merge_size_items(set: &MergeCandidateSet, fast_jump_to_floor: Option<u8>) -> Vec<max_size::SizeItem> {
+fn merge_size_items(set: &MergeCandidateSet) -> Vec<max_size::SizeItem> {
     let mut items = Vec::new();
     for g in &set.groups {
         if g.staged_pdf_path.is_none() {
@@ -9364,17 +9314,10 @@ fn merge_size_items(set: &MergeCandidateSet, fast_jump_to_floor: Option<u8>) -> 
         for o in &g.pages {
             if let MergePageOutcome::Ok(p) = o {
                 pages_sum = pages_sum.saturating_add(p.out_bytes);
-                let q_factor = match fast_jump_to_floor {
-                    Some(fq) if p.can_adjust_quality && p.current_quality > fq => {
-                        max_size::estimate_quality_factor(ImageFormat::Pdf, p.current_quality, fq)
-                    }
-                    _ => 1.0,
-                };
                 items.push(max_size::SizeItem {
                     out_bytes: p.out_bytes,
                     long_side: p.long_side(),
                     can_resize: p.can_resize,
-                    quality_factor: q_factor,
                 });
             }
         }
@@ -9384,7 +9327,6 @@ fn merge_size_items(set: &MergeCandidateSet, fast_jump_to_floor: Option<u8>) -> 
                 out_bytes: pdf_overhead,
                 long_side: 0,
                 can_resize: false,
-                quality_factor: 1.0,
             });
         }
     }
@@ -9408,16 +9350,15 @@ fn collect_merge_keep_paths(sets: &[&MergeCandidateSet]) -> Vec<PathBuf> {
     keep
 }
 
+fn page_qualities(group: &StagedPdfGroup) -> impl Iterator<Item = u8> + '_ {
+    group.pages.iter().filter_map(|o| match o {
+        MergePageOutcome::Ok(p) if p.can_adjust_quality => Some(p.current_quality),
+        _ => None,
+    })
+}
+
 fn effective_merge_group_suffix(group: &StagedPdfGroup, config: &Config) -> String {
-    let group_q = group
-        .pages
-        .iter()
-        .filter_map(|o| match o {
-            MergePageOutcome::Ok(p) if p.can_adjust_quality => Some(p.current_quality),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(config.quality);
+    let (group_q, high) = quality_span(page_qualities(group)).unwrap_or((config.quality, config.quality));
     let group_cap = group
         .pages
         .iter()
@@ -9430,7 +9371,10 @@ fn effective_merge_group_suffix(group: &StagedPdfGroup, config: &Config) -> Stri
         Some(cap) => capped_target_size(config.target_size.as_ref(), cap),
         None => config.target_size.clone(),
     };
-    build_suffix_with(config, eff_size.as_ref(), group_q)
+    let suffix = build_suffix_with(config, eff_size.as_ref(), group_q);
+    if high == group_q { suffix } else {
+        suffix.replacen(&format!("_q{group_q}"), &format!("_q{group_q}-{high}"), 1)
+    }
 }
 
 fn recompute_max_merge_group_paths(groups: &mut [StagedPdfGroup], config: &Config) {
@@ -9518,418 +9462,74 @@ fn run_max_merge_engine(
         reencode_failed_pages: HashSet::new(),
         reencode_failed_groups: HashSet::new(),
     };
-    let mut current = best.clone();
     let mut passes = 1usize;
     let mut total_reused_pdfs = 0usize;
     let mut total_reused_pages = 0usize;
-
-    // ── Stage 4: adaptive quality reduction + fast jump ────────
-    let mut fast_jump_to_floor: Option<u8> = None;
-
-    if ok_pdfs_0 > 0 && best.out_total > max_bytes {
+    if ok_pdfs_0 > 0 && out_total_0 > max_bytes {
         if let Some(floor) = max_size::quality_floor(ImageFormat::Pdf) {
-            let adj_bytes_0 = merge_adjustable_bytes(&current, floor);
-            let fixed_q_0 = current.out_total.saturating_sub(adj_bytes_0);
-            let q0 = config.quality;
-
-            match max_size::plan_initial_quality_step(q0, floor, adj_bytes_0, fixed_q_0, max_bytes) {
-                max_size::QualityPlan::Skip => {}
-                max_size::QualityPlan::FastJumpToResize { floor } => {
-                    fast_jump_to_floor = Some(floor);
+            let full = best.clone();
+            let adjustable = merge_adjustable_bytes(&full, floor);
+            max_size::search_quality(config.quality, floor, adjustable,
+                out_total_0.saturating_sub(adjustable), max_bytes, |quality| {
+                let plans: Vec<Vec<MergePagePlan>> = full.groups.iter().map(|g| {
+                    g.pages.iter().map(|o| {
+                        let MergePageOutcome::Ok(p) = o else { return None };
+                        if !p.can_adjust_quality || p.current_quality <= quality { return None; }
+                        let mut cfg = config.clone();
+                        cfg.quality = quality;
+                        Some((cfg, None))
+                    }).collect()
+                }).collect();
+                if !plans.iter().flatten().any(Option::is_some) { return None; }
+                let (mut candidate, pdfs, pages) = rebuild_merge_candidate(
+                    &full, passes, staging_dir, config, &plans, pb, stage4_cache.as_ref(),
+                );
+                passes += 1;
+                total_reused_pdfs += pdfs;
+                total_reused_pages += pages;
+                candidate.applied_quality = Some(quality);
+                let bytes = candidate.out_total;
+                if prefer_max_result(bytes, best.out_total, max_bytes, candidate.reencode_errors()) {
+                    best = candidate;
                 }
-                max_size::QualityPlan::TryQuality(q1) => {
-                    let plans1: Vec<Vec<MergePagePlan>> = current
-                        .groups
-                        .iter()
-                        .map(|g| {
-                            g.pages
-                                .iter()
-                                .map(|o| match o {
-                                    MergePageOutcome::Ok(p)
-                                        if p.can_adjust_quality && p.current_quality > q1 =>
-                                    {
-                                        let mut fc = config.clone();
-                                        fc.quality = q1;
-                                        Some((fc, None))
-                                    }
-                                    _ => None,
-                                })
-                                .collect()
-                        })
-                        .collect();
-
-                    if plans1.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
-                        let (mut cand1, rp_pdf, rp_pages) = rebuild_merge_candidate(
-                            &current,
-                            passes,
-                            staging_dir,
-                            config,
-                            &plans1,
-                            pb,
-                            stage4_cache.as_ref(),
-                        );
-                        passes += 1;
-                        total_reused_pdfs += rp_pdf;
-                        total_reused_pages += rp_pages;
-                        cand1.applied_quality = Some(q1);
-                        if is_better_merge_reduction(&cand1, &best, max_bytes) {
-                            best = cand1.clone();
-                        }
-                        current = cand1;
-                        max_size::prune_unused_staged_files(
-                            staging_dir,
-                            &collect_merge_keep_paths(&[&best, &current]),
-                        );
-
-                        if current.out_total <= max_bytes {
-                            if q1 == floor {
-                                if let Some(q_mid) = max_size::plan_midpoint_quality(
-                                    q0,
-                                    floor,
-                                    current.out_total,
-                                    max_bytes,
-                                ) {
-                                    let plans_mid: Vec<Vec<MergePagePlan>> = current
-                                        .groups
-                                        .iter()
-                                        .map(|g| {
-                                            g.pages
-                                                .iter()
-                                                .map(|o| match o {
-                                                    MergePageOutcome::Ok(p)
-                                                        if p.can_adjust_quality
-                                                            && p.current_quality != q_mid =>
-                                                    {
-                                                        let mut fc = config.clone();
-                                                        fc.quality = q_mid;
-                                                        Some((fc, None))
-                                                    }
-                                                    _ => None,
-                                                })
-                                                .collect()
-                                        })
-                                        .collect();
-                                    if plans_mid.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
-                                        let (mut cand_mid, rp_pdf, rp_pages) = rebuild_merge_candidate(
-                                            &current,
-                                            passes,
-                                            staging_dir,
-                                            config,
-                                            &plans_mid,
-                                            pb,
-                                            stage4_cache.as_ref(),
-                                        );
-                                        passes += 1;
-                                        total_reused_pdfs += rp_pdf;
-                                        total_reused_pages += rp_pages;
-                                        cand_mid.applied_quality = Some(q_mid);
-                                        if cand_mid.out_total <= max_bytes {
-                                            best = cand_mid;
-                                        }
-                                        current = best.clone();
-                                        max_size::prune_unused_staged_files(
-                                            staging_dir,
-                                            &collect_merge_keep_paths(&[&best, &current]),
-                                        );
-                                    }
-                                }
-                            }
-                        } else if q1 > floor {
-                            let adj_bytes_1 = merge_adjustable_bytes(&current, floor);
-                            let fixed_q_1 = current.out_total.saturating_sub(adj_bytes_1);
-                            match max_size::plan_second_quality_step(
-                                q0,
-                                adj_bytes_0,
-                                q1,
-                                adj_bytes_1,
-                                fixed_q_1,
-                                floor,
-                                max_bytes,
-                            ) {
-                                max_size::QualityPlan::Skip => {}
-                                max_size::QualityPlan::FastJumpToResize { floor } => {
-                                    fast_jump_to_floor = Some(floor);
-                                }
-                                max_size::QualityPlan::TryQuality(q2) => {
-                                    let plans2: Vec<Vec<MergePagePlan>> = current
-                                        .groups
-                                        .iter()
-                                        .map(|g| {
-                                            g.pages
-                                                .iter()
-                                                .map(|o| match o {
-                                                    MergePageOutcome::Ok(p)
-                                                        if p.can_adjust_quality
-                                                            && p.current_quality > q2 =>
-                                                    {
-                                                        let mut fc = config.clone();
-                                                        fc.quality = q2;
-                                                        Some((fc, None))
-                                                    }
-                                                    _ => None,
-                                                })
-                                                .collect()
-                                        })
-                                        .collect();
-                                    if plans2.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
-                                        let (mut cand2, rp_pdf, rp_pages) = rebuild_merge_candidate(
-                                            &current,
-                                            passes,
-                                            staging_dir,
-                                            config,
-                                            &plans2,
-                                            pb,
-                                            stage4_cache.as_ref(),
-                                        );
-                                        passes += 1;
-                                        total_reused_pdfs += rp_pdf;
-                                        total_reused_pages += rp_pages;
-                                        cand2.applied_quality = Some(q2);
-                                        if is_better_merge_reduction(&cand2, &best, max_bytes) {
-                                            best = cand2.clone();
-                                        }
-                                        current = cand2;
-                                        max_size::prune_unused_staged_files(
-                                            staging_dir,
-                                            &collect_merge_keep_paths(&[&best, &current]),
-                                        );
-                                        if current.out_total > max_bytes && q2 > floor {
-                                            fast_jump_to_floor = Some(floor);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                max_size::prune_unused_staged_files(staging_dir, &collect_merge_keep_paths(&[&full, &best]));
+                Some(bytes)
+            });
         }
     }
-
-    // Drop Stage 4 decoded cache immediately before Stage 5 / finalization.
     let stage4_cache_hits = stage4_cache.as_ref().map_or(0, |c| c.hits());
     drop(stage4_cache);
 
-    // ── Stage 5: resolution capping (`cap_long_side`) ──────────
     if ok_pdfs_0 > 0 && best.out_total > max_bytes {
-        let size_items = merge_size_items(&current, fast_jump_to_floor);
-        let cap1 = max_size::plan_cap_long_side(&size_items, max_bytes, max_size::CAP_SAFETY_MARGIN);
-
-        let mut any_resized_1 = false;
-        let plans_r1: Vec<Vec<MergePagePlan>> = current
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(gi, g)| {
-                g.pages
-                    .iter()
-                    .enumerate()
-                    .map(|(pi, o)| match o {
-                        MergePageOutcome::Ok(p) => {
-                            let needs_resize =
-                                cap1.is_some_and(|cap| p.can_resize && p.long_side() > cap);
-                            let needs_quality = fast_jump_to_floor
-                                .is_some_and(|fq| p.can_adjust_quality && p.current_quality > fq);
-                            if !needs_resize && !needs_quality {
-                                return None;
-                            }
-                            let mut fc = config.clone();
-                            if let Some(fq) = fast_jump_to_floor {
-                                if p.can_adjust_quality {
-                                    fc.quality = fq.min(p.current_quality);
-                                }
-                            } else if p.can_adjust_quality {
-                                fc.quality = p.current_quality;
-                            }
-                            let applied_cap = if needs_resize {
-                                let cap = cap1.unwrap();
-                                fc.target_size =
-                                    capped_target_size(config.target_size.as_ref(), cap);
-                                let base_long = pass0_long_sides
-                                    .get(gi)
-                                    .and_then(|gp| gp.get(pi))
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .max(p.long_side());
-                                fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap);
-                                any_resized_1 = true;
-                                Some(cap)
-                            } else {
-                                None
-                            };
-                            Some((fc, applied_cap))
-                        }
-                        MergePageOutcome::Err(_) => None,
-                    })
-                    .collect()
-            })
-            .collect();
-
-        if plans_r1.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
-            let (mut cand_r1, rp_pdf, rp_pages) = rebuild_merge_candidate(
-                &current,
-                passes,
-                staging_dir,
-                config,
-                &plans_r1,
-                pb,
-                None,
+        let full = best.clone();
+        let items = merge_size_items(&full);
+        max_size::search_caps(&items, max_bytes, |cap| {
+            let plans: Vec<Vec<MergePagePlan>> = full.groups.iter().enumerate().map(|(gi, g)| {
+                g.pages.iter().enumerate().map(|(pi, o)| {
+                    let MergePageOutcome::Ok(p) = o else { return None };
+                    if !p.can_resize || p.long_side() <= cap { return None; }
+                    let mut cfg = config.clone();
+                    if p.can_adjust_quality { cfg.quality = p.current_quality; }
+                    cfg.target_size = capped_target_size(config.target_size.as_ref(), cap);
+                    cfg.trim_pad_scale = stage5_trim_pad_scale(pass0_long_sides[gi][pi].max(p.long_side()), cap);
+                    Some((cfg, Some(cap)))
+                }).collect()
+            }).collect();
+            if !plans.iter().flatten().any(Option::is_some) { return None; }
+            let (mut candidate, pdfs, pages) = rebuild_merge_candidate(
+                &full, passes, staging_dir, config, &plans, pb, None,
             );
             passes += 1;
-            total_reused_pdfs += rp_pdf;
-            total_reused_pages += rp_pages;
-            cand_r1.applied_quality = fast_jump_to_floor.or(current.applied_quality);
-            cand_r1.applied_cap = if any_resized_1 { cap1 } else { current.applied_cap };
-            if is_better_merge_reduction(&cand_r1, &best, max_bytes) {
-                best = cand_r1.clone();
+            total_reused_pdfs += pdfs;
+            total_reused_pages += pages;
+            candidate.applied_cap = Some(cap);
+            let bytes = candidate.out_total;
+            if prefer_max_result(bytes, best.out_total, max_bytes, candidate.reencode_errors()) {
+                best = candidate;
             }
-            current = cand_r1;
-            max_size::prune_unused_staged_files(
-                staging_dir,
-                &collect_merge_keep_paths(&[&best, &current]),
-            );
-
-            let mut last_cap = if any_resized_1 { cap1 } else { None };
-
-            // Corrective pass if still over max_bytes and above MIN_LONG_SIDE.
-            if best.out_total > max_bytes {
-                if let Some(prev_cap) = cap1.filter(|&c| c > max_size::MIN_LONG_SIDE) {
-                    let size_items_2 = merge_size_items(&current, None);
-                    if let Some(estimated_cap) = max_size::plan_cap_long_side(
-                        &size_items_2,
-                        max_bytes,
-                        max_size::CAP_CORRECTIVE_MARGIN,
-                    ) {
-                        let cap2 = max_size::resolve_corrective_cap(prev_cap, estimated_cap);
-                        let mut any_resized_2 = false;
-                        let plans_r2: Vec<Vec<MergePagePlan>> = current
-                            .groups
-                            .iter()
-                            .enumerate()
-                            .map(|(gi, g)| {
-                                g.pages
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(pi, o)| match o {
-                                        MergePageOutcome::Ok(p)
-                                            if p.can_resize && p.long_side() > cap2 =>
-                                        {
-                                            let mut fc = config.clone();
-                                            if p.can_adjust_quality {
-                                                fc.quality = p.current_quality;
-                                            }
-                                            fc.target_size =
-                                                capped_target_size(config.target_size.as_ref(), cap2);
-                                            let base_long = pass0_long_sides
-                                                .get(gi)
-                                                .and_then(|gp| gp.get(pi))
-                                                .copied()
-                                                .unwrap_or(0)
-                                                .max(p.long_side());
-                                            fc.trim_pad_scale = stage5_trim_pad_scale(base_long, cap2);
-                                            any_resized_2 = true;
-                                            Some((fc, Some(cap2)))
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect()
-                            })
-                            .collect();
-
-                        if plans_r2.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
-                            let (mut cand_r2, rp_pdf, rp_pages) = rebuild_merge_candidate(
-                                &current,
-                                passes,
-                                staging_dir,
-                                config,
-                                &plans_r2,
-                                pb,
-                                None,
-                            );
-                            passes += 1;
-                            total_reused_pdfs += rp_pdf;
-                            total_reused_pages += rp_pages;
-                            cand_r2.applied_quality = current.applied_quality;
-                            cand_r2.applied_cap =
-                                if any_resized_2 { Some(cap2) } else { current.applied_cap };
-                            if any_resized_2 {
-                                last_cap = Some(cap2);
-                            }
-                            if is_better_merge_reduction(&cand_r2, &best, max_bytes) {
-                                best = cand_r2.clone();
-                            }
-                            current = cand_r2;
-                            max_size::prune_unused_staged_files(
-                                staging_dir,
-                                &collect_merge_keep_paths(&[&best, &current]),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Never declare --max unreachable while resizable pages remain above MIN_LONG_SIDE.
-            if best.out_total > max_bytes && last_cap.is_some_and(|c| c > max_size::MIN_LONG_SIDE) {
-                let floor_cap = max_size::MIN_LONG_SIDE;
-                let plans_floor: Vec<Vec<MergePagePlan>> = current
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .map(|(gi, g)| {
-                        g.pages
-                            .iter()
-                            .enumerate()
-                            .map(|(pi, o)| match o {
-                                MergePageOutcome::Ok(p)
-                                    if p.can_resize && p.long_side() > floor_cap =>
-                                {
-                                    let mut fc = config.clone();
-                                    if p.can_adjust_quality {
-                                        fc.quality = p.current_quality;
-                                    }
-                                    fc.target_size =
-                                        capped_target_size(config.target_size.as_ref(), floor_cap);
-                                    let base_long = pass0_long_sides
-                                        .get(gi)
-                                        .and_then(|gp| gp.get(pi))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        .max(p.long_side());
-                                    fc.trim_pad_scale = stage5_trim_pad_scale(base_long, floor_cap);
-                                    Some((fc, Some(floor_cap)))
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    })
-                    .collect();
-
-                if plans_floor.iter().any(|gp| gp.iter().any(|p| p.is_some())) {
-                    let (mut cand_floor, rp_pdf, rp_pages) = rebuild_merge_candidate(
-                        &current,
-                        passes,
-                        staging_dir,
-                        config,
-                        &plans_floor,
-                        pb,
-                        None,
-                    );
-                    passes += 1;
-                    total_reused_pdfs += rp_pdf;
-                    total_reused_pages += rp_pages;
-                    cand_floor.applied_quality = current.applied_quality;
-                    cand_floor.applied_cap = Some(floor_cap);
-                    if is_better_merge_reduction(&cand_floor, &best, max_bytes) {
-                        best = cand_floor;
-                    }
-                    current = best.clone();
-                    max_size::prune_unused_staged_files(
-                        staging_dir,
-                        &collect_merge_keep_paths(&[&best, &current]),
-                    );
-                }
-            }
-        }
+            max_size::prune_unused_staged_files(staging_dir, &collect_merge_keep_paths(&[&full, &best]));
+            Some(bytes)
+        });
     }
 
     max_size::prune_unused_staged_files(staging_dir, &collect_merge_keep_paths(&[&best]));
@@ -9968,8 +9568,12 @@ fn run_max_merge_engine(
         }
 
         if let Some(ref staged_pdf) = g.staged_pdf_path {
-            match finalize_staged_file(staged_pdf, &g.final_path, false) {
+            let pages = &specs[g_idx].ordered_files;
+            let expected = expected_pages(config, &pages[0], pages.len());
+            let dest = merge_output_path(&g.final_path, group_ok_pages, expected);
+            match finalize_staged_file(staged_pdf, &dest, false) {
                 Ok(published) => {
+                    report_partial_pdf(&published, group_ok_pages, expected);
                     g.final_path = published;
                     g.display_name = g
                         .final_path
@@ -9999,6 +9603,8 @@ fn run_max_merge_engine(
     }
 
     let limit_met = ok_pdfs > 0 && out_total <= max_bytes;
+    let applied_quality = published_quality(best.applied_quality, final_groups.iter()
+        .filter(|g| g.staged_pdf_path.is_some()).flat_map(page_qualities));
     MaxMergeResult {
         groups: final_groups,
         ok_pages,
@@ -10014,7 +9620,7 @@ fn run_max_merge_engine(
         stage4_cache_hits,
         reused_pdfs: total_reused_pdfs,
         reused_pages: total_reused_pages,
-        applied_quality: best.applied_quality,
+        applied_quality,
         applied_cap: best.applied_cap,
     }
 }
@@ -10078,6 +9684,7 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
     };
 
     let outcome = run_max_merge_engine(&specs, staging.path(), config, max_bytes, &pb);
+    if config.profile { eprintln!("  max_passes={}", outcome.passes); }
 
     if let Some(pb) = pb {
         pb.finish_and_clear();
@@ -10184,7 +9791,7 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
             m.cargo_discharged
                 .replacen("{}", &human_size(in_total - out_total), 1),
             pct,
-            "↑",
+            "-",
         )
     } else if out_total > in_total {
         let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
@@ -10192,7 +9799,7 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
             m.cargo_took_on
                 .replacen("{}", &human_size(out_total - in_total), 1),
             pct,
-            "↓",
+            "+",
         )
     } else {
         (String::new(), 0.0, "=")
@@ -10218,6 +9825,7 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
     }
 
     if outcome.ok_pdfs > 0 {
+        show_mixed_quality(outcome.groups.iter().filter(|g| g.staged_pdf_path.is_some()).flat_map(page_qualities));
         let max_actual_side = outcome
             .groups
             .iter()
@@ -10278,6 +9886,113 @@ mod cli_tests {
             .map(|name| name.to_string())
             .collect();
         assert!(bad.is_empty(), "multi-word long flags found: {:?}", bad);
+    }
+
+    #[test]
+    fn sharpen_budget_distinguishes_opaque_16bit_and_weighted_pixels() {
+        let mut cfg = super::config_default();
+        cfg.format = super::ImageFormat::Tiff;
+        cfg.sharpen = true;
+        let peak = super::planned_sharpen_peak(4096, 3072, 3, &cfg);
+        assert_eq!(peak, 120 << 20);
+        assert!(super::post_decode_stage_need((4096, 3072), (4096, 3072), 6, false, &cfg) >= peak);
+        let mut pixels = image::ImageBuffer::from_pixel(100, 100, image::Rgba([1, 2, 3, 65535]));
+        let opaque = image::DynamicImage::ImageRgba16(pixels.clone());
+        assert!(!super::weighted_sharpen(&opaque));
+        assert_eq!(super::sharpen_scratch(&opaque, false), 10000 * 4);
+        pixels.get_pixel_mut(99, 99)[3] = 65534;
+        let alpha = image::DynamicImage::ImageRgba16(pixels);
+        assert!(super::weighted_sharpen(&alpha));
+        assert_eq!(super::sharpen_scratch(&alpha, true), 10000 * 8);
+        for bg in [None, Some("none"), Some("transparent"), Some("white")] {
+            cfg.bg_color = bg.map(str::to_owned);
+            for (channels, bytes) in [(2, 12), (4, 16)] {
+                let peak = super::planned_sharpen_peak(4096, 3072, channels, &cfg);
+                assert_eq!(peak, (if bg == Some("white") { 10 } else { bytes }) * (12 << 20));
+                let post = super::post_decode_stage_need(
+                    (4096, 3072), (4096, 3072), 2 * channels, true, &cfg,
+                );
+                assert!(post >= peak);
+            }
+        }
+    }
+
+    #[test]
+    fn one_distant_alpha_pixel_does_not_change_the_16_bit_noise_threshold() {
+        let mut pixels = image::ImageBuffer::from_fn(64, 8, |x, _| {
+            let v = if x < 32 { 30000 + (x % 2) as u16 * 170 } else { 45000 };
+            image::Rgba([v, v, v, 65535])
+        });
+        for a in [65535, 65534] {
+            pixels.get_pixel_mut(63, 7)[3] = a;
+            let img = image::DynamicImage::ImageRgba16(pixels.clone());
+            let weighted = super::weighted_sharpen(&img);
+            let result = super::sharpen_par(img, 3, weighted).into_rgba16();
+            assert_eq!(result.get_pixel(63, 7)[3], a);
+            for x in 3..28 {
+                assert_eq!(result.get_pixel(x, 3), pixels.get_pixel(x, 3));
+            }
+            assert!(result.get_pixel(31, 3)[0] < 30000);
+            assert!(result.get_pixel(32, 3)[0] > 45000);
+        }
+    }
+
+    #[test]
+    fn reserve_sharpen_space_before_parallel_tiff_and_png_decode() {
+        let mut cfg = super::config_default();
+        cfg.format = super::ImageFormat::Tiff;
+        cfg.sharpen = true;
+        let dims = (4096, 3072);
+        for format in [image::ImageFormat::Tiff, image::ImageFormat::Png] {
+            for (img, channels) in [
+                (image::DynamicImage::new_rgb8(5, 4), None),
+                (image::DynamicImage::new_rgb16(5, 4), Some(3)),
+                (image::DynamicImage::new_rgba16(5, 4), Some(4)),
+            ] {
+                let mut stream = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut stream, format).unwrap();
+                let raw = stream.into_inner();
+                assert_eq!(crate::decode::high_depth_channels(&raw), channels);
+                let need = |c| super::compute_need_inner(&raw, dims.0, dims.1, dims.0, dims.1, dims, false, c);
+                let mut plain = cfg.clone();
+                plain.sharpen = false;
+                let expected = channels.map_or(0, |n| {
+                    super::planned_sharpen_peak(dims.0, dims.1, n, &cfg)
+                        .min(crate::decode::budget_total().saturating_sub(raw.len() as u64))
+                });
+                assert_eq!(need(&cfg), need(&plain).max(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_sharpen_ignores_hidden_colors_at_both_depths() {
+        for gray in [false, true] {
+            for depth in [8, 16] {
+                let sample = |hidden: u16| {
+                    let rgba = image::ImageBuffer::from_fn(11, 9, |x, _| {
+                        let (v, a) = match x {
+                            0..=2 => (hidden,0), 3 => (24000,30000), 4..=6 => (24000,65535), _ => (45000,65535),
+                        };
+                        image::Rgba([v,v,v,a])
+                    });
+                    let mut img = image::DynamicImage::ImageRgba16(rgba);
+                    if gray { img = image::DynamicImage::ImageLumaA16(img.into_luma_alpha16()); }
+                    if depth == 8 {
+                        img = if gray { image::DynamicImage::ImageLumaA8(img.into_luma_alpha8()) }
+                            else { image::DynamicImage::ImageRgba8(img.into_rgba8()) };
+                    }
+                    let src = img.to_rgba16();
+                    let weighted = super::weighted_sharpen(&img);
+                    assert!(weighted);
+                    let dst = super::sharpen_par(img, 3, weighted).into_rgba16();
+                    assert!(src.pixels().zip(dst.pixels()).all(|(a,b)| a[3] == b[3]));
+                    assert_ne!(src.get_pixel(6,4)[0], dst.get_pixel(6,4)[0]);
+                    dst.pixels().filter(|p| p[3] != 0).copied().collect::<Vec<_>>()
+                };
+                assert_eq!(sample(0),sample(65535));
+            }
+        }
     }
 
     #[test]
@@ -10467,6 +10182,21 @@ mod cli_tests {
         config.keep_names = true;
         let kept = super::unique_merge_pdf(dir, "doc", &config);
         assert_eq!(kept.file_name().unwrap(), "doc_Merged.pdf");
+    }
+
+    #[cfg(feature = "bg")]
+    #[test]
+    fn cut_workers_leave_room_for_one_shared_session_and_possible_fallback() {
+        use super::cut::{frame_headroom, EP_AUTO, EP_CPU, EP_DML};
+        let workers = |ep, mib: u64| super::cut_workers_for_budget(frame_headroom(ep, mib << 20), 128 << 20, 2);
+        for ep in [EP_CPU, EP_AUTO] {
+            assert_eq!(workers(ep, 0), 1);
+            assert_eq!(workers(ep, 4300), 1);
+            assert_eq!(workers(ep, 5119), 1);
+            assert_eq!(workers(ep, 5120), 2);
+            assert_eq!(workers(ep, 6100), 2);
+        }
+        assert_eq!(workers(EP_DML, 4300), 2);
     }
 
     #[test]
@@ -12377,7 +12107,11 @@ mod max_tests {
         // Verify all 9 valid PDFs exist with exact names, page counts, and page order; no PDF for Folder10.
         assert!(!normal_out.join("Tree_Folder10_AllBad_Merged_q85.pdf").exists());
         for (folder, dims) in &expected_dims {
-            let pdf_path = normal_out.join(format!("Tree_{}_Merged_q85.pdf", folder));
+            let mut pdf_path = normal_out.join(format!("Tree_{}_Merged_q85.pdf", folder));
+            if folder == "Folder09_Mixed" {
+                assert!(!pdf_path.exists());
+                pdf_path = normal_out.join("Tree_Folder09_Mixed_Merged_q85_INCOMPLETE_2-of-3.pdf");
+            }
             let bytes = assert_valid_pdf_with_pages(&pdf_path, dims.len());
             let text = String::from_utf8_lossy(&bytes);
             let mut cursor = 0usize;
@@ -12421,6 +12155,7 @@ mod max_tests {
                 continue;
             }
             let folder_key = g.rel_name.strip_prefix("Tree_").unwrap_or(&g.rel_name);
+            assert_eq!(g.display_name.contains("_INCOMPLETE_2-of-3"), folder_key == "Folder09_Mixed");
             let dims = expected_dims
                 .get(folder_key)
                 .unwrap_or_else(|| panic!("unexpected group {}", g.rel_name));
@@ -12600,7 +12335,7 @@ mod max_tests {
     }
 
     #[test]
-    fn max_engine_fits_narrow_4000x1_bmp_at_min_long_side_instead_of_false_unreachable() {
+    fn max_engine_fits_narrow_4000x1_bmp_above_and_at_min_long_side() {
         let dir = TempTestDir::new("narrow_bmp_4000x1");
         let input = dir.path().join("strip.bmp");
         let mut strip = image::RgbImage::new(4000, 1);
@@ -12614,19 +12349,20 @@ mod max_tests {
 
         let mut cfg = config_default();
         cfg.format = ImageFormat::Bmp;
-        cfg.max_bytes = Some(3_000);
-        let out_dir = dir.path().join("out");
-        let planned = compute_output_path(&input, &cfg, &out_dir, None);
-
-        let res = run_engine_in_dir(dir.path(), &[(input, planned)], &cfg, 3_000);
-        assert!(
-            res.limit_met,
-            "4000x1 BMP with --max 3KB must reach MIN_LONG_SIDE=500 (~1.5 KB) instead of false unreachable; got {} bytes (cap={:?})",
-            res.out_total,
-            res.applied_cap
-        );
-        assert!(res.out_total <= 3_000);
-        assert_eq!(res.applied_cap, Some(max_size::MIN_LONG_SIDE));
+        for limit in [3_000, 1_554, 1_500] {
+            cfg.max_bytes = Some(limit);
+            let out_dir = dir.path().join(format!("out-{limit}"));
+            let planned = compute_output_path(&input, &cfg, &out_dir, None);
+            let res = run_engine_in_dir(dir.path(), &[(input.clone(), planned)], &cfg, limit);
+            assert_eq!(res.limit_met, limit >= 1_554);
+            assert_eq!(res.limit_met, res.out_total <= limit);
+            if limit == 3_000 {
+                assert!(res.out_total >= 2_820 && res.applied_cap.unwrap() >= 900);
+            } else {
+                assert_eq!(res.applied_cap, Some(max_size::MIN_LONG_SIDE));
+                assert_eq!(res.out_total, 1_554);
+            }
+        }
     }
 
     #[test]
@@ -12764,6 +12500,37 @@ mod max_tests {
     }
 
     #[test]
+    fn crop_svg_percent_is_applied_once_and_jpeg_component_count_gates_scaling() {
+        let mut cfg = config_default();
+        cfg.crop = true;
+        cfg.target_size = Some(Size::Percent(0.5));
+        assert_eq!(svg_render_dims((12, 12), &cfg), ((12, 12), false));
+        for native in [(65536, 16), (16, 65536)] {
+            let pf = preflight_with_orient(false, &cfg, true, native, None);
+            let ((w, h), _) = svg_render_dims(native, &cfg);
+            assert_eq!(planned_dims(&Size::Percent(pf.svg_percent.unwrap()), w, h), pf.target);
+        }
+        assert!(preflight_with_orient(false, &cfg, false, (65536, 16), None).svg_percent.is_none());
+        cfg.crop = false;
+        assert_eq!(svg_render_dims((12, 12), &cfg), ((6, 6), true));
+        for marker in [0xc0, 0xc2] {
+            for n in [1, 3, 4] {
+                let mut raw = vec![255, 216, 255, marker, 0, 8 + n * 3, 8, 1, 244, 3, 32, n];
+                for id in 1..=n { raw.extend_from_slice(&[id, 0x11, 0]); }
+                assert_eq!(can_scale_jpeg(&raw), n != 4);
+                assert_eq!(jpeg_sof_info(&raw).is_some(), marker == 0xc0 && n != 4);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_pdf_preserves_complete_name_and_marks_only_the_incomplete_group() {
+        let path = Path::new("x/album.pdf");
+        assert_eq!(merge_output_path(path, 3, 3), path);
+        assert_eq!(merge_output_path(path, 2, 3), Path::new("x/album_INCOMPLETE_2-of-3.pdf"));
+    }
+
+    #[test]
     fn reencode_subset_tracks_and_clears_reencode_errors_per_entry() {
         let dir = TempTestDir::new("reencode_err_track");
         let input = dir.path().join("photo.png");
@@ -12774,8 +12541,12 @@ mod max_tests {
         let staged0 = staged_file_path(staging.path(), 0, 0, "jpg");
         let final_out = dir.path().join("out.jpg");
         let e0 = process_image_staged(&input, &final_out, &staged0, &cfg, None).unwrap();
+        let other = dir.path().join("other.png");
+        make_noisy_png(&other, 120, 90, 889);
+        let staged1 = staged_file_path(staging.path(), 0, 1, "jpg");
+        let e1 = process_image_staged(&other, &dir.path().join("other.jpg"), &staged1, &cfg, None).unwrap();
         let base = CandidateSet {
-            entries: vec![TaskOutcome::Ok(e0)],
+            entries: vec![TaskOutcome::Ok(e0), TaskOutcome::Ok(e1)],
             out_total: 1000,
             applied_quality: None,
             applied_cap: None,
@@ -12788,13 +12559,21 @@ mod max_tests {
 
         let mut q70 = cfg.clone();
         q70.quality = 70;
-        let cand_err = reencode_subset(&base, 1, staging.path(), "jpg", &[(0, q70.clone(), None)], 1, &None, None);
+        let plan = [(0, q70.clone(), None), (1, q70.clone(), None)];
+        let cand_err = reencode_subset(&base, 1, staging.path(), "jpg", &plan, 1, &None, None);
+        let qualities = |c: &CandidateSet| c.entries.iter().map(|o| match o {
+            TaskOutcome::Ok(e) => e.current_quality,
+            _ => panic!("missing staged file"),
+        }).collect::<Vec<_>>();
+        assert_eq!(quality_span(qualities(&cand_err).into_iter()), Some((70, 85)));
+        assert_eq!(published_quality(Some(70), qualities(&cand_err).into_iter()), None);
         assert_eq!(cand_err.reencode_errors(), 1, "missing file fallback must be counted");
         assert_eq!(base.reencode_errors(), 0, "base set must stay unaffected");
 
         // Restore source and re-encode again: error must clear when entry is replaced cleanly.
         fs::rename(&backup, &input).unwrap();
         let cand_ok = reencode_subset(&cand_err, 2, staging.path(), "jpg", &[(0, q70, None)], 1, &None, None);
+        assert_eq!(published_quality(Some(70), qualities(&cand_ok).into_iter()), Some(70));
         assert_eq!(cand_ok.reencode_errors(), 0, "successful replacement must clear prior reencode error");
 
         staging.cleanup();
@@ -13286,6 +13065,29 @@ mod trim_tests {
             .expect("existing directory '2024' must stay in input paths with default 2% trim");
         assert_eq!(cfg.trim, Some(TrimMargin::Percent(2.0)));
         assert_eq!(cli.files, vec!["2024".to_string()]);
+    }
+
+    #[test]
+    fn jxl_serial_only_when_the_batch_cannot_fit_a_second_frame() {
+        assert!(jxl_serial_batch(1080, [Some(587), Some(600)].into_iter()));
+        assert!(!jxl_serial_batch(1200, [Some(600), Some(600)].into_iter()));
+        assert!(!jxl_serial_batch(1080, [Some(587), Some(528)].into_iter()));
+        assert!(!jxl_serial_batch(1080, [Some(587), None].into_iter()));
+    }
+
+    #[test]
+    fn merge_auto_respects_topology_availability_and_explicit_choice() {
+        assert_eq!(merge_auto_workers(12, Some(6)), 6);
+        assert_eq!(merge_auto_workers(4, Some(4)), 4);
+        assert_eq!(merge_auto_workers(1, Some(6)), 1);
+        assert_eq!(merge_auto_workers(12, None), 12);
+        assert_eq!(merge_auto_workers(128, None), 64);
+        let mut cfg = config_default();
+        cfg.threads = 9;
+        assert_eq!(merge_chunk_workers(10, &cfg), effective_threads(9));
+        assert_eq!(merge_chunk_workers(2, &cfg), 2);
+        cfg.cut = true;
+        assert_eq!(merge_chunk_workers(10, &cfg), 1);
     }
 
     #[test]
@@ -14092,7 +13894,18 @@ mod trim_tests {
             TaskOutcome::Ok(e) => e,
             TaskOutcome::Err(err) => panic!("Stage 5 PDF failed: {err}"),
         };
-        assert_eq!(pdf_entry.out_w.max(pdf_entry.out_h), max_size::MIN_LONG_SIDE);
+        // The old fixed 500 px cap used only ~14 KB. Restore detail when
+        // possible, then reproduce the winning trim geometry in the preview.
+        assert!(res2.limit_met && res2.out_total <= 20_000 && res2.out_total >= 18_000);
+        assert!(res2.passes <= 5);
+        assert!(pdf_entry.long_side() > max_size::MIN_LONG_SIDE);
+        assert_eq!(pdf_entry.out_w, pdf_entry.out_h);
+        assert_eq!(res2.applied_cap, Some(pdf_entry.long_side()));
+        let pdf = fs::read(&pdf_entry.final_path).unwrap();
+        assert_eq!(pdf.len() as u64, res2.out_total);
+        assert!(String::from_utf8_lossy(&pdf).contains(
+            &format!("/Width {} /Height {}", pdf_entry.out_w, pdf_entry.out_h)
+        ));
         assert!(
             pdf_entry.trim_pad_scale.is_some(),
             "Stage 5 must preserve trim_pad_scale on StagedEntry"
@@ -14107,7 +13920,7 @@ mod trim_tests {
         assert_eq!(preview_files.len(), 1, "expected 1 preview PNG");
         let p_bytes = fs::read(&preview_files[0]).unwrap();
         let (p_img, _, _) = decode_image(&p_bytes, Some(&preview_files[0]), None, None, false).unwrap();
-        assert_eq!((p_img.width(), p_img.height()), (500, 500));
+        assert_eq!((p_img.width(), p_img.height()), (pdf_entry.out_w, pdf_entry.out_h));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -14391,6 +14204,7 @@ mod sprint_b_tests {
             supplied_count: 2,
             any_dir_supplied: false,
             error_count: 0,
+            failed_files: Vec::new(),
         };
         let mut cfg = config_default();
         cfg.merge = true;
@@ -14411,6 +14225,7 @@ mod sprint_b_tests {
             supplied_count: 1,
             any_dir_supplied: false,
             error_count: 0,
+            failed_files: Vec::new(),
         };
         let mut c1 = config_default();
         c1.output = Some(existing_dir.to_string_lossy().into_owned());
@@ -14448,6 +14263,7 @@ mod sprint_b_tests {
             supplied_count: 1,
             any_dir_supplied: true,
             error_count: 0,
+            failed_files: Vec::new(),
         };
         let mut cd = config_default();
         cd.output = Some(dir.path().join("new_dir_single").to_string_lossy().into_owned());
@@ -14464,6 +14280,7 @@ mod sprint_b_tests {
             supplied_count: 2,
             any_dir_supplied: false,
             error_count: 1,
+            failed_files: Vec::new(),
         };
         let mut c2 = config_default();
         c2.output = Some(dir.path().join("new_dir_two").to_string_lossy().into_owned());
@@ -15195,7 +15012,7 @@ mod sprint_b_tests {
         write_tiny_png(&sub.join("good.png"), [10, 20, 30]);
         fs::write(sub.join("notes.txt"), b"ignore me").unwrap();
 
-        let ok = collect_input_files(&[sub.to_string_lossy().into_owned()]);
+        let ok = collect_input_files(&[sub.to_string_lossy().into_owned()], &mut config_default()).unwrap();
         assert!(ok.error_count == 0, "unsupported files inside dir must not flag errors");
         assert!(ok.any_dir_supplied);
         assert_eq!(ok.entries.len(), 1);
@@ -15203,7 +15020,7 @@ mod sprint_b_tests {
         let mixed = collect_input_files(&[
             sub.join("good.png").to_string_lossy().into_owned(),
             dir.path().join("does_not_exist.jpg").to_string_lossy().into_owned(),
-        ]);
+        ], &mut config_default()).unwrap();
         assert!(mixed.error_count == 1, "missing explicit path must set had_errors");
         assert_eq!(mixed.supplied_count, 2);
         assert_eq!(mixed.entries.len(), 1);
@@ -15530,7 +15347,9 @@ mod audit2_regressions {
                 3,
                 "expected exactly 3 invalid JPEG errors in merge ({tag}), got {error_list:?}"
             );
-            let pdf_bytes = fs::read(&out_file).expect("merged PDF must exist for valid pages");
+            assert!(!out_file.exists());
+            let partial = out_dir.join(format!("merged_{tag}_INCOMPLETE_2-of-5.pdf"));
+            let pdf_bytes = fs::read(partial).expect("merged PDF must exist for valid pages");
             assert!(pdf_bytes.starts_with(b"%PDF-"));
             assert!(pdf_bytes.ends_with(b"%%EOF\n"));
             let pdf_text = String::from_utf8_lossy(&pdf_bytes);
@@ -15715,7 +15534,9 @@ mod audit2_regressions {
                 3,
                 "expected exactly 3 invalid sampling/MCU errors ({tag}), got {error_list:?}"
             );
-            let pdf_bytes = fs::read(&out_file).expect("merged PDF must exist for valid pages");
+            assert!(!out_file.exists());
+            let partial = out_dir.join(format!("merged_{tag}_INCOMPLETE_2-of-5.pdf"));
+            let pdf_bytes = fs::read(partial).expect("merged PDF must exist for valid pages");
             assert!(pdf_bytes.starts_with(b"%PDF-"));
             assert!(pdf_bytes.ends_with(b"%%EOF\n"));
             let pdf_text = String::from_utf8_lossy(&pdf_bytes);

@@ -98,26 +98,91 @@ fn model_name() -> &'static str {
         .unwrap_or(MODEL_PATH)
 }
 
+fn session_bytes(use_dml: bool) -> u64 {
+    (if use_dml { 3072 } else { 4864 }) << 20
+}
+
+pub(crate) fn frame_headroom(ep: u8, available: u64) -> u64 {
+    available.saturating_sub(session_bytes(ep == EP_DML))
+}
+
+#[cfg(any(windows, test))]
+fn session_commit_ready(use_dml: bool, available: Option<u64>) -> bool {
+    available.is_none_or(|bytes| bytes >= session_bytes(use_dml) + (128 << 20))
+}
+
+fn wait_session_memory(use_dml: bool) -> Result<()> {
+    #[cfg(windows)]
+    crate::wait_for_memory(|| {
+        session_commit_ready(use_dml, crate::windows_memory().map(|m| m.ull_avail_page_file))
+    })?;
+    #[cfg(not(windows))]
+    let _ = use_dml;
+    Ok(())
+}
+
+fn is_dml_placement(location: &str, message: &str) -> bool {
+    if !location.contains("VerifyEachNodeIsAssignedToAnEp") {
+        return false;
+    }
+    let line = message.trim();
+    line.strip_prefix("All nodes placed on [DmlExecutionProvider]. Number of nodes: ")
+        .or_else(|| line.strip_prefix("Node(s) placed on [DmlExecutionProvider]. Number of nodes: "))
+        .and_then(|n| n.parse::<usize>().ok())
+        .is_some_and(|n| n > 0)
+}
+
+#[cfg(any(windows, test))]
+fn session_threads(threads: usize, use_dml: bool, masks: Option<(usize, usize)>) -> usize {
+    if threads == 0 && !use_dml {
+        if let Some((allowed, system)) = masks {
+            let count = allowed.count_ones() as usize;
+            if allowed != system && (1..=2).contains(&count) {
+                return count;
+            }
+        }
+    }
+    threads
+}
+
 fn create_session(use_dml: bool, threads: usize) -> Result<Session> {
     let mut builder = Session::builder().map_err(ort_err)?;
     let threads = crate::effective_threads(threads);
+    #[cfg(windows)]
+    let threads = session_threads(threads, use_dml, crate::process_cpu_masks());
     if threads > 0 {
         builder = builder.with_intra_threads(threads).map_err(ort_err)?;
     }
     // DirectML requires this. On CPU, replaying the BEN2 memory pattern grows
     // the ORT arena by 4 GiB on the second frame.
     builder = builder.with_memory_pattern(false).map_err(ort_err)?;
+    let dml_active = std::sync::Arc::new(AtomicBool::new(false));
     if use_dml {
+        let placed = dml_active.clone();
+        let log = ort_logger();
         builder = builder
             .with_parallel_execution(false)
             .map_err(ort_err)?
-            .with_execution_providers([ep::DirectML::default().build()])
+            .with_log_level(ort::logging::LogLevel::Verbose)
+            .map_err(ort_err)?
+            .with_logger(std::sync::Arc::new(move |level, category, id, location, message| {
+                if is_dml_placement(location, message) {
+                    placed.store(true, Ordering::Release);
+                }
+                log(level, category, id, location, message);
+            }))
+            .map_err(ort_err)?
+            .with_execution_providers([ep::DirectML::default().build().error_on_failure()])
             .map_err(ort_err)?;
     }
-    builder
+    let session = builder
         .commit_from_memory(MODEL)
         .map_err(ort_err)
-        .context(crate::msg().err_session_create)
+        .context(crate::msg().err_session_create)?;
+    if use_dml && !dml_active.load(Ordering::Acquire) {
+        bail!("DmlExecutionProvider: no confirmed node placement");
+    }
+    Ok(session)
 }
 
 fn session_ready(config: &Config, backend: &str, started: Instant) {
@@ -172,6 +237,7 @@ fn region(config: &Config, is_dml: bool, label: &str, current: usize, total: usi
 }
 
 fn build_session(ep_choice: u8, threads: usize, config: &Config) -> Result<(Session, &'static str)> {
+    wait_session_memory(ep_choice != EP_CPU)?;
     if ep_choice == EP_CPU {
         note(config, crate::msg().cold_start_cpu);
         stage(config, &format!("CPU · {}", crate::msg().progress_start));
@@ -185,8 +251,12 @@ fn build_session(ep_choice: u8, threads: usize, config: &Config) -> Result<(Sess
             Err(err.context(crate::msg().err_dml_requested))
         }
         Err(err) => {
-            note(config, &crate::msg().note_dml_fallback.replacen("{}", &format!("{err:#}"), 1));
+            note(config, crate::msg().note_dml_fallback);
+            if std::env::var_os("SEAMAESTRO_ORT_LOG").is_some() {
+                eprintln!("  DirectML: {err:#}");
+            }
             stage(config, &format!("CPU · {}", crate::msg().progress_start));
+            wait_session_memory(false)?;
             Ok((create_session(false, threads)?, "CPU"))
         }
     }
@@ -1498,8 +1568,9 @@ fn refine_channels(
     height: usize,
     radius: usize,
     scratches: &mut [BlurScratch; 3],
+    parallel: bool,
 ) -> Vec<Vec<f32>> {
-    if de_fringe_parallel_ok(width * height) {
+    if parallel && de_fringe_parallel_ok(width * height) {
         use rayon::prelude::*;
         channels
             .par_iter()
@@ -1536,7 +1607,7 @@ fn refine_channels(
     }
 }
 
-fn apply_de_fringe(rgba: &mut RgbaImage, radius: usize) {
+fn apply_de_fringe(rgba: &mut RgbaImage, radius: usize, parallel: bool) {
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
     let pixels = width * height;
     let mut alpha = vec![0f32; pixels];
@@ -1547,7 +1618,7 @@ fn apply_de_fringe(rgba: &mut RgbaImage, radius: usize) {
     let mut blurred_alpha_second = vec![0f32; pixels];
     box_blur_into(&alpha, width, height, radius, &mut blur_scratch, &mut blurred_alpha);
     box_blur_into(&alpha, width, height, 6, &mut blur_scratch, &mut blurred_alpha_second);
-    let mut channel_scratch = [BlurScratch::new(), BlurScratch::new(), BlurScratch::new()];
+    let mut channel_scratch = [blur_scratch, BlurScratch::new(), BlurScratch::new()];
     let refined_channels = refine_channels(
         &channels,
         &alpha,
@@ -1557,6 +1628,7 @@ fn apply_de_fringe(rgba: &mut RgbaImage, radius: usize) {
         height,
         radius,
         &mut channel_scratch,
+        parallel,
     );
     store_planes(&mut rgba.as_mut()[..pixels * 4], &refined_channels, 0);
 }
@@ -1590,7 +1662,8 @@ fn store_planes(dst: &mut [u8], refined: &[Vec<f32>], plane_offset: usize) {
         .enumerate()
         .for_each(|(ci, chunk)| {
             let base = plane_offset + ci * EL_CHUNK;
-            for (i, px) in chunk.chunks_exact_mut(4).enumerate() {
+            let (pixels, _) = chunk.as_chunks_mut::<4>();
+            for (i, px) in pixels.iter_mut().enumerate() {
                 for channel in 0..3 {
                     let original = px[channel] as f32 / 255.0;
                     let r = refined[channel][base + i];
@@ -1601,66 +1674,89 @@ fn store_planes(dst: &mut [u8], refined: &[Vec<f32>], plane_offset: usize) {
         });
 }
 
-fn de_fringe_strip_height(width: usize, height: usize, radius: usize) -> usize {
-    let margin = radius / 2 + 8;
-    let planes = 9usize;
-    let per_row = (width * 4 * planes).max(1);
-    let affordable = DE_FRINGE_STRIP_BUDGET / per_row;
-    let strip = affordable.saturating_sub(2 * margin);
-    strip
-        .clamp(DE_FRINGE_STRIP_MIN_H, DE_FRINGE_STRIP_H)
-        .min(height.max(1))
+#[derive(Clone, Copy)]
+struct FringePlan {
+    block: (u32, u32),
+    parallel: bool,
+    bytes: u64,
 }
 
-fn apply_de_fringe_strips(rgba: &mut RgbaImage, radius: usize, strip_h: usize) {
-    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-    if strip_h == 0 || strip_h >= height {
-        apply_de_fringe(rgba, radius);
+fn fringe_plan(width: u32, height: u32, budget: u64) -> Option<FringePlan> {
+    fringe_plan_with_room(width, height, budget, u64::MAX)
+}
+
+fn live_fringe_plan(width: u32, height: u32, budget: u64, room: u64) -> Option<FringePlan> {
+    let reserved = fringe_plan(width, height, budget)?;
+    if reserved.bytes <= room {
+        return Some(reserved);
+    }
+    fringe_plan_with_room(width, height, budget, room).filter(|p| p.bytes <= room)
+}
+
+fn fringe_plan_with_room(width: u32, height: u32, budget: u64, room: u64) -> Option<FringePlan> {
+    let side = width.max(height);
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 { return None; }
+    let limit = if side <= crate::CUT_MAX_FRINGE_SIDE { budget / 2 } else { (budget / 2).min(DE_FRINGE_STRIP_BUDGET as u64) };
+    let overlap = 2 * (de_fringe_radius(side) / 2 + 8) as u64;
+    let copy_bytes = pixels.saturating_mul(4);
+    let block_limit = limit.min(room.saturating_sub(copy_bytes));
+    for (parallel, bpp) in [(true, 112u64), (false, 64)] {
+        if pixels <= limit.min(room) / bpp {
+            return Some(FringePlan { block: (width, height), parallel, bytes: pixels * bpp });
+        }
+        if parallel && room < limit && pixels <= room / 64 {
+            continue;
+        }
+        let capacity = block_limit / bpp;
+        let square = capacity.isqrt();
+        if square == 0 { continue; }
+        let w = u64::from(width).min(square.max(capacity / u64::from(height)));
+        let h = u64::from(height).min(capacity / w);
+        let inner = |span: u64, full: u32| {
+            if span == u64::from(full) { return full; }
+            let usable = span.saturating_sub(overlap);
+            if usable < DE_FRINGE_STRIP_MIN_H as u64 { return 0; }
+            usable.min(DE_FRINGE_STRIP_H as u64) as u32
+        };
+        let block = (inner(w, width), inner(h, height));
+        if block.0 != 0 && block.1 != 0 {
+            let outer = |n: u32, full: u32| u64::from(full).min(u64::from(n) + overlap);
+            let work = outer(block.0, width) * outer(block.1, height) * bpp;
+            return Some(FringePlan { block, parallel, bytes: work.saturating_add(copy_bytes) });
+        }
+    }
+    None
+}
+
+pub(crate) fn fringe_need(width: u32, height: u32) -> u64 {
+    fringe_plan(width, height, crate::decode::budget_total()).map_or(0, |p| p.bytes)
+}
+
+fn apply_de_fringe_blocks(rgba: &mut RgbaImage, radius: usize, plan: FringePlan) {
+    let (width, height) = rgba.dimensions();
+    let (bw, bh) = plan.block;
+    if plan.block == (width, height) {
+        apply_de_fringe(rgba, radius, plan.parallel);
         return;
     }
-    let margin = radius / 2 + 8;
-    let mut blur_scratch = BlurScratch::new();
-    let mut channel_scratch = [BlurScratch::new(), BlurScratch::new(), BlurScratch::new()];
-    let mut y0 = 0usize;
-    while y0 < height {
-        let y1 = (y0 + strip_h).min(height);
-        let b0 = y0.saturating_sub(margin);
-        let b1 = (y1 + margin).min(height);
-        let rows = b1 - b0;
-        let mut alpha = vec![0f32; width * rows];
-        let mut channels = [
-            vec![0f32; width * rows],
-            vec![0f32; width * rows],
-            vec![0f32; width * rows],
-        ];
-        load_planes(&rgba.as_raw()[b0 * width * 4..b1 * width * 4], &mut alpha, &mut channels);
-        let mut blurred_alpha = vec![0f32; width * rows];
-        let mut blurred_alpha_second = vec![0f32; width * rows];
-        box_blur_into(&alpha, width, rows, radius, &mut blur_scratch, &mut blurred_alpha);
-        box_blur_into(
-            &alpha,
-            width,
-            rows,
-            6,
-            &mut blur_scratch,
-            &mut blurred_alpha_second,
-        );
-        let refined_channels = refine_channels(
-            &channels,
-            &alpha,
-            &blurred_alpha,
-            &blurred_alpha_second,
-            width,
-            rows,
-            radius,
-            &mut channel_scratch,
-        );
-        store_planes(
-            &mut rgba.as_mut()[y0 * width * 4..y1 * width * 4],
-            &refined_channels,
-            (y0 - b0) * width,
-        );
-        y0 = y1;
+    let margin = (radius / 2 + 8) as u32;
+    let original = rgba.clone();
+    for y in (0..height).step_by(bh as usize) {
+        for x in (0..width).step_by(bw as usize) {
+            let left = x.saturating_sub(margin);
+            let top = y.saturating_sub(margin);
+            let right = (x + bw + margin).min(width);
+            let bottom = (y + bh + margin).min(height);
+            let mut chunk = image::imageops::crop_imm(&original, left, top, right-left, bottom-top).to_image();
+            apply_de_fringe(&mut chunk, radius, plan.parallel);
+            let count = (width - x).min(bw) as usize * 4;
+            for row in y..(y + bh).min(height) {
+                let from = ((row-top) as usize * chunk.width() as usize + (x-left) as usize) * 4;
+                let to = (row as usize * width as usize + x as usize) * 4;
+                rgba.as_mut()[to..to+count].copy_from_slice(&chunk.as_raw()[from..from+count]);
+            }
+        }
     }
 }
 
@@ -1773,6 +1869,18 @@ fn finish_frame(
         }
     };
     suppress_bg_haze(&mut alpha, rgb);
+    let has_alpha = img.color().has_alpha();
+    let bounded_alpha = |index: usize, value: f32| {
+        use image::GenericImageView;
+        let predicted = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if has_alpha {
+            let x = (index % width as usize) as u32;
+            let y = (index / width as usize) as u32;
+            predicted.min(img.get_pixel(x, y)[3])
+        } else {
+            predicted
+        }
+    };
     let mut rgba = RgbaImage::new(width, height);
     {
         use rayon::prelude::*;
@@ -1785,34 +1893,28 @@ fn finish_frame(
             .enumerate()
             .for_each(|(ci, chunk)| {
                 let first = ci * rows_per * w;
-                for (i, px) in chunk.chunks_exact_mut(4).enumerate() {
+                let (pixels, _) = chunk.as_chunks_mut::<4>();
+                for (i, px) in pixels.iter_mut().enumerate() {
                     let index = first + i;
                     px[0] = src[index * 3];
                     px[1] = src[index * 3 + 1];
                     px[2] = src[index * 3 + 2];
-                    px[3] = (alpha_ref[index].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    px[3] = bounded_alpha(index, alpha_ref[index]);
                 }
             });
     }
     if de_fringe {
         let max_side = width.max(height);
         let radius = de_fringe_radius(max_side);
-        if max_side <= crate::CUT_MAX_FRINGE_SIDE {
-            apply_de_fringe(&mut rgba, radius);
+        let budget = crate::decode::budget_total();
+        let room = crate::live_headroom();
+        if let Some(plan) = live_fringe_plan(width, height, budget, room) {
+            apply_de_fringe_blocks(&mut rgba, radius, plan);
         } else {
-            let strip = de_fringe_strip_height(width as usize, height as usize, radius);
-            if strip >= DE_FRINGE_STRIP_MIN_H && strip <= height as usize {
-                apply_de_fringe_strips(&mut rgba, radius, strip);
-            } else {
-                eprintln!(
-                    "{}",
-                    crate::msg()
-                        .note_de_fringe_skipped
-                        .replacen("{}", &width.to_string(), 1)
-                        .replacen("{}", &height.to_string(), 1)
-                        .replacen("{}", &crate::CUT_MAX_FRINGE_SIDE.to_string(), 1)
-                );
-            }
+            eprintln!("{}", crate::msg().note_de_fringe_skipped
+                .replacen("{}", &width.to_string(), 1)
+                .replacen("{}", &height.to_string(), 1)
+                .replacen("{}", &(budget.min(room) >> 20).to_string(), 1));
         }
     }
     let levels = if raw_alpha { None } else { ALPHA_LEVELS };
@@ -1824,9 +1926,10 @@ fn finish_frame(
             out.par_chunks_mut(EL_CHUNK * 4)
                 .enumerate()
                 .for_each(|(ci, chunk)| {
-                    for (i, px) in chunk.chunks_exact_mut(4).enumerate() {
-                        let value = ((alpha[ci * EL_CHUNK + i] - black) / span).clamp(0.0, 1.0);
-                        px[3] = (value * 255.0).round() as u8;
+                    let (pixels, _) = chunk.as_chunks_mut::<4>();
+                    for (i, px) in pixels.iter_mut().enumerate() {
+                        let index = ci * EL_CHUNK + i;
+                        px[3] = bounded_alpha(index, (alpha[index] - black) / span);
                     }
                 });
         }
@@ -1951,6 +2054,42 @@ mod tests {
         suppress_bg_haze, suppress_bg_micro_noise, suppress_outer_border_spike, BorderMask,
         DmlFailure,
     };
+
+    #[test]
+    fn directml_requires_confirmed_assignment_and_allows_mixed_graphs() {
+        let source = "session_state.cc:1310 onnxruntime::VerifyEachNodeIsAssignedToAnEp";
+        let dml = " All nodes placed on [DmlExecutionProvider]. Number of nodes: 1";
+        assert!(super::is_dml_placement(source, dml));
+        assert!(super::is_dml_placement(source, " Node(s) placed on [DmlExecutionProvider]. Number of nodes: 8"));
+        assert!(!super::is_dml_placement(source, " All nodes placed on [CPUExecutionProvider]. Number of nodes: 3048"));
+        assert!(!super::is_dml_placement(source, " All nodes placed on [DmlExecutionProvider]. Number of nodes: 0"));
+        assert!(!super::is_dml_placement(source, "DmlExecutionProvider"));
+        assert!(!super::is_dml_placement("other", dml));
+    }
+
+    #[test]
+    fn cpu_auto_threads_respect_restricted_small_masks_only() {
+        use super::session_threads;
+        assert_eq!(session_threads(0, false, Some((8, 15))), 1);
+        assert_eq!(session_threads(0, false, Some((9, 15))), 2);
+        assert_eq!(session_threads(0, false, Some((3, 3))), 0);
+        assert_eq!(session_threads(0, false, Some((7, 15))), 0);
+        assert_eq!(session_threads(0, false, None), 0);
+        assert_eq!(session_threads(0, true, Some((3, 15))), 0);
+        assert_eq!(session_threads(1, false, Some((3, 15))), 1);
+    }
+
+    #[test]
+    fn session_commit_is_rechecked_for_cpu_after_gpu_failure() {
+        let enough_for_gpu = Some(3200_u64 << 20);
+        assert!(super::session_commit_ready(true, enough_for_gpu));
+        assert!(!super::session_commit_ready(false, enough_for_gpu));
+        assert!(!super::session_commit_ready(true, Some(0)));
+        let mut readings = [enough_for_gpu, Some(4992_u64 << 20)].into_iter();
+        crate::wait_for_memory(|| super::session_commit_ready(false, readings.next().unwrap())).unwrap();
+        assert_eq!(readings.len(), 0);
+        assert!(crate::wait_for_memory(|| super::session_commit_ready(false, enough_for_gpu)).is_err());
+    }
 
     #[test]
     fn border_spike_suppresses_corner_and_edge_spikes_on_zero_background() {
@@ -2441,6 +2580,23 @@ mod tests {
     }
 
     #[test]
+    fn cut_never_increases_opacity_even_after_levels_or_a_second_pass() {
+        let source = image::RgbaImage::from_fn(32, 32, |x, _| {
+            image::Rgba([214, 52, 33, [0, 64, 128, 255][x as usize % 4]])
+        });
+        for raw in [false, true] {
+            let mut input = image::DynamicImage::ImageRgba8(source.clone());
+            for _ in 0..2 {
+                let result = finish_frame(vec![1.0; 1024], None, &input, true, raw);
+                for (p, original) in result.pixels().zip(source.pixels()) {
+                    assert_eq!(p[3], original[3]);
+                }
+                input = image::DynamicImage::ImageRgba8(result);
+            }
+        }
+    }
+
+    #[test]
     fn finish_frame_cleans_haze_before_de_fringe_preventing_color_bleed() {
         let (w, h) = (32u32, 32u32);
         let mut rgb = image::RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
@@ -2476,7 +2632,10 @@ mod tests {
 
 #[cfg(test)]
 mod strip_probe {
-    use super::{apply_de_fringe, apply_de_fringe_strips};
+    use super::{
+        apply_de_fringe, apply_de_fringe_blocks, de_fringe_radius, fringe_plan, live_fringe_plan,
+        FringePlan,
+    };
     use image::{Rgba, RgbaImage};
 
     fn sample(width: u32, height: u32) -> RgbaImage {
@@ -2495,16 +2654,75 @@ mod strip_probe {
         let source = sample(width, height);
         let radius = 12usize;
         let mut whole = source.clone();
-        apply_de_fringe(&mut whole, radius);
+        apply_de_fringe(&mut whole, radius, true);
         for strip in [128usize, 512usize, height as usize] {
             let mut tiled = source.clone();
-            apply_de_fringe_strips(&mut tiled, radius, strip);
+            apply_de_fringe_blocks(&mut tiled, radius, FringePlan {
+                block: (31, strip as u32), parallel: strip != 128, bytes: 0,
+            });
             assert_eq!(
                 whole.as_raw(),
                 tiled.as_raw(),
                 "strip={strip} de-fringe differs from the whole-frame result"
             );
         }
+    }
+    #[test]
+    fn fringe_replans_when_runtime_memory_drops() {
+        let plan = |mib: u64| live_fringe_plan(4096, 4096, 4 << 30, mib << 20);
+        let full = plan(1792u64).unwrap();
+        assert!(full.parallel);
+        assert_eq!(full.bytes, 1792 << 20);
+        let serial = plan(1229).unwrap();
+        assert!(!serial.parallel);
+        assert_eq!(serial.block, (4096, 4096));
+        assert_eq!(serial.bytes, 1024 << 20);
+        for mib in [100, 128, 512] {
+            let tiled = plan(mib).unwrap();
+            assert!(tiled.block.0 < 4096 && tiled.bytes <= mib << 20);
+            assert!(tiled.bytes > 64 << 20);
+        }
+        assert!(plan(64).is_none());
+        for (w, h) in [(5000, 1000), (20000, 1000), (4000, 4000), (4096, 40)] {
+            let reserved = fringe_plan(w, h, 4 << 30).unwrap();
+            for room in [64u64, 128, 200, 400, 1000, 2000].map(|m| m << 20) {
+                if let Some(p) = live_fringe_plan(w, h, 4 << 30, room) {
+                    assert!(p.bytes <= room.min(reserved.bytes));
+                } else {
+                    assert!(reserved.bytes > room);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fringe_replanned_blocks_match_the_full_image() {
+        let original = RgbaImage::from_fn(540, 327, |x, y| {
+            image::Rgba([(x / 3) as u8, (y / 2) as u8, ((x+y) / 4) as u8, ((3*x+y)%256) as u8])
+        });
+        let radius = de_fringe_radius(540);
+        let mut reference = original.clone();
+        apply_de_fringe(&mut reference, radius, true);
+        for mib in [12u64, 6] {
+            let p = live_fringe_plan(540, 327, 1 << 30, mib << 20).unwrap();
+            assert_eq!(p.block == original.dimensions(), mib == 12);
+            let mut output = original.clone();
+            apply_de_fringe_blocks(&mut output, radius, p);
+            let delta = reference.as_raw().iter().zip(output.as_raw()).map(|(a,b)| a.abs_diff(*b)).max();
+            assert_eq!(delta, Some(0));
+        }
+    }
+
+    #[test]
+    fn fringe_budget_respects_margins_and_short_frames() {
+        let budget = 4 << 30;
+        assert_eq!(fringe_plan(5000, 100, budget).unwrap().block, (5000, 100));
+        assert_eq!(fringe_plan(20000, 1000, budget).unwrap().block.1, 1000);
+        for (w, h) in [(20000, 1000), (1000, 20000), (10000, 5000), (8192, 8192)] {
+            let plan = fringe_plan(w, h, budget).unwrap();
+            assert!(plan.bytes <= (512 << 20) + u64::from(w) * u64::from(h) * 4);
+        }
+        assert!(fringe_plan(32768, 32768, 256 << 20).is_none());
     }
 }
 

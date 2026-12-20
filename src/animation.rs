@@ -1,4 +1,4 @@
-//! Animation is opt-in for stills. Animated sources never silently become stills.
+//! Preserve every frame, whether exporting stills or assembling an animation.
 use super::*;
 use anyhow::{bail, ensure};
 use image::{AnimationDecoder, Delay, DynamicImage, ImageDecoder, RgbaImage};
@@ -19,6 +19,9 @@ pub(super) struct Options {
     pub apng: bool,
     pub dpi: bool,
     pub cut_options: bool,
+    pub provider_named: bool,
+    // Preserve the supplied batch layout even if only one file survives preflight.
+    pub batch: bool,
 }
 
 pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
@@ -29,8 +32,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Frame time in ms. Photos default to 1000 ms (1 s). GIF step 10 ms",
             "Total plays. 0 = forever, 1 = once",
             "Optional shortcut for separate PNG frames",
-            "Two or more photos → one file. APNG uses .png",
-            "Separate images. Plain SeaMaestro.exe → JPEG Q85. Size only → keep animation",
+            "One GIF per folder. APNG uses .png",
+            "Frames. Size alone also gives JPEG Q85 · Progressive.",
             "Only explicit Cut removes the background on every frame",
         ],
         Ru => [
@@ -38,8 +41,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Время кадра в мс. Для фото по умолчанию 1000 мс (1 с). Шаг GIF 10 мс",
             "Число показов. 0 = бесконечно, 1 = один раз",
             "Необязательная команда для извлечения кадров в PNG",
-            "От двух фото → один файл. APNG сохраняется как .png",
-            "Отдельные кадры. SeaMaestro.exe → JPEG Q85. Только размер → сохранить анимацию",
+            "Один GIF на папку. APNG сохраняется как .png",
+            "Кадры. Если задан только размер, тоже JPEG Q85 · Progressive.",
             "Удаление фона каждого кадра только по явной команде Cut",
         ],
         Uk => [
@@ -47,8 +50,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Тривалість кадру в мс. Для фото типово 1000 мс (1 с). Крок GIF 10 мс",
             "Кількість показів. 0 = без кінця, 1 = один раз",
             "Необов’язкова команда для видобування кадрів у PNG",
-            "Від двох фото → один файл. APNG зберігається як .png",
-            "Окремі кадри. SeaMaestro.exe → JPEG Q85. Лише розмір → зберегти анімацію",
+            "Один GIF на папку. APNG зберігається як .png",
+            "Кадри. Якщо задано лише розмір, теж JPEG Q85 · Progressive.",
             "Видалення тла кожного кадру лише за явною командою Cut",
         ],
         De => [
@@ -56,8 +59,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Bilddauer in ms. Fotos standardmäßig 1000 ms (1 s). GIF in 10-ms-Schritten",
             "Durchläufe. 0 = endlos, 1 = einmal",
             "Optionaler Kurzbefehl für einzelne PNG-Bilder",
-            "Ab zwei Fotos → eine Datei. APNG wird als .png gespeichert",
-            "Einzelbilder. SeaMaestro.exe → JPEG Q85. Nur Größe → Animation behalten",
+            "Eine GIF-Datei pro Ordner. APNG nutzt .png",
+            "Einzelbilder. Nur Größe ergibt ebenfalls JPEG Q85 · Progressive.",
             "Nur mit explizitem Cut den Hintergrund jedes Bildes entfernen",
         ],
         Es => [
@@ -65,8 +68,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Duración en ms. Fotos por defecto 1000 ms (1 s). GIF en pasos de 10 ms",
             "Reproducciones. 0 = sin fin, 1 = una vez",
             "Atajo opcional para extraer cuadros PNG",
-            "Desde dos fotos → un archivo. APNG se guarda como .png",
-            "Fotogramas sueltos. SeaMaestro.exe → JPEG Q85. Solo tamaño → conservar animación",
+            "Un GIF por carpeta. APNG usa .png",
+            "Fotogramas. Solo tamaño también da JPEG Q85 · Progressive.",
             "Solo con Cut explícito se quita el fondo de cada cuadro",
         ],
         Fr => [
@@ -74,8 +77,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Durée en ms. Photos par défaut 1000 ms (1 s). GIF par pas de 10 ms",
             "Lectures. 0 = sans fin, 1 = une fois",
             "Raccourci facultatif pour extraire les images en PNG",
-            "Deux photos ou plus → un fichier. APNG est enregistré en .png",
-            "Images séparées. SeaMaestro.exe → JPEG Q85. Taille seule → garder l’animation",
+            "Un GIF par dossier. APNG utilise .png",
+            "Images séparées. Taille seule → JPEG Q85 · Progressive.",
             "Seul Cut explicite retire le fond de chaque image",
         ],
         El => [
@@ -83,8 +86,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Διάρκεια σε ms. Φωτογραφίες 1000 ms (1 s) από προεπιλογή. Βήμα GIF 10 ms",
             "Προβολές. 0 = συνεχώς, 1 = μία φορά",
             "Προαιρετική συντόμευση για καρέ PNG",
-            "Δύο ή περισσότερες φωτογραφίες → ένα αρχείο. Το APNG αποθηκεύεται ως .png",
-            "Μεμονωμένα καρέ. SeaMaestro.exe → JPEG Q85. Μόνο μέγεθος → διατήρηση κίνησης",
+            "Ένα GIF ανά φάκελο. APNG με κατάληξη .png",
+            "Χωριστά καρέ. Μόνο μέγεθος → JPEG Q85 · Progressive.",
             "Αφαίρεση φόντου κάθε καρέ μόνο με ρητή επιλογή Cut",
         ],
         Fil => [
@@ -92,8 +95,8 @@ pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
             "Tagal sa ms. Default sa larawan ang 1000 ms (1 s). Tig-10 ms para sa GIF",
             "Mga pag-play. 0 = walang hanggan, 1 = isang beses",
             "Opsyonal na utos para sa hiwalay na PNG",
-            "Dalawang larawan o higit pa → isang file. .png ang gamit ng APNG",
-            "Mga larawan. SeaMaestro.exe → JPEG Q85. Laki lang → panatilihin ang animasyon",
+            "Isang GIF bawat folder. .png ang gamit ng APNG",
+            "Mga hiwalay na frame. Kapag laki lang, JPEG Q85 · Progressive din.",
             "Gamitin ang Cut para alisin ang likuran sa bawat frame",
         ],
     }
@@ -172,10 +175,42 @@ fn inspect<R: BufRead + Seek>(mut r: R) -> Result<Option<Info>> {
                     r.read_exact(&mut chunk)?;
                     let count = u32::from_be_bytes(chunk[..4].try_into().unwrap());
                     ensure!(count > 0, "APNG frame count");
+                    let plays = u32::from_be_bytes(chunk[4..].try_into().unwrap());
+                    r.seek_relative(4)?;
+                    let mut controls = 0u32;
+                    let mut has_data = false;
+                    let mut idat = false;
+                    loop {
+                        r.read_exact(&mut chunk).context("APNG IEND")?;
+                        let size = u32::from_be_bytes(chunk[..4].try_into().unwrap());
+                        match &chunk[4..] {
+                            b"fcTL" => {
+                                ensure!(size == 26 && controls < count && (controls == 0 || has_data), "APNG fcTL");
+                                controls += 1;
+                                has_data = false;
+                            }
+                            b"IDAT" => {
+                                ensure!(controls <= 1, "APNG IDAT");
+                                idat = true;
+                                has_data |= controls == 1 && size > 0;
+                            }
+                            b"fdAT" => {
+                                ensure!(controls > 0 && idat && size >= 4, "APNG fdAT");
+                                has_data |= size > 4;
+                            }
+                            b"acTL" => anyhow::bail!("APNG acTL"),
+                            b"IEND" => {
+                                ensure!(size == 0 && controls == count && has_data && idat, "APNG {controls}/{count}");
+                                break;
+                            }
+                            _ => {}
+                        }
+                        r.seek_relative(i64::from(size) + 4)?;
+                    }
                     return Ok(Some(Info {
                         format: Png,
                         count,
-                        plays: u32::from_be_bytes(chunk[4..].try_into().unwrap()),
+                        plays,
                     }));
                 }
                 b"IDAT" | b"IEND" => break,
@@ -318,6 +353,13 @@ fn validate(base: &Config, info: Option<Info>) -> Result<Config> {
     Ok(c)
 }
 
+#[test]
+fn natural_sort_keeps_leading_zero_ties_deterministic() {
+    let mut names = ["10", "02", "000", "00", "2", "0"];
+    names.sort_by(|x, y| natural(x, y));
+    assert_eq!(names, ["0", "00", "000", "02", "2", "10"]);
+}
+
 fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering::Equal;
     let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
@@ -346,29 +388,70 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn file_info(path: &Path) -> Result<Option<Info>> {
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "gif" | "webp" | "png" | "apng") {
+    // A drag-and-drop input can have any extension. Read a short signature
+    // before allocating a buffered reader for an animation container.
+    let mut file = fs::File::open(fs_path(path))?;
+    let mut head = [0; 12];
+    if file.read_exact(&mut head).is_err()
+        || !(head.starts_with(b"GIF8") || head.starts_with(b"\x89PNG\r\n\x1a\n")
+            || (head.starts_with(b"RIFF") && &head[8..] == b"WEBP"))
+    {
         return Ok(None);
     }
-    let file = fs::File::open(fs_path(path))?;
     ensure!(
         file.metadata()?.len() <= MAX_INPUT_SIZE,
         "{}",
-        msg()
-            .err_too_large
-            .replace("{}", &path.display().to_string())
+        msg().err_too_large.replace("{}", &path.display().to_string())
     );
+    file.rewind()?;
     inspect(BufReader::new(file))
+}
+
+// Reserve short, unique album names first. For the remaining GIFs, add
+// the nearest parent, then another level only where names still collide.
+// Resolve each level together so drag order cannot decide who gets a name.
+fn qualify_gif_names(
+    targets: &mut [PathBuf],
+    mut pending: Vec<(usize, PathBuf)>,
+    mut reserved: HashSet<String>,
+) {
+    let mut depth = 1;
+    while !pending.is_empty() {
+        let mut counts = HashMap::new();
+        for (i, folder) in &pending {
+            let mut parts: Vec<_> = folder
+                .ancestors()
+                .filter_map(Path::file_name)
+                .take(depth + 1)
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            parts.reverse();
+            if parts.len() <= depth {
+                // A drive root has no parent name. Different drives or
+                // literal underscores can also flatten to the same stem.
+                let id = crc32fast::hash(path_key(folder).as_bytes());
+                parts.push(format!("{id:08x}"));
+            }
+            targets[*i].set_file_name(format!("{}.gif", cap_name_parts(&parts)));
+            *counts.entry(normalized_path_key(&targets[*i])).or_insert(0) += 1;
+        }
+        pending.retain(|(i, folder)| {
+            let key = normalized_path_key(&targets[*i]);
+            if counts[&key] == 1 && reserved.insert(key) {
+                return false;
+            }
+            // Once the path is exhausted, publication still guarantees
+            // no replacement, even in the event of a hash collision.
+            folder.ancestors().nth(depth).is_some()
+        });
+        depth += 1;
+    }
 }
 
 // Classify the batch before ordinary --max / PDF / Cut workers start.
 // CLI and renamed EXEs share the same decisions. A named WebP target means
 // still frames unless the user also asks for an animation.
-pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bool> {
+pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Result<bool> {
     // A bad path cannot turn a batch into a single-file replacement.
     let directory = inputs.directory_output();
     let original_count = inputs.entries.len();
@@ -381,11 +464,21 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
         Err(err) => {
             eprintln!("  {} {} — {err:#}", msg().mayday_captain, entry.file.display());
             HAD_ERRORS.store(true, Ordering::Relaxed);
+            if base.merge {
+                let parent = entry.file.parent().unwrap_or(Path::new("."));
+                *std::sync::Arc::make_mut(&mut base.missing_pages)
+                    .entry(normalized_path_key(parent)).or_default() += 1;
+            }
+            inputs.failed_files.push(entry.clone());
             inputs.error_count += 1;
             false
         }
     });
     let animated = infos.iter().filter(|i| i.is_some()).count();
+    let rejected = original_count - inputs.entries.len();
+    if rejected > 0 {
+        base.motion.batch = directory;
+    }
     let out = base.output.as_deref().map(Path::new);
     let probe = base.output.as_deref().map(probe_output_destination).transpose()?;
     let file_target = out.filter(|p| !matches!(probe, Some(DestProbe::Dir))
@@ -393,180 +486,386 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
     let extension = file_target.and_then(|p| p.extension()?.to_str());
     let output_format = extension.and_then(|e| ImageFormat::from_str(&e.to_ascii_lowercase()));
     let mut resolved = base.clone();
-    let gif = if base.motion.named {
-        base.format == Gif
-    } else {
-        output_format == Some(Gif)
-    };
-    let apng = base.motion.apng
-        || (!base.motion.named && extension.is_some_and(|s| s.eq_ignore_ascii_case("apng")));
-    if base.motion.animate && (base.motion.frames || (animated > 0 && animated != infos.len())) {
-        return Err(conflict(base, "--animate · --frames / GIF / APNG / WebP"));
+    let apng_ext = extension.is_some_and(|s| s.eq_ignore_ascii_case("apng"));
+    if !base.motion.named {
+        if let Some(fmt) = output_format {
+            resolved.format = fmt;
+            resolved.motion.named = true;
+            resolved.motion.apng = apng_ext;
+        }
     }
-    let assemble = animated == 0 && (base.motion.animate || (original_count >= 2 && (gif || apng)));
-    if assemble && (infos.len() < 2 || inputs.error_count > 0) {
-        return Err(conflict(base, "--animate · ≥ 2"));
+    let gif = resolved.motion.named && resolved.format == Gif;
+    let apng = resolved.motion.apng;
+    if base.motion.animate && base.motion.frames {
+        return Err(conflict(base, "--animate / --frames"));
+    }
+    // A folder is the unit of a GIF. Other slideshow formats use the same
+    // grouping when photos are present. Independent APNG/WebP transcodes
+    // retain their per-clip behavior.
+    let photos_present = animated < infos.len();
+    // A lone still remains on the photo pipeline (including trim, metadata
+    // and --max). A failed batch must not become an explicit replacement.
+    let single_photo = !directory && animated == 0 && !requested(base);
+    if single_photo {
+        return Ok(false);
+    }
+    let folder_key = |entry: &InputEntry| {
+        normalized_path_key(entry.file.parent().unwrap_or_else(|| Path::new(".")))
+    };
+    let failed_folders: HashSet<_> = inputs.failed_files.iter().map(folder_key).collect();
+    let single_failed_album = failed_folders.len() == 1 && inputs.error_count == inputs.failed_files.len()
+        && inputs.entries.iter().all(|e| failed_folders.contains(&folder_key(e)));
+    let recover_loose_clips = !inputs.any_dir_supplied && !photos_present && single_failed_album;
+    let assemble = (gif && !recover_loose_clips) || (photos_present && (base.motion.animate || apng));
+    let incomplete_albums = assemble && inputs.error_count > 0;
+    if assemble && gif && single_failed_album {
+        return Ok(true);
+    }
+    if assemble && (infos.is_empty() || (incomplete_albums &&
+        (!gif || inputs.failed_files.len() != inputs.error_count))) {
+        return Err(conflict(base, "GIF / APNG / --animate"));
+    }
+    if assemble && base.motion.frames {
+        return Err(conflict(base, "--frames / GIF / APNG"));
     }
     if animated == 0 && !assemble && !requested(base) {
         return Ok(false);
     }
-    // Dropping an animation on the plain EXE follows the normal JPEG preset.
-    // A size-only preset still resizes the animation in its source format.
-    if animated > 0 && !base.motion.named && !requested(base)
-        && !base.motion.explicit_cut && base.target_size.is_none()
-        && !base.lossless && output_format.is_none()
-    {
-        resolved.format = Jpeg;
-        resolved.motion.named = true;
-        resolved.motion.frames = true;
-    }
-    resolved.motion.animate = assemble;
-    if animated > 0
-        && base.motion.named
-        && !apng
-        && !base.motion.animate
-        && matches!(base.format, Png | Jpeg | WebP)
-    {
-        resolved.motion.frames = true;
-    }
-    let many = !assemble && directory;
-    let explicit = !many && !resolved.motion.frames && file_target.is_some();
-    if let Some(fmt) = output_format.filter(|_| explicit && !base.motion.named) {
-        resolved.format = fmt;
-        resolved.motion.named = true;
-    }
-    let mut jobs = Vec::new();
-    for (entry, info) in inputs.entries.iter().zip(infos) {
-        if info.is_some() || assemble || requested(base) {
-            let c = validate(&resolved, info).inspect_err(|_| banner(&resolved))?;
-            jobs.push((entry, info, c));
+    if let Some(fmt) = output_format {
+        if fmt != resolved.format || (apng_ext && !apng && !base.motion.animate) {
+            return Err(conflict(base, "--format / --output"));
         }
     }
-    if jobs.is_empty() {
+    if animated > 0 && !resolved.motion.named && !requested(base) {
+        resolved.format = if base.cut && (base.motion.explicit_cut || photos_present) { Png } else { Jpeg };
+        resolved.motion.named = true;
+    }
+    resolved.motion.frames |= animated > 0 && resolved.motion.named && !apng
+        && !base.motion.animate && matches!(resolved.format, Png | Jpeg | WebP);
+    resolved.motion.animate = assemble;
+    if resolved.baseline {
+        if !resolved.motion.named {
+            resolved.format = if resolved.motion.frames { Png } else { Gif };
+        }
+        crate::validate_jpeg_mode(&resolved)?;
+    }
+    let has_stills = photos_present && !assemble && (!requested(base) || (animated > 0 && base.motion.frames));
+    if animated == 0 && base.motion.frames {
+        return Err(conflict(base, "--frames → GIF / APNG / WebP"));
+    }
+    if has_stills && base.motion.frames && !base.motion.named {
+        base.format = Png;
+    }
+    if has_stills && base.cut && !base.motion.explicit_cut {
+        resolved.motion.cut_options = false;
+    }
+    let mut jobs: Vec<Vec<(&InputEntry, Option<Info>)>> = Vec::new();
+    let mut folders = HashMap::new();
+    let mut skipped = 0;
+    for (entry, &info) in inputs.entries.iter().zip(&infos) {
+        if assemble {
+            let index = *folders.entry(folder_key(entry)).or_insert_with(|| {
+                jobs.push(Vec::new());
+                jobs.len() - 1
+            });
+            jobs[index].push((entry, info));
+        } else if info.is_some() || !has_stills {
+            jobs.push(vec![(entry, info)]);
+        }
+    }
+    if incomplete_albums {
+        for entry in &inputs.failed_files {
+            folders.entry(folder_key(entry)).or_insert_with(|| {
+                jobs.push(vec![(entry, None)]);
+                jobs.len() - 1
+            });
+        }
+    }
+    let many = if assemble { jobs.len() > 1 } else { directory };
+    let explicit = !many && !resolved.motion.frames && file_target.is_some();
+    let template = file_target.filter(|_| !many && resolved.motion.frames && output_format.is_some());
+    // Validate before writing. A shared document or budget must remain whole.
+    // Independent photo conversions can finish even if a clip is incompatible.
+    let mut planned = Vec::new();
+    for mut group in jobs {
+        if assemble && group.iter().all(|(entry, _)| !entry.direct_file) {
+            group.sort_by(|x,y| natural(&path_key(&x.0.file), &path_key(&y.0.file)));
+        }
+        let info = if assemble { None } else { group[0].1 };
+        match validate(&resolved, info) {
+            Ok(c) => planned.push((group, c)),
+            Err(err) if has_stills && !base.merge && base.max_bytes.is_none() => {
+                eprintln!("  {} {} — {err:#}", msg().mayday_captain, group[0].0.file.display());
+                HAD_ERRORS.store(true, Ordering::Relaxed);
+                skipped += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if planned.is_empty() {
+        if skipped > 0 {
+            inputs.error_count += skipped;
+            let mut it = infos.iter();
+            inputs.entries.retain(|_| it.next().unwrap().is_none());
+            base.motion.batch = true;
+            inputs.any_dir_supplied = true;
+        }
         return Ok(false);
     }
-    if assemble && inputs.any_dir_supplied {
-        jobs.sort_by(|x, y| natural(&path_key(&x.0.file), &path_key(&y.0.file)));
-    }
     if let Some(p) = out {
+        if many && file_target.is_some() && output_format.is_some() {
+            return Err(conflict(base, "--output <DIR>"));
+        }
         if matches!(probe, Some(DestProbe::Other)) {
             bail!("{}", msg().err_output_unresolved.replacen("{}", &p.display().to_string(), 1))
         }
-        if explicit {
+        if explicit || template.is_some() {
+            if animated > 0 && directory && matches!(probe, Some(DestProbe::File)) {
+                return Err(conflict(base, "--output <DIR>"));
+            }
             check_target_against_originals(p, matches!(probe, Some(DestProbe::File)), &inputs.entries)?;
-            if output_format.is_some_and(|fmt| fmt != jobs[0].2.format) {
+            if output_format.is_some_and(|fmt| fmt != planned[0].1.format) {
                 return Err(conflict(base, "--format / --output"));
             }
         } else if matches!(probe, Some(DestProbe::File)) {
             bail!(
                 "{}",
-                msg()
-                    .err_output_not_dir
-                    .replacen("{}", &p.display().to_string(), 1)
+                msg().err_output_not_dir.replacen("{}", &p.display().to_string(), 1)
             )
         }
     }
     let m = msg();
-    let mut errors = inputs.error_count;
+    let mut errors = inputs.error_count + skipped;
+    let clip_paths: HashSet<_> = inputs.entries.iter().zip(&infos)
+        .filter(|(_, info)| info.is_some()).map(|(entry, _)| entry.file.clone()).collect();
+    let separate = !assemble && (original_count > 1 || inputs.supplied_count > 1);
+    let mut destinations = HashMap::new();
+    let mut stills = Vec::new();
+    let mut roots = Vec::new();
+    // Use the ordinary directory planner for the complete batch, before
+    // removing any clips. A single explicit frame directory is used as given.
+    let plan = !assemble && (has_stills || (many && resolved.motion.frames)
+        || (out.is_none() && (resolved.motion.frames || many)));
+    if plan {
+        let mut layout = base.clone();
+        layout.output_is_dir = out.is_some();
+        layout.motion.batch = true;
+        if !has_stills {
+            layout.cut = planned[0].1.cut;
+        }
+        let pools = partition_into_pools(inputs.entries.clone());
+        let (tasks, bases) = plan_multi_pool_tasks(&pools, &layout)?;
+        roots = bases;
+        for (src, dst) in tasks {
+            if clip_paths.contains(&src) {
+                destinations.insert(src, dst.parent().context("output directory")?.to_owned());
+            } else {
+                stills.push((src, dst));
+            }
+        }
+    }
+    let mut reserved: HashSet<String> = stills.iter()
+        .map(|(_, p)| normalized_path_key(p)).collect();
+    // A virtual clip folder must not swallow a real subfolder of the
+    // same name, even if neither has been created yet.
+    for parent in destinations.values().map(PathBuf::as_path)
+        .chain(stills.iter().filter_map(|(_, path)| path.parent())) {
+        for ancestor in parent.ancestors() {
+            if !reserved.insert(normalized_path_key(ancestor)) { break; }
+        }
+    }
+    let mut targets = Vec::new();
+    let mut albums = HashMap::new();
+    if assemble && out.is_none() {
+        // Follow the normal drop location (beside a folder, inside the
+        // directory of loose files). Share a root across sibling albums.
+        let mut used = HashSet::new();
+        let mut album_entries = inputs.entries.clone();
+        album_entries.extend_from_slice(&inputs.failed_files);
+        for pool in partition_into_pools(album_entries) {
+            let anchor = if pool.entries.iter().any(|e| is_on_removable_drive(&e.root)) {
+                exe_dir()
+            } else {
+                find_common_parent(pool.entries.iter().map(|e| {
+                    let root = normalize_path(&e.root);
+                    if e.direct_file { root } else { root.parent().unwrap_or(&root).to_owned() }
+                }))
+            };
+            let dir = unique_output_dir_reserved(&anchor.join("SeaMaestroResized"), &mut used)?;
+            albums.insert(pool.key, dir);
+        }
+    }
+    for (group, c) in &planned {
+        let entry = group[0].0;
+        let stem = entry.file.file_stem().unwrap_or_default().to_string_lossy();
+        let parent = destinations.get(&entry.file).map(PathBuf::as_path).or(out);
+        let target = if c.motion.frames {
+            let dir = parent.context("--frames → --output <DIR>")?;
+            if separate {
+                let base_name = if stem.is_empty() || stem == "." || stem == ".." {
+                    "animation"
+                } else {
+                    &stem
+                };
+                unique_output_dir_reserved(&dir.join(base_name), &mut reserved)?
+            } else {
+                dir.to_owned()
+            }
+        } else if explicit {
+            file_target.unwrap().to_owned()
+        } else if assemble {
+            let folder = normalize_path(entry.file.parent().unwrap_or_else(|| Path::new(".")));
+            let album = folder.file_name().unwrap_or_else(|| std::ffi::OsStr::new("animation"));
+            let dir = out.unwrap_or_else(|| albums[&pool_key(&entry.root)].as_path());
+            dir.join(format!("{}.{}", album.to_string_lossy(), c.format.extension()))
+        } else {
+            let suffix = if c.keep_names { "" } else { "_animated" };
+            let name = format!("{stem}{suffix}.{}", c.format.extension());
+            parent.map_or_else(|| entry.file.with_file_name(&name), |dir| dir.join(&name))
+        };
+        targets.push(target);
+    }
+    if assemble && many {
+        let mut by_target: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, path) in targets.iter().enumerate() {
+            by_target.entry(normalized_path_key(path)).or_default().push(i);
+        }
+        let source_folder = |i: usize| {
+            let file = &planned[i].0[0].0.file;
+            normalize_path(file.parent().unwrap_or_else(|| Path::new(".")))
+        };
+        let collisions = by_target.values().filter(|v| v.len() > 1);
+        if planned[0].1.format == Gif {
+            let pending = collisions.flatten().map(|&i| (i, source_folder(i))).collect();
+            qualify_gif_names(&mut targets, pending, by_target.into_keys().collect());
+        } else {
+            for indices in collisions {
+                let parents: Vec<_> = indices.iter().map(|&i| {
+                    let folder = source_folder(i);
+                    folder.parent().unwrap_or(&folder).to_owned()
+                }).collect();
+                let shared = find_common_parent(&parents);
+                for (&i, parent) in indices.iter().zip(parents) {
+                    let relative = parent.strip_prefix(&shared).unwrap_or_else(|_| Path::new(""));
+                    let target = &mut targets[i];
+                    let dir = target.parent().context("output directory")?;
+                    *target = dir.join(relative).join(target.file_name().context("album name")?);
+                }
+            }
+        }
+    }
+    if incomplete_albums {
+        (planned, targets) = planned.into_iter().zip(targets)
+            .filter(|((group, _), _)| !failed_folders.contains(&folder_key(group[0].0)))
+            .unzip();
+        if planned.is_empty() {
+            return Ok(true);
+        }
+    }
+    let total = planned.len() + stills.len();
+    let mut frame_count = 0u64;
     let mut before = 0u64;
     let mut after = 0u64;
-    let mut previous = None;
     let start = std::time::Instant::now();
-    for (index, (entry, info, c)) in jobs.iter().enumerate() {
-        let stem = entry.file.file_stem().unwrap_or_default().to_string_lossy();
-        let name = if c.motion.frames {
-            format!("{stem}_frames")
-        } else if assemble {
-            format!("animation.{}", c.format.extension())
-        } else if c.keep_names {
-            format!("{stem}.{}", c.format.extension())
-        } else {
-            format!("{stem}_animated.{}", c.format.extension())
+    let cfg = &planned[0].1;
+    let parts = || planned.iter().flat_map(|(group, _)| group.iter().map(|(_, i)| *i));
+    let frames = parts().map(|i| u64::from(i.map_or(1, |v| v.count))).sum::<u64>();
+    let mode = if cfg.motion.frames { m.extract_frames }
+        else if assemble && planned.iter().any(|(g, _)| g.len() > 1 || g[0].1.is_none()) {
+            m.slideshow
+        } else { m.keep_animation };
+    let mut formats = Vec::new();
+    for info in parts().flatten() {
+        let name = match info.format { Gif => "GIF", Png => "APNG", _ => "WebP" };
+        if !formats.contains(&name) { formats.push(name); }
+    }
+    let heading = format!("{}:", label(cfg.lang));
+    let action = if formats.is_empty() { mode.to_owned() }
+        else { format!("{} · {mode}", formats.join(" / ")) };
+    let mut rows = vec![(heading.as_str(), action), (m.label_frames, frames.to_string())];
+    if !stills.is_empty() {
+        let photo = if base.cut && !cfg.cut { format!("{} · --cut", stills.len()) } else { stills.len().to_string() };
+        rows.push((m.cut_photo, photo));
+    }
+    if !cfg.motion.frames {
+        let unit = match cfg.lang { lang::Lang::Ru | lang::Lang::Uk => "мс", _ => "ms" };
+        let delay = match cfg.motion.delay {
+            Some(ms) => format!("{ms} {unit}"),
+            None if formats.is_empty() => format!("1000 {unit}"),
+            None if parts().any(|i| i.is_none()) => format!("1000 {unit} + {}", m.original_timing),
+            None => m.original_timing.to_owned(),
         };
-        let target = match out {
-            Some(p) if explicit || (c.motion.frames && !many && !fs_path(p).exists()) => {
-                p.to_owned()
-            }
-            Some(p) => p.join(name),
-            None if assemble && !entry.direct_file && entry.root.file_name().is_some() => {
-                let folder = entry.root.file_name().unwrap().to_string_lossy();
-                entry.root.with_file_name(format!("{folder}_{name}"))
-            }
-            None => entry.file.with_file_name(name),
-        };
-        let photos: Vec<_> = if assemble {
-            jobs.iter().map(|j| j.0.file.as_path()).collect()
-        } else {
-            vec![entry.file.as_path()]
-        };
-        let count = info.map_or(photos.len() as u32, |i| i.count);
+        rows.push((m.label_delay, delay));
+        let mut loops = planned.iter().map(|(g, c)| c.motion.plays.map(u32::from)
+            .unwrap_or_else(|| if g.len() == 1 { g[0].1.map_or(0, |i| i.plays) } else { 0 }));
+        let first = loops.next().unwrap();
+        let plays = if !loops.all(|n| n == first) { m.original_timing.to_owned() }
+            else if first == 0 { "∞".into() } else { first.to_string() };
+        rows.push((m.label_plays, plays));
+    }
+    banner_with(cfg, &rows);
+    captain_log(total);
+    #[cfg(feature = "bg")]
+    if cfg.cut { cut::init_ort()?; }
+    let cut = cfg.cut || (!stills.is_empty() && base.cut);
+    let pb = make_progress_bar(usize::try_from(frames)?.saturating_add(stills.len()), cut);
+    let log = |line: String| match &pb {
+        Some(bar) => bar.println(line),
+        None => eprintln!("{line}"),
+    };
+    let mut position = 0u64;
+    for (index, ((group, c), target)) in planned.iter().zip(targets).enumerate() {
+        let (entry, first) = group[0];
+        let info = if group.len() == 1 { first } else { None };
+        let photos: Vec<_> = group.iter().map(|j| j.0.file.as_path()).collect();
+        let count = group.iter().try_fold(0u32, |n, (_, i)| {
+            n.checked_add(i.map_or(1, |v| v.count)).context("too many frames")
+        })?;
         let plays = c
             .motion
             .plays
             .map(u32::from)
             .unwrap_or_else(|| info.map_or(0, |i| i.plays));
-        let mode = if c.motion.frames { m.extract_frames }
-            else if assemble { m.slideshow } else { m.keep_animation };
-        if previous != Some(*info) {
-            let action = match info {
-                Some(i) => format!("{} · {mode}", match i.format {
-                    Gif => "GIF", Png => "APNG", _ => "WebP",
-                }),
-                None => mode.to_string(),
-            };
-            let heading = format!("{}:", label(c.lang));
-            let mut rows = vec![(heading.as_str(), action), (m.label_frames, count.to_string())];
-            if !c.motion.frames {
-                let unit = match c.lang { lang::Lang::Ru | lang::Lang::Uk => "мс", _ => "ms" };
-                let delay = match c.motion.delay {
-                    Some(ms) => format!("{ms} {unit}"),
-                    None if assemble => format!("1000 {unit}"),
-                    None => m.original_timing.to_string(),
-                };
-                rows.push((m.label_delay, delay));
-                rows.push((m.label_plays, if plays == 0 { "∞".into() } else { plays.to_string() }));
-            }
-            banner_with(c, &rows);
-            previous = Some(*info);
-        }
-        if index == 0 {
-            captain_log(jobs.len());
-            #[cfg(feature = "bg")]
-            if c.cut { cut::init_ort()?; }
-        }
         let input_size = photos.iter().filter_map(|p| fs::metadata(fs_path(p)).ok()).map(|m| m.len()).sum::<u64>();
-        let input = if assemble { m.slideshow.to_string() } else {
+        let input = if assemble { target.file_name().unwrap_or_default().to_string_lossy().into_owned() } else {
             entry.file.file_name().unwrap_or_default().to_string_lossy().into_owned()
         };
-        eprintln!("  ⚓ {input} · {} {count}", m.label_frames);
-        let pb = make_progress_bar(count as usize, c.cut);
-        if let Some(bar) = &pb { bar.set_message(mode); }
+        let current = index + 1;
+        if let Some(bar) = &pb {
+            bar.set_message(format!("[{current}/{total}] {} · {mode}", short_name(&input, 28)));
+        }
         let result = run_safely(|| {
             ensure_dir(&target)?;
             if c.motion.frames {
-                extract(&photos, c, *info, &target, &pb)
+                extract(&photos, c, info, &target, template, &pb)
             } else {
                 let (mut guard, file) = create_exclusive_temp_near(&target)?;
                 {
                     let mut stream = BufWriter::new(file);
-                    let mut sink = Some(&mut stream);
-                    let mut encoder = None;
-                    let mut canvas = None;
-                    process(&photos, c, *info, &pb, |_, img, delay, budget| {
-                        let dims = *canvas.get_or_insert((img.width(), img.height()));
-                        let rgba = fit(img, dims, c, budget)?;
-                        if encoder.is_none() {
-                            encoder =
-                                Some(Writer::new(sink.take().unwrap(), dims, c, count, plays)?)
+                    std::thread::scope(|scope| -> Result<()> {
+                        let mut sink = Some(&mut stream);
+                        let mut encoder = None;
+                        let mut canvas = None;
+                        let mut emit = |_: usize, img: DynamicImage, delay: Delay, budget: &mut StageBudget<'_>| {
+                            let dims = *canvas.get_or_insert((img.width(), img.height()));
+                            let rgba = fit(img, dims, c, budget, encoder.as_mut())?;
+                            if encoder.is_none() {
+                                encoder =
+                                    Some(Writer::new(sink.take().unwrap(), scope, dims, c, count, plays, pb.clone())?)
+                            }
+                            let dt = c
+                                .motion
+                                .delay
+                                .map(|v| Delay::from_numer_denom_ms(v, 1))
+                                .unwrap_or(delay);
+                            encoder.as_mut().unwrap().frame(DynamicImage::ImageRgba8(rgba), dt)
+                        };
+                        // One canvas and writer per folder, one input decoder at a time.
+                        for (source, part) in group {
+                            process(&[source.file.as_path()], c, *part, &pb, &mut emit)?;
                         }
-                        let dt = c
-                            .motion
-                            .delay
-                            .map(|v| Delay::from_numer_denom_ms(v, 1))
-                            .unwrap_or(delay);
-                        encoder.as_mut().unwrap().frame(rgba, dt, c)
+                        encoder.context("0 frames")?.finish()
                     })?;
-                    encoder.context("0 frames")?.finish()?;
                     stream.flush()?;
                 }
                 let out = finalize_staged_file(guard.path(), &target, explicit)?;
@@ -575,24 +874,30 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
                 Ok((out, len))
             }
         });
-        if let Some(bar) = pb { bar.finish_and_clear(); }
+        position += u64::from(count);
+        if let Some(bar) = &pb { bar.set_position(position); }
         let (path, len) = match result {
             Ok(output) => output,
-            Err(err) if !assemble => {
-                eprintln!("  {} {input} — {err:#}", m.mayday_captain);
+            Err(err) if !assemble || many => {
+                log(format!("  [{current}/{total}] {} {input} — {err:#}", m.mayday_captain));
                 HAD_ERRORS.store(true, Ordering::Relaxed);
                 errors += 1;
                 continue;
             }
             Err(err) => return Err(err),
         };
+        frame_count += u64::from(count);
         before += input_size;
         after += len;
-        eprintln!("  [{count}/{count}] {input} → {} · {}", path.file_name().unwrap_or_default().to_string_lossy(), human_size(len));
-        eprintln!("  {}", m.output_label.replacen("{}", &path.display().to_string(), 1));
-        if assemble {
-            break;
+        let counter = if total == 1 { format!("[{count}/{count}]") } else { format!("[{current}/{total}]") };
+        log(format!("  {counter} {input} · {} {count} | {} → {}", m.label_frames, human_size(input_size), human_size(len)));
+        let dest = if total == 1 { path.as_path() } else { path.parent().unwrap_or(&path) };
+        if !roots.iter().any(|root| dest.starts_with(root)) {
+            roots.push(dest.to_owned());
         }
+    }
+    if stills.is_empty() {
+        if let Some(bar) = &pb { bar.finish_and_clear(); }
     }
     if base.profile {
         eprintln!(
@@ -601,52 +906,70 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &Config) -> Result<bo
             start.elapsed().as_secs_f64()
         )
     }
-    voyage_summary(jobs.len(), start.elapsed(), errors, before, after, jobs[0].2.cut);
-    inputs.error_count = 0; // Already reported, even if ordinary files are still queued.
-    if jobs.len() == inputs.entries.len() {
-        finish_voyage(jobs[0].2.cut, true);
-        return Ok(true);
+    if !stills.is_empty() {
+        let mut cfg = base.clone();
+        cfg.output_is_dir = cfg.output.is_some();
+        if cfg.cut && !cfg.format.carries_alpha() && cfg.bg_color.is_none() {
+            cfg.bg_color = Some("white".to_owned());
+        }
+
+        #[cfg(feature = "bg")]
+        if cfg.cut && !planned[0].1.cut { cut::init_ort()?; }
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let workers = if cfg.cut { cut_workers(&inputs.entries, &cfg, cpus) } else { cpus };
+        set_avif_threads(stills.len(), workers);
+        if let Some(bar) = &pb {
+            bar.set_message(if cfg.cut { m.progress_cutting } else { m.progress_resizing });
+        }
+        let (failed, in_bytes, out_bytes) = run_planned_files(&stills, &cfg, workers, pb, planned.len());
+        errors += failed;
+        before += in_bytes;
+        after += out_bytes;
     }
-    let done: HashSet<_> = jobs.into_iter().map(|j| j.0.file.clone()).collect();
-    inputs.entries.retain(|e| !done.contains(&e.file));
-    if many {
-        inputs.any_dir_supplied = true
+    if errors > 0 { HAD_ERRORS.store(true, Ordering::Relaxed); }
+    voyage_summary(total, start.elapsed(), errors, before, after, cut);
+    eprintln!("  {} {frame_count}", m.label_frames);
+    for root in roots {
+        eprintln!("  {}", m.output_label.replacen("{}", &root.display().to_string(), 1));
     }
-    Ok(false)
+    finish_voyage(cut, errors == 0);
+    Ok(true)
 }
 
 // Keep all extracted files staged until the last frame has decoded.
 fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path,
-           pb: &Option<ProgressBar>) -> Result<(PathBuf, u64)> {
+           template: Option<&Path>, pb: &Option<ProgressBar>) -> Result<(PathBuf, u64)> {
     let mut bytes = 0u64;
     let mut temps = Vec::new();
-    let mut next = 0;
-    let dir = loop {
-        let p = if next == 0 {
-            dest.to_owned()
-        } else {
-            dest.with_file_name(format!(
-                "{}_{}",
-                dest.file_name().unwrap_or_default().to_string_lossy(),
-                next
-            ))
-        };
-        match fs::create_dir(fs_path(&p)) {
-            Ok(()) => break p,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => next += 1,
-            Err(e) => return Err(e.into()),
-        }
+    // An existing explicit directory is fine. A frame collision fails before
+    // publication and the temporary guards roll back just this invocation.
+    let (dir, prefix, extension) = if let Some(file) = template {
+        let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        (parent.to_owned(), format!("{}_", file.file_stem().context("--output")?.to_string_lossy()),
+            file.extension().and_then(|ext| ext.to_str()).context("--output")?)
+    } else {
+        (dest.to_owned(), String::new(), c.format.extension())
+    };
+    let created = match fs::create_dir(fs_path(&dir)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && fs_path(&dir).is_dir() => false,
+        Err(e) => return Err(e.into()),
     };
     let result = (|| -> Result<()> {
-        process(paths, c, info, pb, |i, img, _, _| {
-            let path = dir.join(format!("{:06}.{}", i + 1, c.format.extension()));
+        let mut stage = |data: &[u8]| -> Result<()> {
+            let path = dir.join(format!("{prefix}{:06}.{extension}", temps.len() + 1));
             let (guard, mut f) = create_exclusive_temp_near(&path)?;
-            let data = encode_to_vec(&img, c, None, None)?;
-            f.write_all(&data)?;
+            f.write_all(data)?;
             bytes += data.len() as u64;
             f.flush()?;
             temps.push((guard, path));
             Ok(())
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let count = info.map_or(paths.len() as u32, |i| i.count);
+            let mut writer = Writer::files(scope, &mut stage, c, pb.clone(), count)?;
+            process(paths, c, info, pb, |_, img, delay, _| writer.frame(img, delay))?;
+            writer.finish()
         })?;
         for (guard, path) in &mut temps {
             rename_no_replace(guard.path(), path)?;
@@ -658,13 +981,13 @@ fn extract(paths: &[&Path], c: &Config, info: Option<Info>, dest: &Path,
         Ok(())
     })();
     drop(temps);
-    if result.is_err() {
+    if created && result.is_err() {
         let _ = fs::remove_dir(fs_path(&dir));
     }
     result.map(|_| (dir, bytes))
 }
 
-fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config, budget: &mut StageBudget<'_>) -> Result<RgbaImage> {
+fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config, budget: &mut StageBudget<'_>, pending: Option<&mut Writer<'_>>) -> Result<RgbaImage> {
     ensure!(w > 0 && h > 0 && w <= 32768 && h <= 32768, "{w}×{h}");
     check_running_memory()?;
     // The first slide fixes the canvas for every subsequent photo. Its
@@ -674,12 +997,23 @@ fn fit(img: DynamicImage, (w, h): (u32, u32), c: &Config, budget: &mut StageBudg
     let (tw, th) = contain_fit_dims(img.width(), img.height(), w, h);
     let color = img.color();
     let conversion = u64::from(tw) * u64::from(th) * (u64::from(color.bytes_per_pixel()) + 4);
-    budget.ensure_peak(writer.max(conversion))?;
-    let frame = if (img.width(), img.height()) == (tw, th) {
+    let resize = (img.width(), img.height()) != (tw, th);
+    let mut reserve = || -> Result<()> {
+        budget.ensure_peak(writer.max(conversion))?;
+        if resize {
+            check_resize_target(img.width(), img.height(), tw, th,
+                color.bytes_per_pixel().into(), color.has_alpha(), &mut Some(&mut *budget))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = reserve() {
+        let Some(pending) = pending else { return Err(err); };
+        pending.drain()?;
+        reserve()?;
+    }
+    let frame = if !resize {
         img.into_rgba8()
     } else {
-        check_resize_target(img.width(), img.height(), tw, th,
-            color.bytes_per_pixel().into(), color.has_alpha(), &mut Some(budget))?;
         let resized = resize_for_canvas(&img, tw, th)?;
         drop(img);
         resized.into_rgba8()
@@ -708,7 +1042,7 @@ fn process(
     paths: &[&Path],
     c: &Config,
     info: Option<Info>,
-    pb: &Option<ProgressBar>,
+    _pb: &Option<ProgressBar>,
     mut accept: impl FnMut(usize, DynamicImage, Delay, &mut StageBudget<'_>) -> Result<()>,
 ) -> Result<()> {
     let Some(info) = info else {
@@ -728,17 +1062,17 @@ fn process(
                 .as_ref()
                 .map(|s| svg_render_dims((s.width, s.height), c));
             #[cfg(feature = "bg")]
-            let frame = cut_frame_config(c, pb, i);
+            let frame = cut_frame_config(c, _pb, i);
             #[cfg(feature = "bg")]
             let c = frame.as_ref().unwrap_or(c);
             let (mut d, _) = run_pipeline_owned_with_evict(raw, c, path, svg, render, permit, None)?;
             let mut budget = StageBudget {
+                input: Some(path),
                 permit: d.permit.as_mut().context("missing slideshow memory permit")?,
                 held_already: 0,
                 evictor: None,
             };
             accept(i, d.img, Delay::from_numer_denom_ms(1000, 1), &mut budget)?;
-            if let Some(bar) = pb { bar.inc(1); }
         }
         return Ok(());
     };
@@ -760,6 +1094,7 @@ fn process(
         need: 0,
     };
     let mut budget = StageBudget {
+        input: Some(paths[0]),
         permit: &mut permit,
         held_already: 0,
         evictor: None,
@@ -803,7 +1138,7 @@ fn process(
             n + 1
         );
         #[cfg(feature = "bg")]
-        let config = cut_frame_config(c, pb, n as usize);
+        let config = cut_frame_config(c, _pb, n as usize);
         #[cfg(feature = "bg")]
         let c = config.as_ref().unwrap_or(c);
         let decoded = Decoded {
@@ -822,7 +1157,6 @@ fn process(
             &mut budget,
         )?;
         accept(n as usize, d.img, delay, &mut budget)?;
-        if let Some(bar) = pb { bar.inc(1); }
         n += 1;
     }
     ensure!(n == info.count, "{} · {n}/{}", label(c.lang), info.count);

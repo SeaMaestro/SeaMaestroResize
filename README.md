@@ -24,7 +24,7 @@ Drop a folder onto it to get WebP copies 800 pixels wide.
 
 > Relax, SeaMaestro is doing the heavy lifting...
 
-**[What's new in 2.5.9](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+**[What's new in 2.5.10](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
 
 <details>
 <summary><b><ins>Open the full guide · Examples, formats, commands and system requirements</ins></b></summary>
@@ -81,6 +81,9 @@ cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
 ## Merge to PDF
 
 Put `merge` in the exe name, or pass `--merge`. One PDF per folder, folder tree preserved.
+If a page fails, the remaining pages stay in order. A partial PDF carries a
+suffix such as `_INCOMPLETE_2-of-3.pdf`. The console lists the failure and the
+program returns exit code 1. A folder with no readable pages produces no PDF.
 
 <img src="docs/Merge.gif" width="720" alt="A folder of images becomes one PDF">
 
@@ -111,27 +114,30 @@ SeaMaestro runs on Windows x64. Use drag and drop, a renamed EXE or the
 command line. There is no graphical editor. The Cut download includes the
 model and inference libraries. Both downloads are unsigned.
 
-## Changes in 2.5.9
+## Changes in 2.5.10
 
-- Faster JPEG writing with Jpegli, including JPEG pages in PDFs and size-limited jobs.
-- Faster reading of still WebP images and faster lossy JPEG XL export.
-- Improved document detection for tilted pages, distant sheets and open books.
-- Cut shows the active device and processing stage. Repeated CPU cuts use less peak memory.
-- Updated camera RAW decoding and searchable SVG text with better spacing in PDF.
-- 16-bit TIFF output, multi-size Windows icons and fixes for grayscale GIFs.
-- Resize GIF, WebP and APNG animations, make a slideshow or save the individual frames.
+- **Animations.** A size-only preset exports JPEG frames at Q85. Use GIF,
+  APNG or `--animate` to keep motion. [Check the examples](#animation)
+  before updating a script. A broken clip now affects only its own GIF album.
+- **Cut.** The status shows the active engine. Cut considers the model's memory
+  needs when deciding how many photos to process together.
+- **JPEG and size limits.** Try `--baseline` for older printers. [Max](#size-limit---max)
+  uses measured file sizes to make better use of the available space.
+- **Documents.** Merge marks incomplete PDFs. Scan preserves 16-bit samples
+  and transparency. SVG export improves gradients and text opacity.
 
-See the [release notes](release_notes.md) for measurements and compatibility details.
+See the [release notes](release_notes.md) for compatibility changes and earlier versions.
 
 ## Cut build behaviour
 
-The cut build removes the background by default, and it is the **file name** that
-switches it on (`cut` inside `SeaMaestroCut.exe`). Renaming the light build to a
-name containing `cut` enables nothing: the light build has no cut engine inside, it
-only reminds you to take the cut build instead. To make the cut build behave
-exactly like the light one, rename it without `cut`/`cutout` (`SeaMaestroRenamed.exe`)
-or pass `--nocut` — then the pipeline and the output are identical, and the
-inference runtime is never unpacked from the executable.
+For still photos, the `cut` in `SeaMaestroCut.exe` turns on background removal
+by default. To cut every frame of an animation, add `--cut` or a separate
+`_cut` token, as in `SeaMaestroCut_cut_apng.exe`. Each frame runs through
+the model, so try a short clip first.
+
+For ordinary conversion, pass `--nocut` or rename the Cut build without
+`cut` or `cutout`, for example `SeaMaestro.exe`. This skips loading the
+inference engine. Renaming Light cannot add background removal.
 
 ## Features
 
@@ -161,12 +167,14 @@ inference runtime is never unpacked from the executable.
   hysteresis detection (drops detached background haze while keeping soft
   shadows, smoke and pale watermarks) with equal symmetric padding (`2%`
   default, or `0`, `px`, `%`, `mm`, `cm`) in both Light and Cut builds.
-- **Quality control** for lossy formats, lossless WebP/JXL/PDF, progressive JPEG.
+- **Quality control** for lossy formats, lossless WebP/JXL/PDF and a choice of Progressive or Baseline JPEG.
 - **Document crop** (`--crop`) finds and straightens a page. **Smart Scan**
   (`--scan`) improves readability. Use either on its own or combine them.
+  An uncertain outline keeps the full image. If memory prevents straightening,
+  the program keeps the frame, names the affected file and returns exit code 1.
 - **Grayscale** (`--bw`) and **sharpen** (`--sharpen`).
-- **Background cut** (`SeaMaestroCut.exe`, `--cut`): AI matting (BEN2) on the GPU
-  via DirectML. The inference runtime (~38 MB) is embedded in the executable and
+- **Background cut** (`SeaMaestroCut.exe`, `--cut`) uses BEN2 on the GPU
+  via DirectML or on the CPU. The inference runtime (~38 MiB) is embedded and
   unpacks once into `%LOCALAPPDATA%\SeaMaestro\ort\` — nothing is installed and
   no DLL sits next to the program.
 - **Two cut looks**: `--soft` (default, raw model alpha — best for photos) and
@@ -210,6 +218,24 @@ Check a few photos from your camera before converting a batch. Keep your origina
 `jpeg`/`jpg` (default), `webp`, `avif`, `png`, `jxl`, `ico`, `tiff`/`tif`,
 `qoi`, `bmp`, `gif`, `apng` (animated PNG), `pdf`.
 
+**JPEG compatibility**
+
+SeaMaestro Light saves **Progressive JPEG at quality 85** by default. A size
+preset alone keeps this format. If an older printer or viewer cannot read the
+file, use `SeaMaestro_baseline.exe` or `--baseline`. For Cut, select JPEG too
+(`SeaMaestroCut_jpg_baseline.exe`). JPEG flattens transparency.
+
+- Baseline changes how JPEG is written. Both modes use lossy compression.
+  You can still set quality, resize or export individual animation frames.
+- In PDF and Merge, the choice applies to newly compressed JPEG images.
+  Existing images copied into a PDF, including JPEGs inside vector SVGs,
+  keep their original encoding.
+- `--max` measures each candidate in the selected mode. The same quality
+  can produce different file sizes in the two modes.
+- Use `--baseline` only with JPEG or JPEG-compressed PDF. Remove it for
+  other formats or `--lossless`. Older `--progressive`, `_progressive` and
+  `_prog` presets still select the default and cannot be combined with Baseline.
+
 **Before converting**
 
 - **Icons.** One ICO contains square images at 8, 16, 20, 24, 30, 32, 36, 40,
@@ -218,14 +244,18 @@ Check a few photos from your camera before converting a batch. Keep your origina
   artwork is centered on transparent padding. Reading an ICO selects the
   largest image, preferring greater color depth at equal area.
 - **High bit depth.** PNG and TIFF keep 16-bit samples when available.
-  An 8-bit source stays 8-bit. Cut, Scan and other operations that convert to
-  8-bit cannot recover the original precision. Floating-point HDR/EXR values
-  are clipped to 0–1 for integer export, without HDR tone mapping.
+  Scan, Sharpen and adding a background can preserve 16-bit precision.
+  Cut produces 8-bit output. Floating-point HDR/EXR values are clipped to
+  0–1 for integer export, without HDR tone mapping.
 - **Animation.** Drop a GIF, animated WebP or APNG on `SeaMaestro.exe` for a
-  folder of numbered JPEG frames at quality 85. For a single animated GIF,
+  folder of numbered JPEG frames at quality 85. Each file contains a full
+  picture, so their combined size can exceed a GIF that stores only changed
+  regions. For a single animated GIF,
   use `SeaMaestro_gif.exe`. A size-only preset such as `SeaMaestro_500.exe`
-  resizes an animation and keeps its format. A still photo stays a single image.
+  resizes every frame and still gives you JPEGs at quality 85. Add a format
+  to choose a different result. A still photo stays a single image.
 
+<a id="animation"></a>
 <details>
 <summary><b>Animation • resize, create and extract frames</b></summary>
 
@@ -235,55 +265,97 @@ same choices work from the command line.
 | What you drop | EXE name | CLI options | Result |
 |---|---|---|---|
 | An animation | `SeaMaestro.exe` | No options | One folder of JPEG frames at quality 85 |
+| An animation | `SeaMaestro1500.exe` | `--size 1500` | Numbered JPEGs, long edge 1500 px, Q85 |
 | An animation | `SeaMaestro_gif_500.exe` | `--format gif --size 500` | One animated GIF, long edge 500 px |
-| Two or more photos | `SeaMaestro_gif.exe` | `--format gif` | One GIF, one second per photo |
+| Photos and/or animations | `SeaMaestro_gif.exe` | `--format gif` | One GIF per source folder, one second per photo |
 | Two or more photos | `SeaMaestro_apng.exe` | `--format apng` | One animated PNG |
 | A GIF, animated WebP or APNG | `SeaMaestro_png.exe` | `--format png` | Separate PNG frames |
 | An animation | `SeaMaestro_jpg.exe` | `--format jpg` | Separate JPEG frames |
 | An animation | `SeaMaestro_webp.exe` | `--format webp` | Separate WebP frames |
 | Photos or an animation | `SeaMaestro_animate_webp.exe` | `--animate --format webp` | One animated WebP per clip or photo sequence |
-| An animation | `SeaMaestro_640.exe` | `--size 640` | Resize and keep the animation format |
+| An animation | `SeaMaestro_animate_png.exe` | `--animate --format png` | One animated PNG |
 
 ```powershell
 SeaMaestro.exe photos\ --format gif
 SeaMaestro.exe clip.gif --format png --output stills\
+SeaMaestro.exe clip.gif --output voyage.jpg
+SeaMaestro.exe clip.gif --animate --output voyage.webp
 SeaMaestro.exe clip.webp --format apng --size 150pct
 SeaMaestro.exe photos\ --animate --format webp --lossless --delay 500 --loop 3
 SeaMaestroCut.exe clip.gif --cut --format apng --size 320
 ```
 
+**One clip, one name or a numbered series?** For a single animation on disk,
+a recognised extension supplies the format if you didn't choose one. A size
+alone still exports JPEG frames at Q85. With a name such as `voyage.jpg`,
+the frames go beside that path as `voyage_000001.jpg`, `voyage_000002.jpg`
+and so on. If a frame already exists, that series stops without overwriting it
+or leaving a partial set.
+
+| Options for one clip | Result |
+|---|---|
+| `--output voyage.png` or `--format png --output voyage.png` | Numbered PNGs |
+| `--output voyage.webp` or `--format webp --output voyage.webp` | Numbered WebPs |
+| `--animate --output voyage.webp` | One animated WebP |
+| `--animate --output voyage.png` or `--output voyage.apng` | One animated PNG |
+| `--output voyage.gif` | One GIF |
+
+**Updating scripts from 2.5.9?** Add `--animate` if a single clip should stay
+animated when writing to a named `.png` or `.webp` file. With several independent
+clips use an output directory. An existing folder or a trailing slash always
+means a directory.
+
 - **Slideshows.** The default for photos is **1000 milliseconds (1 second)**
   per image with continuous playback. No delay option is required. A single
   photo converted to GIF stays a single image. Use `--animate` alone for GIF
   or add `--format webp` for animated WebP.
+- **One GIF per folder.** Drop folders `Port` and `Sea` onto `SeaMaestro_gif.exe`
+  to get `SeaMaestroResized/Port.gif` and `SeaMaestroResized/Sea.gif`. Each
+  folder with input files, including a nested folder, gets its own GIF.
+  If two folders share a name, SeaMaestro adds the parent name to each GIF.
+  For example, `Trip/Day` and `Home/Day` become `Trip_Day.gif` and `Home_Day.gif`
+  side by side. If the parents also match, it adds just enough of each path
+  to distinguish them. Unique folder names stay short.
+  Photos and the frames of existing animations can appear in the same GIF.
+  If a clip in a folder is damaged, SeaMaestro names the file and skips that
+  album. A previous GIF stays intact. Other complete folders still produce
+  their GIFs. With multiple folders, point `--output` to a directory.
 - **Order and size.** A folder uses natural order (1, 2, 10). Files listed
-  individually keep command-line order. The first processed photo sets the
-  canvas. Other photos fit inside with transparent padding or your chosen
-  `--bg`. An explicit width and height use the usual centre crop. A folder
-  creates a slideshow alongside the folder. Both upscaling and downscaling work.
-- **Timing.** When saving an animation, SeaMaestro keeps frame times and play counts
+  individually keep command-line order within their folder. The first frame
+  sets the canvas. Other frames fit inside with transparent padding or your
+  chosen `--bg`. An explicit width and height use the usual centre crop.
+  Both upscaling and downscaling work.
+- **Timing.** Each clip contributes its frames once with the original delays.
+  Combined shows loop continuously. A single clip keeps its play count
   unless overridden. `--delay 500` or `delay500` sets half a second per frame.
   Use 1–655350 ms, in steps of 10 ms for GIF. Conversion rounds timing to
   the destination's precision. Viewers may slow down very short frames.
   `--loop 0` repeats forever, `--loop 1` plays once.
 - **Extraction.** PNG, JPEG and WebP export numbered, fully composed frames
-  into a new folder. `--frames` remains an optional shortcut for PNG.
+  into the normal output tree. A lone clip gives `SeaMaestroResized/000001.jpg`,
+  `000002.jpg` and so on. With several clips or a mix of photos and clips,
+  each clip gets its own subfolder, for example `SeaMaestroResized/Waves/000001.jpg`.
+  Photos keep their usual names and locations. `--frames` is a shortcut for PNG.
   Use `--bg` for a JPEG background other than white. To keep a single
-  animated PNG, select `apng` (saved as `.png`).
+  animated PNG, select `apng` (saved as `.png` by default).
+  A single clip converted to APNG or animated WebP without an output path
+  is saved beside its source with an `_animated` suffix.
 - **Cut.** For animation, explicitly add `--cut` or a separate `_cut` token
   in the Cut edition. Each frame runs through the model independently. Try a
   short clip first. Edges can flicker. Prefer APNG or lossless WebP for soft
   edges. GIF has a palette and only fully transparent or fully opaque pixels.
 - **Other controls.** Use `--bw`, `--sharpen`, `--bg`, `--size` and WebP
   quality or lossless mode. Frame export also accepts JPEG quality and
-  progressive JPEG. Animation uses 8-bit RGBA and does not copy ICC or EXIF.
+  `--baseline`. Animation uses 8-bit RGBA and does not copy ICC or EXIF.
   The animation decoder cannot read 16-bit APNG. Still 16-bit PNG is supported.
   Use files on disk. Pipes, print dimensions, DPI, `--max`, `--merge`,
   `--trim`, `--scan`, `--crop`, `--exif` and `--preview` are unsupported.
   Extract frames first for separate document processing.
 - **Batch safety.** A damaged clip is reported and independent files continue.
-  A slideshow needs every input to succeed. Use a destination folder for
-  multiple independent inputs, even if one of them is missing.
+  A slideshow needs every input to succeed. Keep the extension consistent
+  with the selected format. JPEG cannot store animation. Use `--output pic.jpg`
+  to export the whole sequence as numbered photographs.
+  To extract frames into an exact destination use `--output stills/` on one clip.
 
 </details>
 
@@ -318,14 +390,14 @@ while `100pctPNG` means 100 percent and PNG.
 | `--dpi <1..10000>` | `dpi150` | Print resolution used by cm/mm sizes and `--trim` mm/cm margins (default 300) |
 | `--quality <1..100>` | `q85` | Quality, default 85. JPEG XL at 100 uses lossless compression. |
 | `--format webp\|jpg\|png\|apng\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token (`jpeg`, `tif` too) | Output format; jpeg by default, png with `cut` |
-| `--animate` | `animate` | Create a slideshow or keep one animated WebP with `--format webp` |
+| `--animate` | `animate` | Create a slideshow or request animated WebP or PNG |
 | `--delay 1000` | `delay1000` | Milliseconds per frame. Photos default to 1000 ms (1 second). GIF step 10 ms |
 | `--loop 3` | `loop3` | Play three times. Use 0 for continuous playback |
 | `--frames` | `frames` | Optional PNG extraction shortcut. Choosing PNG, JPEG or WebP already extracts frames |
 | `--bw` | `bw`, `gray`, `grey`, `mono`, `grayscale` | Grayscale |
 | `--lossless` | `lossless` | Lossless WebP / JXL / PDF (JPEG & AVIF stay lossy) |
-| `--progressive` | `progressive`, `prog` | Progressive JPEG |
-| `--sharpen` | `sharp` | Sharpen after resize (sigma 1.0, threshold 3) |
+| `--baseline` | `baseline` | Write Baseline JPEG for older devices. The default is Progressive. Also applies to JPEG compression in PDF. |
+| `--sharpen` | `sharp` | Sharpen after resize (sigma 1.0, threshold 3 at 8 bits or 771 at 16 bits). Transparent edges use alpha weighting. |
 | `--scan` | `scan` | Smart Scan filter for document photos (combine with `pdf`/`merge`) |
 | `--crop` | `crop` | Auto-crop & deskew a scanned page |
 | `--trim` / `--trim=<MARGIN>` | `trim`, `trim0`, `trim20`, `trim20px`, `trim5p`, `trim5mm`, `trim1cm` | Auto-trim transparent margins with symmetric padding (default `2%`; also `--trim 20px`, `--trim 1cm`, `--trim20px`) — see [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim) |
@@ -335,13 +407,13 @@ while `100pctPNG` means 100 percent and PNG.
 | `--nocut` | `nocut` | Resize only, even when the exe name or a flag asks for a cut |
 | `--tile` | `tile` | Tiled inference for very large frames (off by default) |
 | `--norefine` | `norefine` | Skip the edge refine: global mask only — nets, webbing, thin strands (alias `--no-refine`) |
-| `--epauto` / `--epcpu` / `--epdml` | `epauto` / `epcpu` / `epdml` | Inference provider: auto (default), CPU, DirectML |
-| `--threads4` | `threads4` | CPU threads for the cut — put your core count in place of `4` (0 = all cores) |
+| `--epauto` / `--epcpu` / `--epdml` | `epauto` / `epcpu` / `epdml` | Cut only. Select auto (default), CPU or DirectML. Omit this option in Light and with `--nocut`. |
+| `--threads4` | `threads4` | Use four CPU threads for Cut. The default `--threads 0` selects the thread count automatically. |
 | `--bgwhite` / `--bgnone` / `--bg#rrggbb` | same tokens | Backdrop: needed for jpeg/pdf, mattes any format once set; `bgnone` keeps alpha |
 | `--exif` | `exif` | Keep EXIF metadata (cleared by default; alias `--keep-exif`) |
 | `--merge` | `merge` | One PDF per folder, mirroring the tree (Path Compression; implies `--format pdf`) |
 | `--name` | `name` | Keep the original file names — no `_cut`/`_w800`/`_q85` suffix (a clash gets `_1`) |
-| `--output <FILE\|DIR>` | — | Output file path (single file; existing folder or trailing `\`/`/` uses directory mode) or destination directory (batches, folders, and `--merge` relocate the normal output tree under `DIR`) |
+| `--output <FILE\|DIR>` | — | File, numbered frame name for one clip, or directory. An existing directory or trailing slash selects folder mode. For a batch with `--merge`, supply a directory. A new path ending in `.pdf` is rejected unless you add a trailing slash. |
 | `--preview <DIR>` | — | Also write a print preview per frame into `DIR` (matted, max 2000 px, no upscale) |
 | `--nopause` | `nopause` | Do not wait for Enter on exit (alias `--no-pause`) |
 | `--shanty` | `shanty` | Sea shanties while working |
@@ -349,6 +421,11 @@ while `100pctPNG` means 100 percent and PNG.
 | `-h`, `--help` | — | Print CLI usage and options |
 | `-V`, `--version` | — | Print program version |
 | `--profile` | `profile` *(hidden)* | Print per-stage timings — see [Diagnostics](#diagnostics) |
+
+Format names are case-insensitive. For a photo, choose the format explicitly
+when changing the extension, e.g. `photo.jpg --format WebP --output pic.webp`.
+For a clip, `clip.gif --output pic.webp` exports numbered WebP frames.
+Add `--animate` for one animated WebP.
 
 Spaced and one-word forms (`--bg white`, `--ep cpu`, `--threads 4`, `--max17mb`, `--trim 20px`, `--trim=20px`) all work.
 
@@ -411,17 +488,22 @@ portals, and merged document packs.
   2. **Quality first**: for lossy formats (`JPEG`, `WebP`, `AVIF`, `JXL`, and
      lossy `PDF`), when `--quality` / `qN` was not set explicitly, quality steps
      down toward a format floor (`60` for JPEG/PDF/JXL, `55` for WebP, `40` for
-     AVIF), jumping straight to resize when far over budget and recovering via a
-     midpoint check if a jump overshoots below 80% of the cap.
+     AVIF). SeaMaestro checks whether the full resolution fits at that floor.
+     If so, it uses measured sizes to try a higher quality within the budget.
   3. **Resolution second**: if the batch is still over budget — or when using a
-     format without a quality control (`PNG`, `TIFF`, `BMP`, `GIF`, `QOI`, `ICO`) or an
+     format without a quality control (`PNG`, `TIFF`, `BMP`, `GIF`, `QOI`) or an
      explicitly locked `--quality` — the long edge is capped uniformly down to a
-     minimum of `500 px`.
+     minimum of `500 px`. If a reduction left significant room, SeaMaestro
+     tries a larger image using the original input. It keeps a fitting result
+     until a better one fits. The limit is a ceiling. Small inputs and formats
+     with fixed dimensions or discrete quality levels may leave unused space.
   4. If even the quality floor and `500 px` long edge cannot reach the limit,
      SeaMaestro saves the smallest result it reached, warns about the overage
      and returns exit code 1. In a script, check the exit code before sending
      the file to a service with a hard size limit.
-- **Restrictions**: `--max` cannot be combined with `--cut`, print sizes in
+- **Icons.** ICO keeps its full set of generated layers, up to 256 px.
+  If they cannot fit, SeaMaestro reports the overage and returns exit code 1.
+- **Restrictions**: `--max` cannot be combined with `--cut`, animation, print sizes in
   `cm`/`mm` (`w20cm`/`w200mm`/`h10cm`), PDF `--lossless` / `--quality 100`, or
   `stdin` pipe input.
   In `SeaMaestroCut.exe` (where `cut` is enabled by the file name), simply add
@@ -473,7 +555,7 @@ the BEN2 mask are also suppressed at physical frame edges before upscaling.
 
 ```powershell
 SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg
-SeaMaestro.exe --size 1024x768 --format jpeg --progressive photo.jpg
+SeaMaestro.exe --size 1024x768 --format jpeg --baseline photo.jpg
 SeaMaestro.exe --size 50pct --format avif photo.heic
 SeaMaestro.exe --max 17MB photos\
 SeaMaestro.exe --merge --max 17MB --scan scans\
@@ -499,6 +581,12 @@ SeaMaestro.exe --merge --lossless --bw folder      → folder_Merged\ (FlateDeco
 
 `--merge` builds one document per folder; a folder that contains a single image
 simply produces a one-page PDF (it does not need the merge path).
+
+If a missing or unreadable page can be traced to a folder, Merge marks any
+partial PDF with the page count, for example `Trip_INCOMPLETE_2-of-3.pdf`.
+This keeps the normal filename available for a complete document. Check the
+reported source file and rerun the folder before sharing the PDF. The same
+rule applies with `--max`.
 
 With a centimetre size the page is exactly that physical size: `--size w20cm_h10cm`
 gives a 200×100 mm page (566.929×283.465 pt), and merged pages follow the same
@@ -576,13 +664,24 @@ tags survive and the resolution/dimensions are updated.
 
 ## Diagnostics
 
-These switches only print information — they never change the pixels. Handy for
-a bug report, or for comparing two machines or two photos.
+<details>
+<summary>Developer note on Crop comparisons</summary>
+
+Use `SEAMAESTRO_CROP_DEBUG=1` for Crop diagnostics. Combining it with
+`SEAMAESTRO_CROP_SCORE=region` can change which page is selected, even in a
+standard build. Clear both variables before checking normal output. The other
+experimental tuning overrides require a build with the `crop-tuning` feature.
+The `SEAMAESTRO_CROP_DBG_HYPS` switch prints candidate diagnostics.
+
+</details>
+
+The two options below only print information. Use them for a bug report
+or to compare two machines or two photos.
 
 | what | how |
 | --- | --- |
 | per-stage timings (decode / inference / refine / encode) | `--profile` |
-| the ONNX Runtime's own log lines (cut build) | set `SEAMAESTRO_ORT_LOG=1` |
+| ONNX Runtime logs and details of a DirectML startup failure when Cut switches to CPU | set `SEAMAESTRO_ORT_LOG=1` |
 
 `--profile` is hidden from `--help` on purpose. It works in both builds: the light
 build prints its own stages, the cut build adds the cut stages.
@@ -607,6 +706,8 @@ also show whether antivirus blocked a library during extraction.
   commit headroom during processing. It can reduce parallel RAW work, wait
   for memory or stop a file safely if pressure persists. Inference and GPU
   drivers also allocate memory outside the application budget.
+- **For Cut, we recommend 8 GiB of RAM or more.** Smaller images can work
+  with less. Large images and other running apps can increase memory needs.
 - Allow about 290 MiB for Cut and another 40 MiB in
   `%LOCALAPPDATA%\SeaMaestro\ort\` for the runtime on first use. Light takes
   about 37 MiB and does not unpack the inference runtime.

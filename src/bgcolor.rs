@@ -77,6 +77,25 @@ pub(crate) fn format_color(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 
+pub(crate) fn flatten_high_depth(img: &DynamicImage, rgb: [u8; 3]) -> DynamicImage {
+    let bg = rgb.map(|c| u32::from(c) * 257);
+    let mix = |p: [u16; 4]| {
+        let a = u32::from(p[3]);
+        image::Rgb(std::array::from_fn(|i| {
+            ((u32::from(p[i]) * a + bg[i] * (65535 - a) + 32767) / 65535) as u16
+        }))
+    };
+    let out = match img {
+        DynamicImage::ImageRgba16(src) => image::ImageBuffer::from_fn(src.width(), src.height(), |x, y| mix(src.get_pixel(x,y).0)),
+        DynamicImage::ImageLumaA16(src) => image::ImageBuffer::from_fn(src.width(), src.height(), |x, y| {
+            let [v, a] = src.get_pixel(x,y).0;
+            mix([v,v,v,a])
+        }),
+        _ => return flatten_to_color(img, rgb),
+    };
+    DynamicImage::ImageRgb16(out)
+}
+
 pub(crate) fn flatten_to_color(img: &DynamicImage, rgb: [u8; 3]) -> DynamicImage {
     if !img.color().has_alpha() {
         return img.to_rgb8().into();
@@ -121,6 +140,17 @@ mod tests {
         let rgb = flat.to_rgb8();
         assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
         assert_eq!(rgb.get_pixel(1, 0).0, [0, 0, 0]);
+    }
+
+    #[test]
+    fn high_depth_composites_before_quantization() {
+        let src = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(3, 1, |x,_| {
+            image::Rgba([1, 12345, 65535, [0,32768,65535][x as usize]])
+        }));
+        let dst = flatten_high_depth(&src, [0,255,255]).into_rgb16();
+        assert_eq!(dst.get_pixel(0,0).0, [0,65535,65535]);
+        assert_eq!(dst.get_pixel(1,0).0, [1,38940,65535]);
+        assert_eq!(dst.get_pixel(2,0).0, [1,12345,65535]);
     }
 
     #[test]

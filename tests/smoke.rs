@@ -4,6 +4,47 @@ fn exe() -> &'static str {
     env!("CARGO_BIN_EXE_SeaMaestro")
 }
 
+#[test]
+fn transparent_background_allows_parallel_opaque_rgba16_sharpen() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("sm_sharpen_{:016x}", fastrand::u64(..)));
+    let input = dir.join("input");
+    fs::create_dir_all(&input).unwrap();
+    let src = input.join("1.png");
+    let pixel = image::Rgba([30001u16, 31002, 32003, 65535]);
+    image::ImageBuffer::from_pixel(2048, 1536, pixel).save(&src).unwrap();
+    for name in ["2.png", "3.png"] {
+        fs::copy(&src, input.join(name)).unwrap();
+    }
+    let out = dir.join("out");
+    let run = Command::new(exe()).current_dir(&dir)
+        .env("SEAMAESTRO_RAM_MB", "710")
+        .args(["input", "--format", "png", "--sharpen", "--bg", "transparent",
+               "--nopause", "--lang", "en", "--output", "out"]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let mut count = 0;
+    for file in jwalk::WalkDir::new(&out) {
+        let entry = file.unwrap();
+        if entry.file_type().is_file() {
+            let im = image::open(entry.path()).unwrap();
+            assert_eq!(im.color(), image::ColorType::Rgb16);
+            assert_eq!(im.as_rgb16().unwrap().get_pixel(123, 123), &image::Rgb([30001, 31002, 32003]));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 3);
+    let mut alpha = image::ImageBuffer::from_pixel(32, 32, pixel);
+    alpha.get_pixel_mut(0, 0)[3] = 65534;
+    alpha.save(&src).unwrap();
+    let run = Command::new(exe()).current_dir(&dir).arg(&src)
+        .args(["--format", "PNG", "--sharpen", "--bg", "none", "--nopause",
+               "--lang", "en", "--output", "alpha.png"]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let image = image::open(dir.join("alpha.png")).unwrap();
+    assert_eq!(image.as_rgba16().unwrap(), &alpha);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(all(windows, feature = "bg"))]
 #[test]
 fn cut_cpu_fails_promptly_if_no_runtime_can_load() {

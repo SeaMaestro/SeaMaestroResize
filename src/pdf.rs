@@ -43,7 +43,7 @@ fn document_id() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:032x}", nanos)
+    format!("{:032x}", nanos ^ fastrand::u128(..))
 }
 
 pub(crate) enum PdfPage {
@@ -54,6 +54,7 @@ pub(crate) enum PdfPage {
         page_h: f64,
         gray: bool,
         dct: bool,
+        icc: Option<Vec<u8>>,
         data: Vec<u8>,
     },
     Vector(VectorPage),
@@ -115,9 +116,12 @@ impl PdfPage {
 impl PdfPage {
     pub(crate) fn size_hint(&self) -> usize {
         match self {
-            PdfPage::Raster { data, .. } => data.len(),
+            PdfPage::Raster { data, icc, .. } => data.len().saturating_add(icc.as_ref().map_or(0, Vec::len)),
             PdfPage::Vector(vp) => {
                 let mut n = vp.content.len();
+                for group in &vp.groups {
+                    n = n.saturating_add(group.len());
+                }
                 for img in &vp.images {
                     n = n.saturating_add(img.data.len());
                     if let Some(smask) = &img.smask {
@@ -133,7 +137,33 @@ impl PdfPage {
     }
 }
 
-pub(crate) fn make_page(img: &DynamicImage, config: &Config) -> Result<PdfPage> {
+pub(crate) fn raster_profile(icc: &[u8], gray: bool) -> Option<&[u8]> {
+    if !(132..=crate::svg_pdf::ICC_LIMIT).contains(&icc.len())
+        || !matches!(icc[8], 2 | 4)
+        || !matches!(&icc[12..16], b"mntr" | b"prtr" | b"scnr" | b"spac")
+        || !matches!(&icc[20..24], b"XYZ " | b"Lab ")
+        || !matches!((crate::svg_pdf::icc_color_space(icc)?, gray),
+            (ImageColorSpace::Gray, true) | (ImageColorSpace::Rgb, false))
+    {
+        return None;
+    }
+    let field = |i: usize| u32::from_be_bytes(icc[i..i+4].try_into().unwrap()) as usize;
+    let count = field(128);
+    if field(0) != icc.len() || count == 0 || count > (icc.len() - 132) / 12 {
+        return None;
+    }
+    let end = 132 + count * 12;
+    for tag in (132..end).step_by(12) {
+        let start = field(tag + 4);
+        let len = field(tag + 8);
+        if start < end || len < 8 || start.checked_add(len)? > icc.len() {
+            return None;
+        }
+    }
+    Some(icc)
+}
+
+pub(crate) fn make_page(img: &DynamicImage, config: &Config, icc: Option<&[u8]>) -> Result<PdfPage> {
     let owned;
     let img: &DynamicImage = if img.color().has_alpha() {
         let rgb = match config.bg_color.as_deref() {
@@ -148,6 +178,7 @@ pub(crate) fn make_page(img: &DynamicImage, config: &Config) -> Result<PdfPage> 
     let (w, h) = (img.width(), img.height());
     let (page_w, page_h) = page_points(config, w, h);
     let gray = img.as_luma8().is_some();
+    let icc = icc.and_then(|p| raster_profile(p, gray)).map(<[u8]>::to_vec);
     if config.lossless {
         let raw: Vec<u8> = if let Some(g) = img.as_luma8() {
             g.as_raw().to_vec()
@@ -155,29 +186,29 @@ pub(crate) fn make_page(img: &DynamicImage, config: &Config) -> Result<PdfPage> 
             img.to_rgb8().into_raw()
         };
         let data = crate::util::deflate_zlib(&raw, 6);
-        Ok(PdfPage::Raster { width: w, height: h, page_w, page_h, gray, dct: false, data })
+        Ok(PdfPage::Raster { width: w, height: h, page_w, page_h, gray, dct: false, icc, data })
     } else {
-        let data = encode_pdf_jpeg(img, config.quality)?;
-        Ok(PdfPage::Raster { width: w, height: h, page_w, page_h, gray, dct: true, data })
+        let data = encode_pdf_jpeg(img, config.quality, config.baseline)?;
+        Ok(PdfPage::Raster { width: w, height: h, page_w, page_h, gray, dct: true, icc, data })
     }
 }
 
 pub(crate) fn page_pdf(page: PdfPage) -> Result<Vec<u8>> {
     let mut sink = PdfSink::new(Vec::new())?;
-    sink.write_catalog()?;
     sink.write_page(&page, 0)?;
     sink.finish(1)?;
     Ok(sink.into_inner())
 }
 
-pub(crate) fn single_page_pdf(img: &DynamicImage, config: &Config) -> Result<Vec<u8>> {
-    page_pdf(make_page(img, config)?)
+pub(crate) fn single_page_pdf(img: &DynamicImage, config: &Config, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+    page_pdf(make_page(img, config, icc)?)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WrittenPage {
     pub(crate) bytes_written: u64,
     pub(crate) raster_stream: Option<(u64, usize)>,
+    pub(crate) icc_stream: Option<(u64, usize)>,
 }
 
 pub(crate) struct PdfSink<W: Write> {
@@ -186,6 +217,8 @@ pub(crate) struct PdfSink<W: Write> {
     offsets: BTreeMap<u32, u64>,
     next_id: u32,
     page_ids: Vec<u32>,
+    needs_v17: bool,
+    last_profile: Option<(Vec<u8>, u32, u64)>,
 }
 
 impl<W: Write> PdfSink<W> {
@@ -198,6 +231,8 @@ impl<W: Write> PdfSink<W> {
             offsets: BTreeMap::new(),
             next_id: 3,
             page_ids: Vec::new(),
+            needs_v17: false,
+            last_profile: None,
         })
     }
 
@@ -228,17 +263,49 @@ impl<W: Write> PdfSink<W> {
         id
     }
 
-    pub(crate) fn write_catalog(&mut self) -> Result<()> {
-        self.begin_obj(1)?;
-        self.raw("<< /Type /Catalog /Pages 2 0 R >>\n")?;
-        self.end_obj()
+    fn write_profile(&mut self, id: u32, data: &[u8], channels: u8, alternate: &str) -> Result<u64> {
+        self.needs_v17 |= data.get(8) == Some(&4);
+        self.begin_obj(id)?;
+        self.raw(&format!(
+            "<< /N {channels} /Alternate {alternate} /Length {} >>\nstream\n",
+            data.len()
+        ))?;
+        let offset = self.pos;
+        self.bytes(data)?;
+        self.raw("\nendstream\n")?;
+        self.end_obj()?;
+        Ok(offset)
+    }
+
+    fn raster_profile_ref(&mut self, profile: &[u8], gray: bool) -> Result<(u32, u64)> {
+        if let Some((bytes, id, offset)) = &self.last_profile {
+            if bytes == profile {
+                return Ok((*id, *offset));
+            }
+        }
+        let id = self.alloc_id();
+        let (channels, alternate) = if gray { (1, "/DeviceGray") } else { (3, "/DeviceRGB") };
+        let offset = self.write_profile(id, profile, channels, alternate)?;
+        if profile.len() <= 65536 {
+            self.last_profile = Some((profile.to_vec(), id, offset));
+        }
+        Ok((id, offset))
     }
 
     pub(crate) fn write_page(&mut self, page: &PdfPage, _index: usize) -> Result<WrittenPage> {
         let start_pos = self.pos;
+        let mut icc_stream = None;
         let raster_stream = match page {
-            PdfPage::Raster { width, height, page_w, page_h, gray, dct, data } => {
-                self.write_raster_page(*width, *height, *page_w, *page_h, *gray, *dct, data)?
+            PdfPage::Raster { width, height, page_w, page_h, gray, dct, icc, data } => {
+                let profile = if let Some(bytes) = icc {
+                    let (id, offset) = self.raster_profile_ref(bytes, *gray)?;
+                    icc_stream = Some((offset, bytes.len()));
+                    Some(format!("[/ICCBased {id} 0 R]"))
+                } else {
+                    None
+                };
+                let space = profile.as_deref().unwrap_or(if *gray { "/DeviceGray" } else { SRGB_CALRGB });
+                self.write_raster_page(*width, *height, *page_w, *page_h, space, *dct, data)?
             }
             PdfPage::Vector(vp) => {
                 self.write_vector_page(vp)?;
@@ -248,6 +315,7 @@ impl<W: Write> PdfSink<W> {
         Ok(WrittenPage {
             bytes_written: self.pos.saturating_sub(start_pos),
             raster_stream,
+            icc_stream,
         })
     }
 
@@ -258,7 +326,7 @@ impl<W: Write> PdfSink<W> {
         height: u32,
         page_w: f64,
         page_h: f64,
-        gray: bool,
+        cs: &str,
         dct: bool,
         data: &[u8],
     ) -> Result<Option<(u64, usize)>> {
@@ -269,7 +337,6 @@ impl<W: Write> PdfSink<W> {
         let content_id = self.alloc_id();
         let image_id = self.alloc_id();
 
-        let cs = if gray { "/DeviceGray" } else { SRGB_CALRGB };
         let filter = if dct { "/DCTDecode" } else { "/FlateDecode" };
 
         self.begin_obj(page_id)?;
@@ -301,7 +368,7 @@ impl<W: Write> PdfSink<W> {
 
     fn write_vector_page(&mut self, vp: &VectorPage) -> Result<()> {
         let sx = vp.page_w / vp.width.max(1) as f64;
-        let sy = vp.page_h / vp.height.max(1) as f64;
+        let sy = vp.page_h / f64::from(vp.content_height);
         let mut gs_refs: Vec<(String, u32)> = Vec::new();
         for (name, fa, sa) in &vp.ext_gs {
             let id = self.alloc_id();
@@ -390,14 +457,7 @@ impl<W: Write> PdfSink<W> {
                     ImageColorSpace::Rgb => 3,
                     ImageColorSpace::Cmyk => 4,
                 };
-                self.begin_obj(icc_id)?;
-                self.raw(&format!(
-                    "<< /N {} /Alternate {} /Length {} >>\nstream\n",
-                    n, device_cs, icc_data.len()
-                ))?;
-                self.bytes(icc_data)?;
-                self.raw("\nendstream\n")?;
-                self.end_obj()?;
+                self.write_profile(icc_id, icc_data, n, device_cs)?;
             }
 
             let mut dict = format!(
@@ -430,6 +490,22 @@ impl<W: Write> PdfSink<W> {
             font_refs.push((font.name.clone(), id));
         }
 
+        let group_resources = if vp.groups.is_empty() { None } else { Some(self.alloc_id()) };
+        if let Some(res) = group_resources {
+            for (i, content) in vp.groups.iter().enumerate() {
+                let id = self.alloc_id();
+                img_refs.push((format!("Grp{i}"), id));
+                let data = crate::util::deflate_zlib(content.as_bytes(), 6);
+                self.begin_obj(id)?;
+                self.raw(&format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 {} {}] /Resources {res} 0 R /Group << /S /Transparency /I true /K false >> /Filter /FlateDecode /Length {} >>\nstream\n",
+                    vp.width, fmt_num6(vp.content_height.into()), data.len()
+                ))?;
+                self.bytes(&data)?;
+                self.raw("\nendstream\n")?;
+                self.end_obj()?;
+            }
+        }
         let mut resources = String::from("<< ");
         if !gs_refs.is_empty() {
             resources.push_str("/ExtGState <<");
@@ -470,6 +546,13 @@ impl<W: Write> PdfSink<W> {
         resources.push_str(SRGB_CALRGB);
         resources.push_str(" >> ");
         resources.push_str(">>");
+        if let Some(res) = group_resources {
+            self.begin_obj(res)?;
+            self.raw(&resources)?;
+            self.raw("\n")?;
+            self.end_obj()?;
+            resources = format!("{res} 0 R");
+        }
 
         let page_id = self.alloc_id();
         self.page_ids.push(page_id);
@@ -658,7 +741,11 @@ impl<W: Write> PdfSink<W> {
         Ok(sh_id)
     }
 
-pub(crate) fn finish(&mut self, _page_count: usize) -> Result<u64> {
+    pub(crate) fn finish(&mut self, _page_count: usize) -> Result<u64> {
+        self.begin_obj(1)?;
+        let version = if self.needs_v17 { " /Version /1.7" } else { "" };
+        self.raw(&format!("<< /Type /Catalog /Pages 2 0 R{version} >>\n"))?;
+        self.end_obj()?;
         let kids: Vec<String> = self.page_ids.iter().map(|id| format!("{} 0 R", id)).collect();
         self.begin_obj(2)?;
         self.raw(&format!(
@@ -811,7 +898,7 @@ mod tests {
     #[test]
     fn raster_pdf_page_and_image_matrix_use_points() {
         let c = cfg(Some(20.0), Some(10.0));
-        let pdf = single_page_pdf(&tiny_image(), &c).expect("pdf");
+        let pdf = single_page_pdf(&tiny_image(), &c, None).expect("pdf");
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/MediaBox [0 0 566.929 283.465]"), "{text}");
         let streams = inflated_streams(&pdf);
@@ -825,7 +912,7 @@ mod tests {
     #[test]
     fn plain_pdf_keeps_the_old_pixel_page() {
         let c = cfg(None, None);
-        let pdf = single_page_pdf(&tiny_image(), &c).expect("pdf");
+        let pdf = single_page_pdf(&tiny_image(), &c, None).expect("pdf");
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/MediaBox [0 0 4 4]"), "{text}");
         let streams = inflated_streams(&pdf);
@@ -833,6 +920,46 @@ mod tests {
             streams.iter().any(|s| s.contains("4 0 0 4 0 0 cm")),
             "{streams:?}"
         );
+    }
+
+    #[test]
+    fn raster_profile_survives_page_reuse_and_rejects_bad_tags() {
+        let mut icc = [0u8; 164];
+        icc[0..4].copy_from_slice(&164u32.to_be_bytes());
+        icc[8] = 4;
+        icc[12..24].copy_from_slice(b"mntrRGB XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[128..132].copy_from_slice(&1u32.to_be_bytes());
+        icc[132..136].copy_from_slice(b"wtpt");
+        icc[136..140].copy_from_slice(&144u32.to_be_bytes());
+        icc[140..144].copy_from_slice(&20u32.to_be_bytes());
+        icc[144..148].copy_from_slice(b"XYZ ");
+        assert!(super::raster_profile(&icc, true).is_none());
+        let mut cmyk_icc = icc;
+        cmyk_icc[16..20].copy_from_slice(b"CMYK");
+        assert!(super::raster_profile(&cmyk_icc, false).is_none());
+        assert!(super::raster_profile(&cmyk_icc, true).is_none());
+        let mut c = cfg(None, None);
+        for lossless in [true, false] {
+            c.lossless = lossless;
+            let page = super::make_page(&tiny_image(), &c, Some(&icc)).unwrap();
+            let mut sink = super::PdfSink::new(Vec::new()).unwrap();
+            let a = sink.write_page(&page, 0).unwrap();
+            let b = sink.write_page(&page, 1).unwrap();
+            sink.finish(2).unwrap();
+            let data = sink.into_inner();
+            assert_eq!(a.icc_stream, b.icc_stream);
+            let (pos, len) = a.icc_stream.unwrap();
+            assert_eq!(&data[pos as usize..pos as usize + len], &icc);
+            assert!(find(&data, b"/Version /1.7").is_some());
+            assert_eq!(data.windows(9).filter(|v| *v == b"/ICCBased").count(), 2);
+            assert_ne!(a.raster_stream, b.raster_stream);
+        }
+        for (start, value) in [(0, 0u32), (128, u32::MAX), (136, 12), (140, 21)] {
+            let mut broken = icc;
+            broken[start..start+4].copy_from_slice(&value.to_be_bytes());
+            assert!(super::raster_profile(&broken, false).is_none());
+        }
     }
 
     #[test]
@@ -845,6 +972,7 @@ mod tests {
             page_h: 6.0,
             gray: false,
             dct: true,
+            icc: None,
             data: payload.clone(),
         };
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#00aa00"/></svg>"##;
@@ -855,7 +983,6 @@ mod tests {
         );
 
         let mut sink = super::PdfSink::new(Vec::new()).unwrap();
-        sink.write_catalog().unwrap();
         let wp_r = sink.write_page(&raster, 0).unwrap();
         let wp_v = sink.write_page(&vector, 1).unwrap();
         let total = sink.finish(2).unwrap();
