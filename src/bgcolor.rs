@@ -106,9 +106,9 @@ pub(crate) fn flatten_to_color(img: &DynamicImage, rgb: [u8; 3]) -> DynamicImage
         let a = src[3] as u32;
         let inv = 255 - a;
         *dst = image::Rgb([
-            ((src[0] as u32 * a + rgb[0] as u32 * inv) / 255) as u8,
-            ((src[1] as u32 * a + rgb[1] as u32 * inv) / 255) as u8,
-            ((src[2] as u32 * a + rgb[2] as u32 * inv) / 255) as u8,
+            ((src[0] as u32 * a + rgb[0] as u32 * inv + 127) / 255) as u8,
+            ((src[1] as u32 * a + rgb[1] as u32 * inv + 127) / 255) as u8,
+            ((src[2] as u32 * a + rgb[2] as u32 * inv + 127) / 255) as u8,
         ]);
     }
     DynamicImage::ImageRgb8(out)
@@ -118,6 +118,13 @@ pub(crate) fn flatten_to_color(img: &DynamicImage, rgb: [u8; 3]) -> DynamicImage
 mod tests {
     use super::*;
     use image::RgbaImage;
+
+    #[test]
+    fn audit4_partial_alpha_rounds_to_nearest() {
+        let img = RgbaImage::from_pixel(1, 1, image::Rgba([254, 253, 0, 100]));
+        let rgb = flatten_to_color(&img.into(), WHITE).into_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 254, 155]);
+    }
 
     #[test]
     fn named_and_hex_colors_parse() {

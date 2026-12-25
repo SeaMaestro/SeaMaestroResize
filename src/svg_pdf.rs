@@ -18,6 +18,7 @@ pub(crate) struct ShadingRes {
 pub(crate) struct PatternRes {
     pub name: String,
     pub shading: String,
+    pub in_form: bool,
 }
 
 use crate::decode::{mem_budget, MAX_SVG_DEPTH, MemPermit, vector_peak_cap, vector_peak_estimate};
@@ -37,7 +38,7 @@ pub(crate) struct VectorPage {
     pub fonts: Vec<FontRes>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageColorSpace {
     Gray,
     Rgb,
@@ -94,7 +95,23 @@ fn content_is_finite(content: &str) -> bool {
     !content.contains("NaN") && !content.contains("inf")
 }
 
+struct PageImages<'a> {
+    resources: Vec<ImageRes>,
+    cmyk: &'a crate::decode::CmykSources,
+}
+
+#[cfg(test)]
 pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32, grayscale: bool) -> Option<VectorPage> {
+    build_page(tree, &Default::default(), target_w, target_h, grayscale)
+}
+
+pub(crate) fn build_svg_page(svg: &crate::decode::ParsedSvg, w: u32, h: u32, grayscale: bool) -> Option<VectorPage> {
+    if !svg.images_valid { return None; }
+    build_page(&svg.tree, &svg.cmyk, w, h, grayscale)
+}
+
+fn build_page(tree: &usvg::Tree, cmyk: &crate::decode::CmykSources,
+              target_w: u32, target_h: u32, grayscale: bool) -> Option<VectorPage> {
     let size = tree.size();
     let sw = size.width();
     if sw <= 0.0 || size.height() <= 0.0 {
@@ -117,7 +134,7 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
     let mut gs_names: BTreeMap<(u16, u16), String> = BTreeMap::new();
     let mut shadings: Vec<ShadingRes> = Vec::new();
     let mut patterns: Vec<PatternRes> = Vec::new();
-    let mut images: Vec<ImageRes> = Vec::new();
+    let mut images = PageImages { resources: Vec::new(), cmyk };
     let mut fonts: Vec<FontRes> = Vec::new();
 
     let root = tree.root();
@@ -187,7 +204,7 @@ pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32,
         ext_gs,
         shadings,
         patterns,
-        images,
+        images: images.resources,
         fonts,
     })
 }
@@ -203,7 +220,7 @@ fn emit_node(
     gs_names: &mut BTreeMap<(u16, u16), String>,
     shadings: &mut Vec<ShadingRes>,
     patterns: &mut Vec<PatternRes>,
-    images: &mut Vec<ImageRes>,
+    images: &mut PageImages<'_>,
     fonts: &mut Vec<FontRes>,
     groups: &mut Vec<String>,
     depth: usize,
@@ -223,27 +240,19 @@ fn emit_node(
                 }
                 let group_abs = g.abs_transform();
                 out.push_str("q\n");
-                let mut rule = None;
-                if !emit_clip_children(clip.root(), &clip.transform(), &group_abs, s, th, out, &mut rule, depth + 1) {
-                    return false;
-                }
-                let evenodd = match rule {
-                    Some(r) => r == usvg::FillRule::EvenOdd,
-                    None => return false,
-                };
-                out.push_str(if evenodd { "W*\n" } else { "W\n" });
-                out.push_str("n\n");
-                if let Some(sub) = clip.clip_path() {
-                    let mut sub_rule = None;
-                    if !emit_clip_children(sub.root(), &sub.transform(), &group_abs, s, th, out, &mut sub_rule, depth + 1) {
+                // References between clipPaths intersect. Each one needs
+                // its own clipping operator in the target group's space.
+                let mut current = Some(clip);
+                let mut level = depth;
+                while let Some(layer) = current {
+                    level += 1;
+                    let mut paths = None;
+                    if !emit_clip_children(layer.root(), &layer.transform(), &group_abs, s, th, out, &mut paths, level) {
                         return false;
                     }
-                    let sub_evenodd = match sub_rule {
-                        Some(r) => r == usvg::FillRule::EvenOdd,
-                        None => return false,
-                    };
-                    out.push_str(if sub_evenodd { "W*\n" } else { "W\n" });
-                    out.push_str("n\n");
+                    let Some((rule, _)) = paths else { return false };
+                    out.push_str(if rule == usvg::FillRule::EvenOdd { "W*\nn\n" } else { "W\nn\n" });
+                    current = layer.clip_path();
                 }
                 for child in g.children() {
                     if !emit_node(child, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth + 1) {
@@ -264,10 +273,15 @@ fn emit_node(
                     return false;
                 }
                 let mut content = String::new();
+                let first_pattern = patterns.len();
                 for child in g.children() {
                     if !emit_node(child, s, th, grayscale, &mut content, ext_gs, gs_names, shadings, patterns, images, fonts, groups, depth + 1) {
                         return false;
                     }
+                }
+                // Each gradient paint has its own pattern, including nested forms.
+                for pattern in &mut patterns[first_pattern..] {
+                    pattern.in_form = true;
                 }
                 let name = format!("GSg{}", ext_gs.len());
                 out.push_str(&format!("q\n/{name} gs\n/Grp{} Do\nQ\n", groups.len()));
@@ -300,7 +314,7 @@ fn emit_clip_children(
     s: f32,
     th: f32,
     out: &mut String,
-    rule: &mut Option<usvg::FillRule>,
+    paths: &mut Option<(usvg::FillRule, usvg::tiny_skia_path::Rect)>,
     depth: usize,
 ) -> bool {
     if depth > MAX_SVG_DEPTH {
@@ -316,11 +330,6 @@ fn emit_clip_children(
                     Some(f) => f,
                     None => return false,
                 };
-                match *rule {
-                    None => *rule = Some(fill.rule()),
-                    Some(r) if r != fill.rule() => return false,
-                    Some(_) => {}
-                }
                 let t = compose(group_abs, clip_t);
                 let t = compose(&t, &p.abs_transform());
                 let m = usvg::Transform::from_row(
@@ -338,18 +347,32 @@ fn emit_clip_children(
                 if data.segments().next().is_none() {
                     continue;
                 }
+                // Sibling clip shapes form a union in SVG. Combining
+                // overlapping paths under one PDF winding rule can punch
+                // holes. Leave those cases to the raster renderer.
+                let bounds = data.bounds();
+                let union = if let Some((rule, previous)) = *paths {
+                    if rule != fill.rule() || previous.intersect(&bounds).is_some() {
+                        return false;
+                    }
+                    let Some(joined) = previous.join(&bounds) else { return false };
+                    joined
+                } else {
+                    bounds
+                };
+                *paths = Some((fill.rule(), union));
                 emit_path_data(&data, out);
             }
             usvg::Node::Group(g) => {
                 if g.should_isolate() {
                     return false;
                 }
-                if !emit_clip_children(g, clip_t, group_abs, s, th, out, rule, depth + 1) {
+                if !emit_clip_children(g, clip_t, group_abs, s, th, out, paths, depth + 1) {
                     return false;
                 }
             }
             usvg::Node::Text(t) => {
-                if !emit_clip_children(t.flattened(), clip_t, group_abs, s, th, out, rule, depth + 1) {
+                if !emit_clip_children(t.flattened(), clip_t, group_abs, s, th, out, paths, depth + 1) {
                     return false;
                 }
             }
@@ -759,7 +782,7 @@ fn emit_text_flattened(
     gs_names: &mut BTreeMap<(u16, u16), String>,
     shadings: &mut Vec<ShadingRes>,
     patterns: &mut Vec<PatternRes>,
-    images: &mut Vec<ImageRes>,
+    images: &mut PageImages<'_>,
     fonts: &mut Vec<FontRes>,
     groups: &mut Vec<String>,
     depth: usize,
@@ -794,7 +817,7 @@ fn emit_text(
     gs_names: &mut BTreeMap<(u16, u16), String>,
     shadings: &mut Vec<ShadingRes>,
     patterns: &mut Vec<PatternRes>,
-    images: &mut Vec<ImageRes>,
+    images: &mut PageImages<'_>,
     fonts: &mut Vec<FontRes>,
     groups: &mut Vec<String>,
     depth: usize,
@@ -845,8 +868,6 @@ fn emit_text(
         if !span.visible || span.positioned_glyphs.is_empty() {
             continue;
         }
-        out.push_str("q\n");
-
         let fill_res = span.fill.as_ref().and_then(|f| {
             resolve_paint(f.paint(), f.opacity().get(), &m0, grayscale, shadings, patterns)
         });
@@ -869,10 +890,6 @@ fn emit_text(
         } else {
             None
         };
-        if let Some(n) = &gs_name {
-            out.push_str(&format!("/{} gs\n", n));
-        }
-
         let mut passes: Vec<bool> = Vec::new();
         let fill_first = !matches!(span.paint_order, usvg::PaintOrder::StrokeAndFill);
         if fill_first {
@@ -899,6 +916,12 @@ fn emit_text(
             }
         }
 
+        // Decorations have their own paint, possibly inherited from <text>.
+        // Their q/Q scopes must start with neither the glyph alpha nor its dash.
+        out.push_str("q\n");
+        if let Some(n) = &gs_name {
+            out.push_str(&format!("/{} gs\n", n));
+        }
         for do_fill in passes {
             if do_fill {
                 if let Some(fp) = &fill_res {
@@ -956,12 +979,12 @@ fn emit_text(
             out.push_str("ET\n");
         }
 
+        out.push_str("Q\n");
         if let Some(d) = &span.line_through {
             if !emit_path(d, s, th, grayscale, out, ext_gs, gs_names, shadings, patterns) {
                 return false;
             }
         }
-        out.push_str("Q\n");
     }
     true
 }
@@ -1103,6 +1126,7 @@ fn resolve_gradient(
     patterns.push(PatternRes {
         name: pname.clone(),
         shading: sname,
+        in_form: false,
     });
 
     Some(GradientPaint::Pattern(pname))
@@ -1195,7 +1219,7 @@ fn emit_text_image(
     th: f32,
     grayscale: bool,
     out: &mut String,
-    images: &mut Vec<ImageRes>,
+    images: &mut PageImages<'_>,
 ) -> Option<()> {
     let bounds = text_rect(t, s)?;
     let bbox = node.abs_layer_bounding_box()?;
@@ -1221,10 +1245,10 @@ fn emit_text_image(
     } else {
         (ImageColorSpace::Rgb, rgba_streams(&rgba, None)?)
     };
-    let name = format!("Im{}", images.len());
+    let name = format!("Im{}", images.resources.len());
     out.push_str(&format!("q\n{w} 0 0 {h} {} {} cm\n/{name} Do\nQ\n",
         bounds.x(), fmt_num(th - bounds.bottom() as f32)));
-    images.push(ImageRes { name, width: w, height: h, colorspace, dct: false, data,
+    images.resources.push(ImageRes { name, width: w, height: h, colorspace, dct: false, data,
         smask, cmyk_inverted: false, icc: None });
     Some(())
 }
@@ -1235,7 +1259,7 @@ fn emit_image(
     th: f32,
     grayscale: bool,
     out: &mut String,
-    images: &mut Vec<ImageRes>,
+    images: &mut PageImages<'_>,
 ) -> bool {
     if !img.is_visible() {
         return true;
@@ -1258,7 +1282,7 @@ fn emit_image(
             _ => return false,
         }
     } else {
-        match img.kind() {
+        match images.cmyk.original(img.kind()) {
             usvg::ImageKind::JPEG(raw) => {
                 let icc = jpeg_icc(raw.as_slice());
                 let class = classify_jpeg(raw.as_slice());
@@ -1278,7 +1302,12 @@ fn emit_image(
                 let icc = match icc {
                     Some(compressed) => {
                         let Some(profile) = inflate_profile(compressed) else { return false };
-                        Some(profile)
+                        // IHDR color type determines the samples, even if
+                        // an embedded profile claims a different space.
+                        let compatible = matches!((raw.get(25), icc_color_space(&profile)),
+                            (Some(0 | 4), Some(ImageColorSpace::Gray))
+                            | (Some(2 | 3 | 6), Some(ImageColorSpace::Rgb)));
+                        compatible.then_some(profile)
                     }
                     None => None,
                 };
@@ -1343,8 +1372,8 @@ fn emit_image(
         th - s * t.ty,
     );
 
-    let name = format!("Im{}", images.len());
-    images.push(ImageRes {
+    let name = format!("Im{}", images.resources.len());
+    images.resources.push(ImageRes {
         name: name.clone(),
         width: wf as u32,
         height: hf as u32,
@@ -1353,7 +1382,8 @@ fn emit_image(
         data,
         smask,
         cmyk_inverted,
-        icc,
+        // PDF /N must agree with both the embedded profile and the pixels.
+        icc: icc.filter(|bytes| icc_color_space(bytes) == Some(colorspace)),
     });
 
     out.push_str("q\n");
@@ -1373,7 +1403,9 @@ enum JpegClass {
 }
 
 fn classify_jpeg(raw: &[u8]) -> Option<JpegClass> {
-    let mut nf: Option<u8> = None;
+    let (marker, body) = crate::jpeg_frame_body(raw)?;
+    if !matches!(marker, 0xC0..=0xC2) || body.first() != Some(&8) { return None; }
+    let nf = crate::metadata::parse_jpeg_sof_body(marker, body, None)?.components;
     let mut adobe_transform: Option<u8> = None;
 
     let mut i = 2usize;
@@ -1400,11 +1432,6 @@ fn classify_jpeg(raw: &[u8]) -> Option<JpegClass> {
             break;
         }
         match marker {
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF => {
-                if len >= 11 {
-                    nf = Some(raw[i + 9]);
-                }
-            }
             0xEE => {
                 if len >= 14 && &raw[i + 4..i + 9] == b"Adobe" {
                     adobe_transform = Some(raw[i + 15]);
@@ -1416,15 +1443,15 @@ fn classify_jpeg(raw: &[u8]) -> Option<JpegClass> {
         i += 2 + len;
     }
 
-    let nf = nf?;
     match nf {
         1 => Some(JpegClass::Gray),
         3 => match adobe_transform {
-            Some(2) => Some(JpegClass::Other),
-            _ => Some(JpegClass::Rgb),
+            None | Some(0 | 1) => Some(JpegClass::Rgb),
+            Some(_) => Some(JpegClass::Other),
         },
         4 => match adobe_transform {
-            Some(_) => Some(JpegClass::CmykInverted),
+            Some(0 | 2) => Some(JpegClass::CmykInverted),
+            Some(_) => Some(JpegClass::Other),
             None => Some(JpegClass::CmykNonInverted),
         },
         _ => Some(JpegClass::Other),
@@ -1547,6 +1574,7 @@ pub(crate) fn icc_color_space(icc: &[u8]) -> Option<ImageColorSpace> {
     match &icc[16..20] {
         b"RGB " => Some(ImageColorSpace::Rgb),
         b"GRAY" => Some(ImageColorSpace::Gray),
+        b"CMYK" => Some(ImageColorSpace::Cmyk),
         _ => None,
     }
 }
@@ -1711,6 +1739,31 @@ mod tests {
     }
 
     #[test]
+    fn review_all_referenced_clips_are_applied() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
+            <defs>
+              <clipPath id="a"><rect width="25" height="80"/></clipPath>
+              <clipPath id="b" clip-path="url(#a)"><rect width="50" height="80"/></clipPath>
+              <clipPath id="c" clip-path="url(#b)"><rect width="75" height="80"/></clipPath>
+            </defs><rect width="100" height="80" clip-path="url(#c)"/></svg>"##;
+        let svg = crate::decode::parse_svg(svg, None).unwrap();
+        let vp = build_vector_page(&svg.tree, 100, 80, false).unwrap();
+        assert_eq!(String::from_utf8(vp.content).unwrap().matches("W\nn\n").count(), 3);
+    }
+
+    #[test]
+    fn review_overlapping_clip_shapes_do_not_become_a_single_even_odd_path() {
+        for (x, vector) in [(20, false), (58, true)] {
+            let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
+                <defs><clipPath id="c" clip-rule="evenodd"><rect width="40" height="80"/>
+                <rect x="{x}" width="40" height="80"/></clipPath></defs>
+                <rect width="100" height="80" clip-path="url(#c)"/></svg>"##);
+            let svg = crate::decode::parse_svg(svg.as_bytes(), None).unwrap();
+            assert_eq!(build_vector_page(&svg.tree, 100, 80, false).is_some(), vector);
+        }
+    }
+
+    #[test]
     fn nested_opacity_uses_transparency_forms_on_a_fractional_canvas() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10.6" height="300">
             <g opacity=".5"><rect width="8" height="300"/>
@@ -1853,6 +1906,127 @@ mod tests {
             segs.extend_from_slice(icc);
         }
         segs
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn revision_decorations_are_outside_glyph_opacity_and_dash() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="140">
+          <text x="10" y="95" font-family="Arial" font-size="72" fill="red" stroke="red"
+                text-decoration="underline line-through"><tspan fill="black" stroke="black"
+                fill-opacity=".3" stroke-dasharray="6 6">ABC</tspan></text></svg>"#;
+        let parsed = crate::decode::parse_svg(svg, None).unwrap();
+        let vp = build_svg_page(&parsed, 360, 140, false).unwrap();
+        let ops = String::from_utf8(vp.content).unwrap();
+        let (before, glyphs) = ops.split_once(" gs\n").unwrap();
+        assert!(before.contains("1 0 0 rg"), "{ops}");
+        let (_, dash) = glyphs.split_once("[6 6] 0 d").unwrap();
+        let (text, after) = dash.split_once("\nQ\n").unwrap();
+        assert!(text.contains("ET") && after.contains("1 0 0 RG"), "{ops}");
+    }
+
+    fn revision_svg_image(jpeg: &[u8]) -> Vec<u8> {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+            width="96" height="64"><image width="96" height="64" xlink:href="data:image/jpeg;base64,{}"/></svg>"#,
+            base64_encode(jpeg)).into_bytes()
+    }
+
+    fn padded_marker(jpeg: &[u8], marker: u8) -> Vec<u8> {
+        let pos = jpeg.windows(2).position(|p| p == [0xff, marker]).unwrap();
+        let mut out = jpeg.to_vec();
+        out.splice(pos..pos, [0xff; 3]);
+        out
+    }
+
+    #[test]
+    fn audit3_fill_before_markers_preserves_pixels_metadata_and_dct() {
+        let rgb = image::RgbImage::from_pixel(96, 64, image::Rgb([17, 181, 34]));
+        let mut raw = Vec::new();
+        rgb.write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Jpeg).unwrap();
+        let mut icc = [0; 128];
+        icc[16..20].copy_from_slice(b"RGB ");
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[60..64].copy_from_slice(&[0xff, 0xff, 0xdd, 0x23]);
+        let source = std::sync::Arc::new(inject_after_soi(&raw, &make_metadata_segments(
+            b"EXIF", b"COMMENT", Some(&icc))));
+        let untouched = crate::metadata::jpeg_for_svg(&source).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&source, &untouched));
+        for marker in [0xe0, 0xe2, 0xdb, 0xc0, 0xc4, 0xda, 0xd9] {
+            let filled = std::sync::Arc::new(padded_marker(&source, marker));
+            assert!(matches!(classify_jpeg(&filled), Some(JpegClass::Rgb)));
+            assert_eq!(jpeg_icc(&filled).unwrap(), icc);
+            assert_eq!(crate::metadata::jpeg_for_svg(&filled).unwrap(), source);
+            let svg = crate::decode::parse_svg_for_render(&revision_svg_image(&filled), None).unwrap();
+            let pixels = crate::decode::decode_svg(&svg.tree, 96, 64).unwrap().to_rgba8();
+            let [r, g, b, a] = pixels.get_pixel(48, 32).0;
+            assert!(r < 25 && g > 170 && b < 41 && a == 255, "marker {marker:x}");
+            let vp = build_svg_page(&svg, 96, 64, false).unwrap();
+            assert_eq!(vp.images.len(), 1);
+            assert!(vp.images[0].dct);
+            assert_eq!(vp.images[0].icc.as_deref(), Some(icc.as_slice()));
+        }
+    }
+
+    #[test]
+    fn file3_cmyk_icc_and_adobe_inversion_reach_the_final_pdf() {
+        let jpeg = include_bytes!("../tests/fixtures/cmyk-bars.jpg");
+        let mut profile = [0; 132];
+        profile[0..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"CMYK");
+        profile[36..40].copy_from_slice(b"acsp");
+        let tagged = inject_after_soi(jpeg, &make_metadata_segments(b"EXIF", b"COM", Some(&profile)));
+        let padded = padded_marker(&padded_marker(&tagged, 0xee), 0xe2);
+        assert!(matches!(classify_jpeg(&padded), Some(JpegClass::CmykInverted)));
+        assert_eq!(jpeg_icc(&padded).unwrap(), profile);
+        let svg = crate::decode::parse_svg_for_render(&revision_svg_image(&padded), None).unwrap();
+        let vp = build_svg_page(&svg, 96, 64, false).unwrap();
+        let pdf = crate::pdf::page_pdf(crate::pdf::PdfPage::Vector(vp)).unwrap();
+        for key in ["/ICCBased", "/N 4 /Alternate /DeviceCMYK", "/Decode [1 0 1 0 1 0 1 0]", "/DCTDecode"] {
+            assert!(pdf.windows(key.len()).any(|v| v == key.as_bytes()), "{key}");
+        }
+        assert!(pdf.windows(profile.len()).any(|v| v == profile));
+    }
+
+    #[test]
+    fn revision_jpeg_icc_must_agree_with_the_channels() {
+        let img = image::RgbImage::from_pixel(96, 64, image::Rgb([12, 210, 52]));
+        let mut jpg = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        for signature in [b"GRAY", b"CMYK", b"RGB "] {
+            let mut icc = vec![0; 128];
+            icc[16..20].copy_from_slice(signature);
+            icc[36..40].copy_from_slice(b"acsp");
+            let tagged = inject_after_soi(&jpg, &make_metadata_segments(b"exif", b"com", Some(&icc)));
+            let parsed = crate::decode::parse_svg(&revision_svg_image(&tagged), None).unwrap();
+            let vp = build_svg_page(&parsed, 96, 64, false).unwrap();
+            assert_eq!(vp.images.len(), 1);
+            assert!(vp.images[0].dct);
+            assert_eq!(vp.images[0].icc.is_some(), signature == b"RGB ");
+        }
+    }
+
+    #[test]
+    fn revision_truncated_and_unknown_jpegs_fail_the_document() {
+        let img = image::RgbImage::from_pixel(96, 64, image::Rgb([0, 255, 10]));
+        let mut jpg = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        let at = |m| jpg.windows(2).position(|w| w == [0xff, m]).unwrap();
+        let frame = at(0xc0);
+        let scan = at(0xda);
+        let start = scan + 2 + usize::from(u16::from_be_bytes([jpg[scan + 2], jpg[scan + 3]]));
+        let mut unknown = jpg.clone();
+        unknown[frame + 1] = 0xc5;
+        let mut tiny = jpg[..start+1].to_vec();
+        tiny.extend_from_slice(&[0xff, 0xd9]);
+        for bad in [&jpg[..frame], &unknown, &jpg[..start], &tiny, &jpg[..jpg.len() - 2]] {
+            let raw = revision_svg_image(bad);
+            let parsed = crate::decode::parse_svg(&raw, None).unwrap();
+            assert!(!parsed.images_valid);
+            assert!(build_svg_page(&parsed, 96, 64, false).is_none());
+            assert!(crate::decode::parse_svg_for_render(&raw, None).is_err());
+            assert!(crate::decode::probe_svg_dims(&raw).is_none());
+        }
+        assert!(crate::decode::parse_svg_for_render(&revision_svg_image(&jpg), None).is_ok());
     }
 
     #[test]

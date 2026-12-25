@@ -18,12 +18,58 @@ unsafe extern "C-unwind" fn jpeg_error_exit(_cinfo: &mut mozjpeg_sys::jpeg_commo
     std::panic::panic_any("jpeg_fatal_error");
 }
 
+// Keep libjpeg diagnostics inside the decoder. An unknown JFIF major
+// version concerns the APP0 metadata, not the entropy stream. Treat every
+// other warning (including skipped bytes, bad codes or early EOF) as damage.
+unsafe extern "C-unwind" fn quiet_output(_: &mut mozjpeg_sys::jpeg_common_struct) {}
+
+unsafe extern "C-unwind" fn jpeg_message(info: &mut mozjpeg_sys::jpeg_common_struct, level: c_int) {
+    if level < 0 {
+        let err = unsafe { &mut *info.err };
+        if err.msg_code != mozjpeg_sys::JWRN_JFIF_MAJOR as c_int {
+            err.num_warnings = err.num_warnings.saturating_add(1);
+        }
+    }
+}
+
+fn install_errors(err: &mut mozjpeg_sys::jpeg_error_mgr) {
+    unsafe { mozjpeg_sys::jpeg_std_error(err); }
+    err.error_exit = Some(jpeg_error_exit);
+    err.output_message = Some(quiet_output);
+    err.emit_message = Some(jpeg_message);
+}
+
+// Entropy decoders can recover a truncated scan by filling the rest with
+// invented coefficients. Reject such recoveries before embedding in SVG.
+// The caller reserves coefficient storage and checks the SOF and scan layout.
+pub(crate) fn complete_coefficients(raw: &[u8]) -> bool {
+    use mozjpeg_sys::*;
+    if raw.len() > c_ulong::MAX as usize { return false; }
+    std::panic::catch_unwind(|| unsafe {
+        let mut err: jpeg_error_mgr = std::mem::zeroed();
+        install_errors(&mut err);
+        let mut dec: jpeg_decompress_struct = std::mem::zeroed();
+        dec.common.err = &mut err;
+        jpeg_create_decompress(&mut dec);
+        let _guard = JpegDecompressGuard { dinfo: &mut dec };
+        jpeg_mem_src(&mut dec, raw.as_ptr(), raw.len() as c_ulong);
+        jpeg_read_header(&mut dec, 1) == JPEG_HEADER_OK
+            && !jpeg_read_coefficients(&mut dec).is_null()
+            && jpeg_finish_decompress(&mut dec) != 0
+            && err.num_warnings == 0
+    }).unwrap_or(false)
+}
+
 pub(crate) fn scaled_dims((w, h): (u32, u32), n: u32) -> (u32, u32) {
     ((w * n).div_ceil(8), (h * n).div_ceil(8))
 }
 
 fn scaled_output_fits(raw: &[u8], n: u32, limit: u64) -> bool {
-    let Some((_, sof)) = crate::jpeg_frame_header(raw) else { return false; };
+    let Some((marker, body)) = crate::jpeg_frame_body(raw) else { return false; };
+    if !matches!(marker, 0xC0..=0xC2 | 0xC9 | 0xCA) || body.first() != Some(&8) {
+        return false;
+    }
+    let Some(sof) = crate::metadata::parse_jpeg_sof_body(marker, body, None) else { return false; };
     if !(1..=8).contains(&n) || !matches!(sof.components, 1 | 3) { return false; }
     let (w, h) = scaled_dims((sof.width, sof.height), n);
     output_layout(w as usize, h as usize, sof.components, limit).is_some()
@@ -63,8 +109,7 @@ unsafe fn run_scaled_decode(
     use mozjpeg_sys::*;
 
     let mut err: jpeg_error_mgr = std::mem::zeroed();
-    jpeg_std_error(&mut err);
-    err.error_exit = Some(jpeg_error_exit);
+    install_errors(&mut err);
 
     let mut dinfo: jpeg_decompress_struct = std::mem::zeroed();
     dinfo.common.err = &mut err;
@@ -120,7 +165,7 @@ unsafe fn run_scaled_decode(
         }
     }
     let complete = dinfo.output_scanline >= dinfo.output_height;
-    jpeg_finish_decompress(&mut dinfo);
+    if jpeg_finish_decompress(&mut dinfo) == 0 || err.num_warnings != 0 { return None; }
 
     if !complete {
         return None;
@@ -148,6 +193,28 @@ mod tests {
         img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg)
             .expect("encode 8x8 jpeg");
         out
+    }
+
+    #[test]
+    fn audit3_metadata_version_is_distinct_from_stream_damage() {
+        let mut jpeg = tiny_jpeg();
+        let jfif = jpeg.windows(5).position(|s| s == b"JFIF\0").unwrap();
+        jpeg[jfif + 5] = 9;
+        assert!(complete_coefficients(&jpeg));
+        assert!(decode_scaled_jpeg(&jpeg, 4, 8).is_some());
+        jpeg.extend_from_slice(b"trailer");
+        assert!(complete_coefficients(&jpeg));
+
+        let sos = jpeg.windows(2).position(|p| p == [0xff, 0xda]).unwrap();
+        let entropy = sos + 2 + u16::from_be_bytes([jpeg[sos+2], jpeg[sos+3]]) as usize;
+        let mut damaged = jpeg[..entropy+1].to_vec();
+        damaged.extend_from_slice(&[0xff, 0xd9]);
+        assert!(!complete_coefficients(&damaged));
+        assert!(decode_scaled_jpeg(&damaged, 4, 8).is_none());
+        let mut extra = tiny_jpeg();
+        extra.splice(2..2, [0, 0]);
+        assert!(!complete_coefficients(&extra));
+        assert!(decode_scaled_jpeg(&extra, 4, 8).is_none());
     }
 
     #[test]

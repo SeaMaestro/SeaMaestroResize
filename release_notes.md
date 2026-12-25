@@ -1,5 +1,123 @@
 <!-- Only the first block before the divider is published. Keep the general Discussions link here. The release workflow creates a discussion and inserts its URL on GitHub. -->
 
+## SeaMaestro v2.5.11
+
+### Document photos · straighter pages and fewer clipped lines
+
+**Crop** now checks for text on both sides of a possible page edge. That
+helps keep the heading above a table, handwriting near a notebook binding
+and the last line on a curled receipt.
+
+- **Find the page.** Crop handles small sheets, shadows, low contrast and
+  nearby documents more reliably. It is less likely to crop down to an
+  illustration or QR code, or to mistake an ordinary photo for a document.
+- **Correct perspective before resizing.** Crop uses the full JPEG after
+  applying camera orientation, so changing the long edge from 1600 to
+  800 px keeps the same page boundaries. This can take more time and
+  memory on large JPEGs.
+- **Protect visible text.** At extreme angles or with unclear edges, Crop
+  can leave extra background or keep the whole frame. Straightening a page
+  that extends beyond the photo can leave white corners.
+- **Keep more colour in print.** Scan preserves more colour in illustrations
+  and book covers while lightening shadows on the paper. Strongly mixed
+  lighting can still leave a tint.
+
+For a page on a colourful desk, try `SeaMaestro.exe page.jpg --crop --scan --size 1600`.
+SeaMaestro straightens the page first, cleans it up, then resizes it.
+
+On **450 SmartDoc photos** in our regression set at 1600 px, crops missing
+more than 5% of the marked page fell from **3 in 2.5.10 to 0**. Crops with
+more than half their area outside the page fell from **8 to 0**.
+Check important margins before sharing.
+
+### SVG and PDF
+
+- **Missing pictures now raise an error.** SeaMaestro checks embedded and
+  linked images by content, including in SVG animation frames. Resizing
+  respects the proportions of SVGs with fractional dimensions.
+- **Check your image links.** Use forward slashes and a path relative to the
+  SVG's folder, such as `images/photo.png`. Absolute paths, `..`, symlinks
+  and junctions are rejected. Nested SVGs and SVGs without a source folder
+  must embed their images.
+- **More accurate PDFs.** Fixed gradient scaling in transparent groups,
+  sharp colour transitions, nested clipping paths and text decorations.
+  Merged pages now have distinct font subset names. Overlapping clip
+  shapes can cause a page to render as an image, making its text unsearchable.
+
+### Image formats and privacy
+
+- **JPEG and TIFF.** Added support for 8-bit arithmetic-coded JPEGs and
+  selected lossless JPEGs. Improved handling of grayscale profiles and
+  CMYK colour. Single-image TIFFs can open under another supported image
+  extension, with extra checks to distinguish camera previews from originals.
+- **Transparency.** BMP export keeps transparency in grayscale images.
+  Fixed colour rounding on partially transparent edges.
+- **EXIF.** Re-encoding with `--exif` removes the camera thumbnail, which
+  could reveal the original photo after cropping or conversion to black
+  and white. GPS data can remain. A JPEG embedded unchanged in a PDF
+  with `--exif` can still contain its original thumbnail.
+- **SeaMaestroCut** disables ONNX Runtime telemetry at startup. It also
+  distinguishes DirectML failures from unrelated errors more reliably
+  when deciding whether to retry on the CPU. See the
+  [privacy policy](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/PRIVACY.md)
+  for both editions.
+
+<details>
+<summary>More format fixes, reliability and release checks</summary>
+
+- JPEG decoding distinguishes damaged image data from an unfamiliar JFIF
+  version. SVG export handles JPEG marker padding and preserves compatible
+  JPEG compression in vector PDFs. CMYK and YCCK images render as opaque
+  RGB in raster output. SVG-to-PDF checks ICC profiles against image channels.
+- JPEG XL reads large EXIF blocks within a memory limit, skips incomplete
+  metadata and rejects oversized ICC profiles. If a camera preview cannot
+  be safely separated from other EXIF data, SeaMaestro can omit EXIF with
+  a warning.
+- Added checks for malformed or deeply nested SVGs, SVGZ memory use, RAW
+  dimensions and tile layouts, AVIF and HEIF image sizes and invalid
+  metadata offsets. ICO decoding uses the verified image length. Failures
+  during header checks are better isolated in batches.
+- Fixed output planning for Unix paths that cross a symbolic link
+  followed by `..`. Updated dependencies and third-party notices.
+- New [quick and full regression checks](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/bench/GATES.md)
+  cover both editions, including page margins, Scan colour, Cut edge
+  refinement, animation and PDF output. Local release checks match both
+  executables to the saved report by SHA-256. The release workflow now
+  links each release to its own GitHub discussion.
+
+</details>
+
+### Downloads and compatibility
+
+- **SeaMaestro.exe** covers conversion, document processing and PDF creation.
+- **SeaMaestroCut.exe** adds background removal. The model and inference
+  libraries are included. First use of Cut extracts the runtime to
+  `%LOCALAPPDATA%\SeaMaestro\ort\`. If the system's Visual C++ x64 libraries
+  are missing or incompatible, Cut extracts its own copy there without an
+  installer. If the engine still cannot load, Cut reports the error and stops.
+- Windows 10 (1903+) or 11, x64. JPEG can run without AVX2. AVIF encoding
+  requires AVX2. Building from source requires Rust 1.89 or later.
+
+### Verification
+
+Both downloads are unsigned. Compare the SHA-256 of your download with
+the matching entry in `checksums.txt` or the list below.
+
+SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
+
+SHA-256 (cut build, SeaMaestroCut.exe): TO_BE_FILLED
+
+Size: TO_BE_FILLED MB (PE executable, 64-bit)
+
+VirusTotal (light build): TO_BE_FILLED
+
+VirusTotal (cut build): TO_BE_FILLED
+
+[Discussion and feedback](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+· [MIT license](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/LICENSE)
+
+---
+
 ## SeaMaestro v2.5.10
 
 ### Animation, one folder at a time

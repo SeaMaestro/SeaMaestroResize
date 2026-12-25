@@ -25,7 +25,7 @@ Drop a folder onto it to get WebP copies 800 pixels wide.
 
 > Relax, SeaMaestro is doing the heavy lifting...
 
-**[What's new in 2.5.10](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+**[What's new in 2.5.11](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
 
 <details>
 <summary><b><ins>Open the full guide · Examples, formats, commands and system requirements</ins></b></summary>
@@ -115,6 +115,12 @@ SeaMaestro runs on Windows x64. Use drag and drop, a renamed EXE or the
 command line. There is no graphical editor. The Cut download includes the
 model and inference libraries. Both downloads are unsigned.
 
+## Changes in 2.5.11
+
+- Crop detects the page before resizing. Scan retains more colour in
+  printed illustrations. Strong mixed lighting can leave a tint.
+- Cut disables ONNX Runtime telemetry. See [Privacy](PRIVACY.md).
+
 ## Changes in 2.5.10
 
 - **Animations.** A size-only preset exports JPEG frames at Q85. Use GIF,
@@ -146,7 +152,8 @@ inference engine. Renaming Light cannot add background removal.
 - **Resize modes**: long edge (`800`), exact width (`w800`), exact height
   (`h600`), cover crop (`800x600`), percentage (`50pct`).
   - **Fast JPEG downscale** uses a scaled inverse DCT when the requested size
-    and processing steps allow it. Full-resolution processing remains available.
+    and processing steps allow it. Document crop (`--crop`) decodes the full
+    JPEG first to preserve small print. This can take more time and memory.
   - **High-quality upscale**: Lanczos3 resampling keeps raster enlargements crisp,
     and SVG/SVGZ are rasterized at the target size, so vector sources scale to
     any size without pixelation.
@@ -210,6 +217,9 @@ SeaMaestro tries the built-in **LibRaw** decoder first. If it cannot develop
 the file, **Rawler 0.8.0** is the fallback. Sigma X3F uses LibRaw only.
 Memory and image size limits still apply. If a recognized RAW file cannot be
 developed, SeaMaestro reports an error instead of enlarging a thumbnail.
+Ordinary single-image TIFFs can also be read when saved under another
+supported image extension such as `.jpg`. Files with RAW extensions, sensor
+tags or a possible preview are still handled as camera files.
 Use `--profile` to see the decoder and developed dimensions. RAW development
 can look darker or have different colours than the camera's processed JPEG.
 Check a few photos from your camera before converting a batch. Keep your originals.
@@ -617,6 +627,17 @@ SVG/SVGZ inputs render two ways:
   text — are written as native PDF, so they stay sharp at any zoom and produce
   small files.
 
+SeaMaestro checks embedded and locally linked images before export. It
+recognizes JPEG, PNG, GIF, WebP and nested SVG/SVGZ by content, regardless
+of the filename extension. A missing, invalid or oversized image resource
+can stop conversion to avoid silently exporting an incomplete page.
+For linked images, use relative paths such as `images/photo.png` below the
+SVG's folder. Use forward slashes. Absolute paths, parent traversal,
+symlinks and junctions are rejected. SVGs without a source folder and
+nested SVGs can embed data but cannot load external image files.
+Standard JPEGs retain their compressed image data in vector PDF, including
+files that use JPEG marker padding.
+
 The vector engine embeds TrueType and OpenType CFF fonts subsetted to the used
 glyphs (`CIDFontType2` / `CIDFontType0C`), including their widths for text selection
 and phrase search. When the requested font family or style is unavailable
@@ -630,13 +651,23 @@ bitmap glyphs the affected SVG text element is rendered as an image with
 transparency at the target resolution. Other text stays independent. If a
 font cannot be subsetted or text uses a non-solid paint, the writer can
 use vector outlines. Images and outlines do not support text search.
-Embedded JPEGs are passed through as `DCTDecode`. PNGs
-are decoded and re-encoded with `/SMask` for alpha and ICC preserved when
-present.
+Compatible 8-bit JPEGs are embedded using `DCTDecode`. For arithmetic-coded
+JPEGs and supported lossless JPEGs (8-bit grayscale or explicit RGB with a
+single interleaved scan), SeaMaestro decodes the samples first. Unsupported
+encodings or damaged JPEG streams detected inside an SVG cause the
+document to fail. JPEG and PNG profiles must match the image's color
+channels. PNGs retain alpha through `/SMask`. CMYK and YCCK JPEGs use an
+opaque RGB copy for raster rendering. Compatible vector PDF pages keep
+the original JPEG compression and matching CMYK profile.
+
+SVGZ decompression uses the shared memory budget and has a 256 MiB limit
+per document. A malformed or excessively deep SVG is rejected. If a batch
+runs out of memory during SVG parsing, try fewer workers.
 
 If an SVG contains anything the vector writer cannot map to PDF (masks, filters,
-non-normal blend modes, transparent gradient stops, isolated groups), the whole
-page falls back to raster automatically — correct output, just not vector.
+non-normal blend modes, transparent gradient stops, isolated groups or
+overlapping clip shapes), the whole page falls back to raster rendering.
+Text on a rasterized page is no longer searchable.
 
 Notes:
 
@@ -655,6 +686,10 @@ Default: EXIF is removed.
 `--exif` (old spelling `--keep-exif` still works): preserves EXIF (input: JPEG, PNG, WebP, AVIF, JXL, HEIC/HEIF;
 output: JPEG, PNG, WebP, AVIF, JXL); normalizes Orientation to 1 (the image
 is already auto-rotated) and updates pixel dimensions to the resized size.
+Re-encoded images discard the camera preview in EXIF IFD1. If preview
+data overlaps retained metadata or the directory is malformed, the app
+can omit the EXIF block with a warning. An original JPEG embedded unchanged
+in a PDF with `--exif` may still contain its original preview.
 
 When a cm size is set and `--exif` is not used, WebP, AVIF and JXL receive a
 minimal three-tag EXIF (XResolution, YResolution, ResolutionUnit=Inch). No
@@ -882,9 +917,7 @@ based on a checksum alone does not confirm that a scan has completed.
 
 - **Committers and reviewers**: [Volodymyr Gumanyuk](https://github.com/SeaMaestro)
 - **Approvers**: [Volodymyr Gumanyuk](https://github.com/SeaMaestro)
-- **Privacy policy**: This program will not transfer any information to other
-  networked systems unless specifically requested by the user or the person
-  installing or operating it.
+- [Privacy policy for SeaMaestro and SeaMaestroCut](PRIVACY.md)
 
 ## Third-party codecs
 

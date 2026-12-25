@@ -246,7 +246,17 @@ pub(crate) fn max_alloc() -> u64 {
     runtime_limits().max_alloc
 }
 
+// Header probes also run before the per-file panic boundary (Cut and JXL
+// worker selection). Keep an unwinding codec local to the affected input.
+fn guard_decoder<T>(decode: impl FnOnce() -> Option<T> + std::panic::UnwindSafe) -> Option<T> {
+    std::panic::catch_unwind(decode).ok().flatten()
+}
+
 pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
+    guard_decoder(|| probe_dims_inner(raw))
+}
+
+fn probe_dims_inner(raw: &[u8]) -> Option<(u32, u32)> {
     if looks_like_svg(raw) {
         return probe_svg_dims(raw);
     }
@@ -334,6 +344,14 @@ pub(crate) fn probe_dims(raw: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn jpeg_dims(raw: &[u8]) -> Option<(u32, u32)> {
+    guard_decoder(|| jpeg_dims_inner(raw))
+}
+
+fn jpeg_dims_inner(raw: &[u8]) -> Option<(u32, u32)> {
+    if let Some((marker @ (0xC3 | 0xC9 | 0xCA), body)) = crate::jpeg_frame_body(raw) {
+        let sof = crate::metadata::parse_jpeg_sof_body(marker, body, None)?;
+        return Some((sof.width, sof.height));
+    }
     use zune_core::bytestream::ZCursor;
     use zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
@@ -389,6 +407,17 @@ fn first_tiff_profile(raw: &[u8]) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
+// A scalar SHORT occupies the first two bytes of the inline value, also
+// in big-endian files. Never treat an array offset as a tag value.
+fn tiff_scalar(tag: &[u8], le: bool) -> Option<u32> {
+    if read32(tag, 4, le)? != 1 { return None; }
+    match read16(tag, 2, le)? {
+        3 => read16(tag, 8, le).map(u32::from),
+        4 => read32(tag, 8, le),
+        _ => None,
+    }
+}
+
 fn tiff_dims(raw: &[u8]) -> Option<(u32, u32)> {
     let little = raw.starts_with(b"II*\0");
     let ifd0 = read32(raw, 4, little)? as usize;
@@ -399,14 +428,10 @@ fn tiff_dims(raw: &[u8]) -> Option<(u32, u32)> {
         let e = ifd0 + 2 + i * 12;
         if e + 12 > raw.len() { break; }
         let tag = read16(raw, e, little)?;
-        let typ = read16(raw, e + 2, little)?;
-        let val = match typ {
-            3 => read16(raw, e + 8, little)? as u32,
-            4 => read32(raw, e + 8, little)?,
-            _ => continue,
-        };
-        if tag == 0x0100 { w = Some(val); }
-        else if tag == 0x0101 { h = Some(val); }
+        if tag == 0x0100 || tag == 0x0101 {
+            let val = tiff_scalar(&raw[e..e+12], little)?;
+            if tag == 0x0100 { w = Some(val); } else { h = Some(val); }
+        }
     }
     Some((w?, h?))
 }
@@ -422,10 +447,19 @@ fn probe_raw_dims(raw: &[u8]) -> Option<(u32, u32)> {
 fn probe_rawler(raw: &[u8]) -> Option<(u32, u32)> {
     let source = rawler::rawsource::RawSource::new_from_slice(raw);
     let rawimage = rawler::decode_dummy(&source).ok()?;
-    if rawimage.width == 0 || rawimage.height == 0 {
+    rawler_dims(rawimage.width, rawimage.height, rawimage.cpp, max_alloc())
+}
+
+// Match the native pixel and side limits. Rawler can hold a four-channel
+// float intermediate and a 16-bit output at the same time. This matches
+// the 6 * raster_need reservation used for RAW in compute_need_inner.
+fn rawler_dims(w: usize, h: usize, cpp: usize, limit: u64) -> Option<(u32, u32)> {
+    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) || !(1..=4).contains(&cpp) {
         return None;
     }
-    Some((rawimage.width as u32, rawimage.height as u32))
+    let pixels = u64::from(w) * u64::from(h);
+    (pixels <= 125_000_000 && pixels * 24 <= limit).then_some((w, h))
 }
 
 struct IconEntry<'a> {
@@ -468,7 +502,9 @@ fn decode_icon(raw: &[u8]) -> image::ImageResult<(image::DynamicImage, Option<Ve
     if entry.data.len() > 1024 * 1024 { return Err(invalid().into()); }
     let mut single = Vec::with_capacity(22 + entry.data.len());
     single.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
-    single.extend_from_slice(&entry.header[..12]);
+    // The payload is a checked slice of exactly the advertised length.
+    single.extend_from_slice(&entry.header[..8]);
+    single.extend_from_slice(&u32::try_from(entry.data.len()).map_err(|_| invalid())?.to_le_bytes());
     single.extend_from_slice(&22u32.to_le_bytes());
     single.extend_from_slice(entry.data);
     decode_with_limits_fmt(&single, Some(image::ImageFormat::Ico))
@@ -534,7 +570,7 @@ fn bmff_tkhd_scan(
                     raw[woff as usize + 7],
                 ]);
                 let (w, h) = (wf >> 16, hf >> 16);
-                if w > 0 && h > 0 {
+                if bmff_sides_allowed(w, h) {
                     let area = (w as u64) * (h as u64);
                     let better = match *best {
                         Some((bw, bh)) => (bw as u64) * (bh as u64) < area,
@@ -698,22 +734,24 @@ fn probe_jxl_dims(raw: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-pub(crate) fn jxl_exif(raw: &[u8]) -> Option<Vec<u8>> {
-    const CHUNK: usize = 1 << 20;
-    const MAX_BOX: u64 = 256 * 1024 * 1024;
+// Included in compute_need_inner before decoding. The box is not
+// decompressed: its contents cannot be longer than the input container.
+pub(crate) const JXL_EXIF_LIMIT: u64 = 256 * 1024 * 1024;
 
+pub(crate) fn jxl_exif(raw: &[u8]) -> Option<Vec<u8>> {
+    use libjxl_sys::{JxlDecoderStatus_JXL_DEC_BOX as BOX, JxlDecoderStatus_JXL_DEC_BOX_COMPLETE as COMPLETE};
+    let mut acc = Vec::<u8>::new();
     unsafe {
         let dec = JxlDecoderCreate(std::ptr::null());
         if dec.is_null() {
             return None;
         }
+        // Drop the decoder before the buffer on every exit.
+        let _guard = JxlDecoderGuard(dec);
         let events = JxlDecoderStatus_JXL_DEC_BOX | JxlDecoderStatus_JXL_DEC_BOX_COMPLETE;
-        if JxlDecoderSubscribeEvents(dec, events) != JxlDecoderStatus_JXL_DEC_SUCCESS {
-            JxlDecoderDestroy(dec);
-            return None;
-        }
-        if JxlDecoderSetInput(dec, raw.as_ptr(), raw.len()) != JxlDecoderStatus_JXL_DEC_SUCCESS {
-            JxlDecoderDestroy(dec);
+        if JxlDecoderSubscribeEvents(dec, events) != JxlDecoderStatus_JXL_DEC_SUCCESS
+            || JxlDecoderSetInput(dec, raw.as_ptr(), raw.len()) != JxlDecoderStatus_JXL_DEC_SUCCESS
+        {
             return None;
         }
         JxlDecoderCloseInput(dec);
@@ -725,99 +763,46 @@ pub(crate) fn jxl_exif(raw: &[u8]) -> Option<Vec<u8>> {
             b'f' as libc::c_char,
         ];
 
-        let mut acc: Vec<u8> = Vec::new();
-        let mut chunk: Vec<u8> = vec![0u8; CHUNK];
-        let mut capacity: usize = 0;
-        let mut total: u64 = 0;
-        let mut received: u64 = 0;
-        let mut reading = false;
-        let mut finished = false;
-        let mut last_status = i32::MIN;
-        let mut stalled = 0u32;
-
-        loop {
-            let status = JxlDecoderProcessInput(dec);
-            if status == JxlDecoderStatus_JXL_DEC_ERROR
-                || status == JxlDecoderStatus_JXL_DEC_SUCCESS
-            {
-                break;
-            }
-            if status == last_status {
-                stalled += 1;
-                if stalled > 64 {
-                    break;
-                }
-            } else {
-                last_status = status;
-                stalled = 0;
-            }
-
-            if status == JxlDecoderStatus_JXL_DEC_BOX {
-                let mut box_type = [0i8; 4];
-                let is_exif = JxlDecoderGetBoxType(dec, &mut box_type, JXL_FALSE as libc::c_int)
-                    == JxlDecoderStatus_JXL_DEC_SUCCESS
-                    && box_type == exif_type;
-                let mut box_size: u64 = 0;
-                if is_exif
-                    && JxlDecoderGetBoxSizeContents(dec, &mut box_size)
-                        == JxlDecoderStatus_JXL_DEC_SUCCESS
-                    && box_size > 0
-                    && box_size <= MAX_BOX
-                {
-                    acc.clear();
-                    reading = true;
-                    total = box_size;
-                    received = 0;
-                    capacity = (CHUNK as u64).min(box_size) as usize;
-                    JxlDecoderReleaseBoxBuffer(dec);
-                    if JxlDecoderSetBoxBuffer(dec, chunk.as_mut_ptr(), capacity)
-                        != JxlDecoderStatus_JXL_DEC_SUCCESS
+        // A finite input has at most one box header per eight bytes.
+        for _ in 0..=raw.len() / 8 {
+            match JxlDecoderProcessInput(dec) {
+                BOX if acc.is_empty() => {
+                    let mut kind = [0; 4];
+                    if JxlDecoderGetBoxType(dec, &mut kind, JXL_FALSE as libc::c_int)
+                        != JxlDecoderStatus_JXL_DEC_SUCCESS || kind != exif_type
                     {
-                        reading = false;
+                        continue;
                     }
-                } else {
-                    reading = false;
-                    JxlDecoderReleaseBoxBuffer(dec);
-                    JxlDecoderSetBoxBuffer(dec, std::ptr::null_mut(), 0);
-                }
-            } else if status == JxlDecoderStatus_JXL_DEC_BOX_NEED_MORE_OUTPUT
-                || status == JxlDecoderStatus_JXL_DEC_BOX_COMPLETE
-            {
-                if reading {
-                    let unused = JxlDecoderReleaseBoxBuffer(dec);
-                    let written = capacity.saturating_sub(unused);
-                    acc.extend_from_slice(&chunk[..written]);
-                    received += written as u64;
-                    if status == JxlDecoderStatus_JXL_DEC_BOX_COMPLETE || received >= total {
-                        reading = false;
-                        finished = true;
-                        JxlDecoderSetBoxBuffer(dec, std::ptr::null_mut(), 0);
-                    } else {
-                        capacity = ((total - received).min(CHUNK as u64)) as usize;
-                        if JxlDecoderSetBoxBuffer(dec, chunk.as_mut_ptr(), capacity)
-                            != JxlDecoderStatus_JXL_DEC_SUCCESS
-                        {
-                            reading = false;
-                        }
+                    let mut size = 0;
+                    if JxlDecoderGetBoxSizeContents(dec, &mut size) != JxlDecoderStatus_JXL_DEC_SUCCESS
+                        || !(4..=JXL_EXIF_LIMIT.min(raw.len() as u64).min(max_alloc())).contains(&size)
+                    {
+                        return None;
                     }
-                } else {
-                    JxlDecoderReleaseBoxBuffer(dec);
+                    let len = usize::try_from(size).ok()?;
+                    acc.try_reserve_exact(len).ok()?;
+                    acc.resize(len, 0);
+                    if JxlDecoderSetBoxBuffer(dec, acc.as_mut_ptr(), len) != JxlDecoderStatus_JXL_DEC_SUCCESS {
+                        return None;
+                    }
                 }
-                if finished {
-                    break;
+                COMPLETE if acc.is_empty() => continue,
+                COMPLETE => {
+                    if JxlDecoderReleaseBoxBuffer(dec) != 0 { return None; }
+                    let off = u32::from_be_bytes(acc[..4].try_into().ok()?) as usize;
+                    let start = 4usize.checked_add(off)?;
+                    if start > acc.len() { return None; }
+                    acc.drain(..start);
+                    return Some(acc);
                 }
+                // The buffer already covers the whole declared uncompressed
+                // box. Do not grow beyond it or expose partial EXIF. Pixels
+                // are decoded independently of optional metadata.
+                status if status == JxlDecoderStatus_JXL_DEC_BOX_NEED_MORE_OUTPUT => return None,
+                _ => return None,
             }
         }
-        JxlDecoderDestroy(dec);
-
-        if !finished || acc.len() < 4 {
-            return None;
-        }
-        let off = u32::from_be_bytes([acc[0], acc[1], acc[2], acc[3]]) as usize;
-        4usize
-            .checked_add(off)
-            .and_then(|start| acc.get(start..))
-            .map(|b| b.to_vec())
+        None
     }
 }
 
@@ -872,6 +857,15 @@ pub(crate) struct JxlPrepared<'a> {
     h: u32,
     grayscale: bool,
     alpha: bool,
+}
+
+fn jxl_icc_buffer(size: usize, limit: u64) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(size <= crate::svg_pdf::ICC_LIMIT && size as u64 <= limit,
+        "JXL ICC profile exceeds memory limit ({size} bytes)");
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)?;
+    buf.resize(size, 0);
+    Ok(buf)
 }
 
 impl<'a> JxlPrepared<'a> {
@@ -1033,7 +1027,7 @@ impl<'a> JxlPrepared<'a> {
                     ) == JxlDecoderStatus_JXL_DEC_SUCCESS
                         && icc_size > 0
                     {
-                        let mut buf = vec![0u8; icc_size];
+                        let mut buf = jxl_icc_buffer(icc_size, max_alloc())?;
                         if JxlDecoderGetColorAsICCProfile(
                             dec.0,
                             JxlColorProfileTarget_JXL_COLOR_PROFILE_TARGET_DATA,
@@ -1150,8 +1144,6 @@ pub(crate) fn decode_image_profiled(
     // `avif` goes before `extract_exif` and `heif`: a file whose primary brand is `mif1` with
     // compatible `avif` also matches `is_heif`, while `decode_avif` extracts EXIF itself.
     if is_avif(raw) && !is_raw_bytes(raw) {
-        let (w,h) = probe_avif_dims(raw).with_context(|| msg().err_avif_decode.replacen("{}", "AVIF header", 1))?;
-        check_bmff_size(w, h, max_alloc())?;
         return decode_avif(raw, keep_exif);
     }
 
@@ -1166,6 +1158,8 @@ pub(crate) fn decode_image_profiled(
     let plain_tiff = tiff_endian(raw).is_some() && !camera_tiff(raw)
         && path.and_then(Path::extension).is_none_or(|e| {
             e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")
+                || (crate::IMAGE_INPUT_EXTS.iter().any(|name| e.eq_ignore_ascii_case(name))
+                    && standalone_tiff(raw))
         });
     if is_raw_bytes(raw) && !plain_tiff {
         return Ok((develop_camera(raw, profile)?, None, exif));
@@ -1251,6 +1245,18 @@ fn decode_with_limits_fmt(
     raw: &[u8],
     format: Option<image::ImageFormat>,
 ) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
+    std::panic::catch_unwind(|| decode_with_limits_inner(raw, format)).unwrap_or_else(|_| {
+        Err(image::ImageError::Decoding(image::error::DecodingError::new(
+            format.map_or(image::error::ImageFormatHint::Unknown, Into::into),
+            "Image decoder aborted",
+        )))
+    })
+}
+
+fn decode_with_limits_inner(
+    raw: &[u8],
+    format: Option<image::ImageFormat>,
+) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
     let reader = limited_reader(raw, format)?;
     let is_webp = reader.format() == Some(image::ImageFormat::WebP);
     let mut decoder = reader.into_decoder()?;
@@ -1329,21 +1335,40 @@ fn decode_static_webp(
 }
 
 fn decode_jpeg_fast(raw: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    guard_decoder(|| decode_jpeg_fast_inner(raw))
+}
+
+fn decode_jpeg_fast_inner(raw: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
     let (dw, dh) = jpeg_dims(raw)?;
     let worst = (dw as u64).saturating_mul(dh as u64).saturating_mul(4);
     if worst > runtime_limits().max_alloc {
         return None;
     }
 
+    let (marker, body) = crate::jpeg_frame_body(raw)?;
+    let frame = crate::metadata::parse_jpeg_sof_body(marker, body, None)?;
+    if matches!(marker, 0xC3 | 0xC9 | 0xCA) {
+        let img = decode_special_jpeg(raw, marker, body, &frame)?;
+        return Some((img, crate::svg_pdf::jpeg_icc(raw)));
+    }
     let mut decoder = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(raw));
+    if frame.components == 1 {
+        // zune defaults to RGB even when the frame has only one component.
+        decoder.set_options(zune_core::options::DecoderOptions::default()
+            .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma));
+    }
     let data = decoder.decode().ok()?;
     let info = decoder.info()?;
     let px = decoder.output_colorspace()?;
     let (w, h) = (info.width as u32, info.height as u32);
     let icc = match px {
-        zune_core::colorspace::ColorSpace::RGB | zune_core::colorspace::ColorSpace::RGBA => {
-            decoder.icc_profile()
-        }
+        zune_core::colorspace::ColorSpace::Luma
+        | zune_core::colorspace::ColorSpace::RGB
+        | zune_core::colorspace::ColorSpace::RGBA => decoder.icc_profile().filter(|profile| {
+            // Keep the original four-channel profile in the PDF passthrough
+            // stream only. This decoder has already converted CMYK to RGB.
+            frame.components != 4 || profile.get(16..20) == Some(b"RGB ")
+        }),
         _ => None,
     };
     let img = match px {
@@ -1371,11 +1396,269 @@ fn svg_fonts() -> &'static std::sync::Arc<usvg::fontdb::Database> {
     })
 }
 
-fn svg_resolvers() -> usvg::Resolvers<'static> {
+// Neither resvg nor every PDF reader can decode arithmetic or lossless
+// JPEGs. Normalize these once for both rendering paths. A failed conversion
+// must fail the document rather than silently remove an <image> node.
+#[derive(Default)]
+struct SvgImages {
+    failed: std::sync::atomic::AtomicBool,
+    reserved: Mutex<u64>,
+    cmyk: Mutex<CmykSources>,
+    nesting: std::sync::atomic::AtomicUsize,
+}
+
+// The raster renderer needs RGB, whereas vector PDF should embed the
+// original four-channel JPEG. Keep a per-document association by Arc
+// identity (not by pixel values, which can coincide for distinct profiles).
+#[derive(Default)]
+pub(crate) struct CmykSources(std::collections::BTreeMap<usize, CmykSource>);
+
+struct CmykSource {
+    png: std::sync::Arc<Vec<u8>>,
+    jpeg: usvg::ImageKind,
+}
+
+impl CmykSources {
+    pub(crate) fn original<'a>(&'a self, kind: &'a usvg::ImageKind) -> &'a usvg::ImageKind {
+        if let usvg::ImageKind::PNG(png) = kind {
+            if let Some(source) = self.0.get(&(std::sync::Arc::as_ptr(png) as usize)) {
+                if std::sync::Arc::ptr_eq(png, &source.png) {
+                    return &source.jpeg;
+                }
+            }
+        }
+        kind
+    }
+}
+
+impl SvgImages {
+    fn record(&self, image: Option<usvg::ImageKind>) -> Option<usvg::ImageKind> {
+        if image.is_none() {
+            self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        image
+    }
+
+    fn resolve(&self, image: usvg::ImageKind) -> Option<usvg::ImageKind> {
+        use usvg::ImageKind::*;
+        let checked = match image {
+            JPEG(data) => self.record(guard_decoder(|| self.checked_jpeg(&data)))?,
+            other => other,
+        };
+        // usvg calls actual_size *after* our resolver returns. Mirror that
+        // gate so it cannot silently discard a visible image.
+        let (raw, format) = match &checked {
+            JPEG(raw) => (raw, image::ImageFormat::Jpeg),
+            PNG(raw) => (raw, image::ImageFormat::Png),
+            GIF(raw) => (raw, image::ImageFormat::Gif),
+            WEBP(raw) => (raw, image::ImageFormat::WebP),
+            SVG(_) => return Some(checked),
+        };
+        let valid = guard_decoder(|| {
+            let size = imagesize::blob_size(raw).ok()?;
+            let (w, h) = (u32::try_from(size.width).ok()?, u32::try_from(size.height).ok()?);
+            if w == 0 || h == 0 { return None; }
+            if format != image::ImageFormat::Jpeg {
+                let peak = estimate_image_peak(w, h, raw.len())?;
+                let budget = mem_budget();
+                if peak > vector_peak_cap() || !budget.try_acquire(peak) { return None; }
+                let _permit = MemPermit { budget, need: peak };
+                if format == image::ImageFormat::Png {
+                    resvg::tiny_skia::Pixmap::decode_png(raw).ok()?;
+                } else {
+                    decode_with_limits_fmt(raw, Some(format)).ok()?;
+                }
+            }
+            Some(())
+        });
+        self.record(valid.map(|_| checked))
+    }
+
+    fn resolve_bytes(&self, data: std::sync::Arc<Vec<u8>>, opt: &usvg::Options,
+                  res: &usvg::Resolvers) -> Option<usvg::ImageKind> {
+        use usvg::ImageKind;
+        let image = match image::guess_format(&data).ok() {
+            Some(image::ImageFormat::Jpeg) => {
+                // Preserve failed references only for structural inspection.
+                // resolve records the failure before usvg sees the node.
+                return self.resolve(ImageKind::JPEG(data.clone())).or(Some(ImageKind::JPEG(data)));
+            }
+            Some(image::ImageFormat::Png) => ImageKind::PNG(data),
+            Some(image::ImageFormat::Gif) => ImageKind::GIF(data),
+            Some(image::ImageFormat::WebP) => ImageKind::WEBP(data),
+            _ if data.starts_with(&[0x1f, 0x8b]) || looks_like_svg(&data) => {
+                return self.nested_svg(&data, opt, res);
+            }
+            _ => return None,
+        };
+        self.resolve(image)
+    }
+
+    fn nested_svg(&self, data: &[u8], opt: &usvg::Options, res: &usvg::Resolvers) -> Option<usvg::ImageKind> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // usvg resolves subimages synchronously in the current document.
+        // Refuse excessive nesting before even inflating a child SVGZ.
+        if self.nesting.fetch_add(1, Relaxed) >= MAX_SVG_DEPTH {
+            self.nesting.fetch_sub(1, Relaxed);
+            return None;
+        }
+        let tree = with_svg_xml(data, mem_budget(), |xml| {
+            validate_svg_uris(&svg_xml_document(xml)?, true)?;
+            // Retain usvg's prohibition on external references in a subimage.
+            usvg::Tree::from_data_nested(xml.as_bytes(), opt, res).context("Invalid nested SVG")
+        });
+        self.nesting.fetch_sub(1, Relaxed);
+        tree.ok().map(usvg::ImageKind::SVG)
+    }
+
+    fn checked_jpeg(&self, raw: &std::sync::Arc<Vec<u8>>) -> Option<usvg::ImageKind> {
+        use image::ImageEncoder;
+        let (marker, body) = crate::jpeg_frame_body(raw)?;
+        let sof = crate::metadata::parse_jpeg_sof_body(marker, body, None)?;
+        let standard = matches!(marker, 0xC0..=0xC2) && body[0] == 8;
+        let cmyk = standard && sof.components == 4;
+        if !matches!(sof.components, 1 | 3 | 4) {
+            return None;
+        }
+        let peak = if standard && !cmyk {
+            estimate_image_peak(sof.width.next_multiple_of(32), sof.height.next_multiple_of(32), raw.len())?
+        } else {
+            special_jpeg_peak(&sof, raw.len())
+        };
+        // Ordinary JPEG scratch is released between images. Only converted
+        // images accumulate additional encoded buffers in the parsed tree.
+        {
+            let mut used = self.reserved.lock().ok()?;
+            let total = used.checked_add(peak).filter(|&total| total <= vector_peak_cap())?;
+            if !standard || cmyk { *used = total; }
+        }
+        // Parsing can already hold the input permit. Never wait for another
+        // worker here, as it could be holding its own document while parsing.
+        let budget = mem_budget();
+        if !budget.try_acquire(peak) { return None; }
+        let _permit = MemPermit { budget, need: peak };
+        let normalized = crate::metadata::jpeg_for_svg(raw)?;
+        let raw = &normalized;
+        if (standard || matches!(marker, 0xC9 | 0xCA)) && !crate::jpeg_dct::complete_coefficients(raw) {
+            return None;
+        }
+        if standard && !cmyk {
+            // resvg can omit a failed image without failing the page. Check
+            // its actual RGBA decoding path before accepting the document.
+            let opts = zune_core::options::DecoderOptions::default()
+                .set_strict_mode(true)
+                .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGBA);
+            let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+                zune_core::bytestream::ZCursor::new(raw.as_slice()), opts,
+            );
+            let data = decoder.decode().ok()?;
+            if decoder.output_colorspace()? != zune_core::colorspace::ColorSpace::RGBA
+                || data.len() as u64 != u64::from(sof.width) * u64::from(sof.height) * 4
+            {
+                return None;
+            }
+            // Preserve the original compressed stream for vector PDF.
+            return Some(usvg::ImageKind::JPEG(raw.clone()));
+        }
+        let pixels = if cmyk {
+            // zune's four-channel CMYK/YCCK -> RGBA path does not produce
+            // reliable alpha. Use its RGB path and an explicitly opaque PNG.
+            let rgb = decode_jpeg_fast(raw)?.0;
+            if !matches!(rgb, image::DynamicImage::ImageRgb8(_)) { return None; }
+            rgb
+        } else {
+            decode_special_jpeg(raw, marker, body, &sof)?
+        };
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        if !cmyk {
+            if let Some(profile) = crate::svg_pdf::jpeg_icc(raw) {
+                encoder.set_icc_profile(profile).ok()?;
+            }
+        }
+        pixels.write_with_encoder(encoder).ok()?;
+        let png = std::sync::Arc::new(png);
+        if cmyk {
+            self.cmyk.lock().ok()?.0.insert(std::sync::Arc::as_ptr(&png) as usize,
+                CmykSource { png: png.clone(), jpeg: usvg::ImageKind::JPEG(raw.clone()) });
+        }
+        Some(usvg::ImageKind::PNG(png))
+    }
+}
+
+fn special_jpeg_peak(sof: &crate::metadata::JpegSofHeader, raw_len: usize) -> u64 {
+    // Lossless prediction buffers, component planes, packed pixels and PNG.
+    (u64::from(sof.width) * u64::from(sof.height) * 32).saturating_add(raw_len as u64)
+}
+
+fn decode_special_jpeg(raw: &[u8], marker: u8, body: &[u8], sof: &crate::metadata::JpegSofHeader) -> Option<image::DynamicImage> {
+    if body.first() != Some(&8) || !matches!(sof.components, 1 | 3)
+        || special_jpeg_peak(sof, raw.len()) > max_alloc() {
+        return None;
+    }
+    if matches!(marker, 0xC9 | 0xCA) && crate::metadata::is_complete_jpeg_stream(raw, false) {
+        return Some(crate::jpeg_dct::decode_scaled_jpeg(raw, 8, 8)?.0);
+    }
+    if marker != 0xC3 { return None; }
+    // Lossless decoding returns component samples. Only accept explicit RGB
+    // or monochrome, without subsampling or a point transform.
+    let mut components = body[6..].as_chunks::<3>().0.iter();
+    if (sof.components == 3 && !components.clone().map(|c| c[0]).eq(*b"RGB"))
+        || components.any(|c| c[1] != 0x11) { return None; }
+    if !crate::metadata::is_single_lossless_scan(raw) { return None; }
+    let (w, h) = (sof.width, sof.height);
+    let bytes = std::panic::catch_unwind(|| {
+        let mut decoder = jpeg_decoder::Decoder::new(raw);
+        decoder.set_max_decoding_buffer_size(w as usize * h as usize * sof.components);
+        decoder.decode().ok()
+    }).ok()??;
+    if sof.components == 1 {
+        image::GrayImage::from_raw(w, h, bytes).map(image::DynamicImage::ImageLuma8)
+    } else {
+        image::RgbImage::from_raw(w, h, bytes).map(image::DynamicImage::ImageRgb8)
+    }
+}
+
+// Also reject growth after metadata() without allocating an extra buffer.
+fn read_svg_resource(mut file: impl Read, len: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let len = usize::try_from(len).ok()?;
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    file.read_exact(&mut buf).ok()?;
+    (file.read(&mut [0]).ok()? == 0).then_some(buf)
+}
+
+mod svg_file;
+
+fn svg_resolvers(images: &SvgImages) -> usvg::Resolvers<'_> {
     static RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
     usvg::Resolvers {
         font: RESOLVER.get_or_init(|| usvg::FontdbResolver::new(|| svg_fonts().clone())),
-        ..Default::default()
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |_, data, opt, res| {
+                images.record(images.resolve_bytes(data, opt, res))
+            }),
+            resolve_string: Box::new(move |href, opt, res| {
+                // One path for every extension. No fallback to unbounded fs::read.
+                let load = || {
+                    let file = svg_file::open(opt.resources_dir.as_deref()?, href)?;
+                    let meta = file.metadata().ok()?;
+                    let len = meta.len();
+                    let budget = mem_budget();
+                    if !meta.is_file() || len > max_alloc().min(crate::MAX_INPUT_SIZE)
+                        || !budget.try_acquire(len) { return None; }
+                    let _permit = MemPermit { budget, need: len };
+                    let buf = read_svg_resource(file, len)?;
+                    let image = images.resolve_bytes(std::sync::Arc::new(buf), opt, res)?;
+                    // The parsed tree can retain many different external files.
+                    let mut used = images.reserved.lock().ok()?;
+                    *used = used.checked_add(len).filter(|&n| n <= vector_peak_cap())?;
+                    Some(image)
+                };
+                images.record(load())
+            }),
+        },
     }
 }
 
@@ -1549,6 +1832,8 @@ pub(crate) fn max_raster_image_peak(tree: &usvg::Tree) -> Option<u64> {
 }
 
 pub(crate) struct ParsedSvg {
+    pub images_valid: bool,
+    pub cmyk: CmykSources,
     pub tree: usvg::Tree,
     pub width: u32,
     pub height: u32,
@@ -1639,30 +1924,70 @@ fn svg_xml_max_depth(raw: &[u8]) -> Option<usize> {
 
 const MAX_SVG_DECOMPRESSED: u64 = 256 * 1024 * 1024;
 
-pub(crate) fn parse_svg(raw: &[u8], path: Option<&Path>) -> anyhow::Result<ParsedSvg> {
-    let mut gz_buf = Vec::new();
-    let svg_bytes: &[u8] = if raw.starts_with(&[0x1f, 0x8b]) {
-        GzDecoder::new(raw)
-            .take(MAX_SVG_DECOMPRESSED + 1)
-            .read_to_end(&mut gz_buf)
-            .map_err(|_| anyhow::anyhow!("SVG decompression failed"))?;
-        if gz_buf.len() as u64 > MAX_SVG_DECOMPRESSED {
-            anyhow::bail!(
-                "SVG expands past the {} MB limit — refusing to decompress",
-                MAX_SVG_DECOMPRESSED / (1024 * 1024)
-            );
+// Parsing already holds the input. Do not wait on another worker with a
+// partly decompressed document. Charge both buffers during a reallocation.
+fn with_svg_xml<T>(
+    raw: &[u8], budget: &MemBudget, parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    let mut permit = MemPermit { budget, need: 0 };
+    let mut buf = Vec::new();
+    let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
+        let mut decoder = GzDecoder::new(raw);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = decoder.read(&mut chunk).context("SVG decompression failed")?;
+            if n == 0 { break; }
+            let next = buf.len() + n;
+            anyhow::ensure!(next as u64 <= MAX_SVG_DECOMPRESSED, "SVG decompression limit exceeded");
+            if next > buf.capacity() {
+                let cap = next.next_power_of_two();
+                let peak = permit.need + cap as u64;
+                anyhow::ensure!(permit.try_grow_to_with_evict(peak, || false),
+                    "SVG decompression exceeds available memory limit");
+                buf.try_reserve_exact(cap - buf.len()).context("SVG decompression allocation failed")?;
+                permit.shrink_to(buf.capacity() as u64);
+            }
+            buf.extend_from_slice(&chunk[..n]);
         }
-        &gz_buf
+        buf.as_slice()
     } else {
         raw
     };
-    if let Some(depth) = svg_xml_max_depth(svg_bytes) {
-        if depth > MAX_SVG_DEPTH {
-            anyhow::bail!("SVG nesting too deep (limit {})", MAX_SVG_DEPTH);
+    let depth = svg_xml_max_depth(bytes).context("Malformed SVG markup")?;
+    anyhow::ensure!(depth <= MAX_SVG_DEPTH, "SVG nesting too deep (limit {})", MAX_SVG_DEPTH);
+    parse(std::str::from_utf8(bytes).context("Invalid SVG encoding")?)
+}
+
+fn svg_xml_document(xml: &str) -> anyhow::Result<usvg::roxmltree::Document<'_>> {
+    use usvg::roxmltree::{Document, ParsingOptions};
+    Document::parse_with_options(xml, ParsingOptions { allow_dtd: true, ..Default::default() })
+        .context("Invalid SVG XML")
+}
+
+// usvg decodes data URIs before invoking the callback. Validate the encoding
+// without allocating a second copy. Nested SVGs cannot load external images.
+fn validate_svg_uris(doc: &usvg::roxmltree::Document<'_>, nested: bool) -> anyhow::Result<()> {
+    for node in doc.descendants().filter(|n| matches!(n.tag_name().name(), "image" | "feImage")) {
+        for attr in node.attributes().filter(|a| a.name() == "href") {
+            let href = attr.value().trim();
+            if let Ok(url) = data_url::DataUrl::process(href) {
+                anyhow::ensure!(url.decode(|_| Ok::<_, ()>(())).is_ok(), "Invalid SVG image data URI");
+            } else {
+                anyhow::ensure!(!nested || href.starts_with('#'), "External image in nested SVG");
+            }
         }
     }
-    let tree = usvg::Tree::from_data(svg_bytes, &svg_options(path), &svg_resolvers())
-        .map_err(|_| anyhow::anyhow!("SVG parse failed"))?;
+    Ok(())
+}
+
+fn parse_svg_structure(raw: &[u8], path: Option<&Path>) -> anyhow::Result<ParsedSvg> {
+    let images = SvgImages::default();
+    let tree = with_svg_xml(raw, mem_budget(), |xml| {
+        let doc = svg_xml_document(xml)?;
+        validate_svg_uris(&doc, false)?;
+        usvg::Tree::from_xmltree(&doc, &svg_options(path), &svg_resolvers(&images))
+            .map_err(|_| anyhow::anyhow!("SVG parse failed"))
+    })?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         anyhow::bail!("SVG has invalid size");
@@ -1673,14 +1998,47 @@ pub(crate) fn parse_svg(raw: &[u8], path: Option<&Path>) -> anyhow::Result<Parse
         }
     }
     Ok(ParsedSvg {
+        images_valid: !images.failed.load(std::sync::atomic::Ordering::Relaxed),
+        cmyk: images.cmyk.into_inner().map_err(|_| anyhow::anyhow!("SVG image mapping failed"))?,
         tree,
         width: size.width().ceil() as u32,
         height: size.height().ceil() as u32,
     })
 }
 
+/// Tests inspect the intermediate syntax tree even for rejected documents.
+#[cfg(test)]
+pub(crate) fn parse_svg(raw: &[u8], path: Option<&Path>) -> anyhow::Result<ParsedSvg> {
+    parse_svg_structure(raw, path)
+}
+
+/// A structural parse alone is insufficient for raster or vector export.
+/// Apply the same image validation to probing, single files, batches and animations.
+pub(crate) fn parse_svg_for_render(raw: &[u8], path: Option<&Path>) -> anyhow::Result<ParsedSvg> {
+    let svg = parse_svg_structure(raw, path)?;
+    anyhow::ensure!(svg.images_valid, "Missing, invalid, unsupported or oversized SVG image resource");
+    Ok(svg)
+}
+
+// Only for scheduling workers. On a fixed viewport we need no image
+// decoding or external I/O. The actual conversion still validates the tree.
+pub(crate) fn scheduling_svg_dims(raw: &[u8]) -> Option<(u32, u32)> {
+    fn side(value: &str) -> Option<u32> {
+        let value = value.trim();
+        let n = value.strip_suffix("px").unwrap_or(value).parse::<f32>().ok()?;
+        (n.is_finite() && n > 0.0).then_some(n.ceil() as u32)
+    }
+    let fixed = || {
+        if svg_xml_max_depth(raw)? > MAX_SVG_DEPTH { return None; }
+        let doc = svg_xml_document(std::str::from_utf8(raw).ok()?).ok()?;
+        let root = doc.root_element();
+        Some((side(root.attribute("width")?)?, side(root.attribute("height")?)?))
+    };
+    guard_decoder(fixed).or_else(|| probe_dims(raw))
+}
+
 pub(crate) fn probe_svg_dims(raw: &[u8]) -> Option<(u32, u32)> {
-    parse_svg(raw, None).ok().map(|s| (s.width, s.height))
+    parse_svg_for_render(raw, None).ok().map(|s| (s.width, s.height))
 }
 
 pub fn decode_svg(
@@ -1732,7 +2090,7 @@ pub(crate) fn unpremultiply_rgba(buf: &mut [u8]) {
         } else {
             for p in px.iter_mut().take(3) {
                 let v = *p as u32;
-                *p = ((v * 255 + a / 2) / a) as u8;
+                *p = ((v * 255 + a / 2) / a).min(255) as u8;
             }
         }
     }
@@ -1822,9 +2180,13 @@ fn pack_heif_rows(data: &[u8], stride: usize, row_size: usize, height: usize) ->
     Ok(packed)
 }
 
+fn bmff_sides_allowed(w: u32, h: u32) -> bool {
+    (1..=32768).contains(&w) && (1..=32768).contains(&h)
+}
+
 fn check_bmff_size(width: u32, height: u32, limit: u64) -> Result<()> {
     let need = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
-    anyhow::ensure!((1..=32768).contains(&width) && (1..=32768).contains(&height),
+    anyhow::ensure!(bmff_sides_allowed(width, height),
         "AVIF/HEIF · {width}×{height} · 1…32768 px");
     if need > limit { return Err(crate::mem_too_large_err(need, limit)); }
     Ok(())
@@ -1877,22 +2239,13 @@ fn decode_heif_manual(buf: &[u8], _path: Option<&Path>) -> Result<image::Dynamic
 
 // ── AVIF helpers (libavif-sys) ────────────────────────────────
 
-struct AvifDecoderGuard(*mut avifDecoder);
+// libavif borrows the input until the decoder is destroyed.
+struct AvifDecoderGuard<'a>(*mut avifDecoder, std::marker::PhantomData<&'a [u8]>);
 
-impl Drop for AvifDecoderGuard {
+impl Drop for AvifDecoderGuard<'_> {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { avifDecoderDestroy(self.0) };
-        }
-    }
-}
-
-struct AvifImageGuard(*mut avifImage);
-
-impl Drop for AvifImageGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { avifImageDestroy(self.0) };
         }
     }
 }
@@ -1903,25 +2256,24 @@ pub(crate) fn is_avif(buf: &[u8]) -> bool {
     has_brand(buf, &[*b"avif", *b"avis", *b"av01"], 12)
 }
 
-pub(crate) fn probe_avif_dims(buf: &[u8]) -> Option<(u32, u32)> {
+fn parse_avif(buf: &[u8]) -> Option<AvifDecoderGuard<'_>> {
     unsafe {
-        let decoder = avifDecoderCreate();
-        if decoder.is_null() {
+        let ptr = avifDecoderCreate();
+        if ptr.is_null() { return None; }
+        let decoder = AvifDecoderGuard(ptr, std::marker::PhantomData);
+        if avifDecoderSetIOMemory(ptr, buf.as_ptr(), buf.len()) != avifResult_AVIF_RESULT_OK
+            || avifDecoderParse(ptr) != avifResult_AVIF_RESULT_OK
+            || (*ptr).image.is_null() {
             return None;
         }
-        let decoder = AvifDecoderGuard(decoder);
-        let res = avifDecoderSetIOMemory(decoder.0, buf.as_ptr(), buf.len());
-        if res != avifResult_AVIF_RESULT_OK {
-            return None;
-        }
-        let res = avifDecoderParse(decoder.0);
-        if res != avifResult_AVIF_RESULT_OK {
-            return None;
-        }
+        Some(decoder)
+    }
+}
+
+pub(crate) fn probe_avif_dims(buf: &[u8]) -> Option<(u32, u32)> {
+    let decoder = parse_avif(buf)?;
+    unsafe {
         let image = (*decoder.0).image;
-        if image.is_null() {
-            return None;
-        }
         let (w, h) = ((*image).width, (*image).height);
         if w == 0 || h == 0 {
             return None;
@@ -2050,31 +2402,27 @@ pub(crate) fn decode_avif(
     keep_exif: bool,
 ) -> Result<(image::DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>)> {
     unsafe {
-        let decoder = avifDecoderCreate();
-        if decoder.is_null() {
-            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", "avifDecoderCreate returned NULL", 1));
+        let decoder = parse_avif(buf)
+            .with_context(|| msg().err_avif_decode.replacen("{}", "AVIF header", 1))?;
+        let header = (*decoder.0).image;
+        check_bmff_size((*header).width, (*header).height, max_alloc())?;
+        // NextImage retains ownership in the decoder. Re-read the pointer
+        // after decoding and never separately destroy the borrowed image.
+        let res = avifDecoderNextImage(decoder.0);
+        let image = (*decoder.0).image;
+        if res != avifResult_AVIF_RESULT_OK || image.is_null() {
+            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", &format!("avifDecoderNextImage: {res}"), 1));
         }
-        let decoder = AvifDecoderGuard(decoder);
+        check_bmff_size((*image).width, (*image).height, max_alloc())?;
 
-        let image = avifImageCreateEmpty();
-        if image.is_null() {
-            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", "avifImageCreateEmpty returned NULL", 1));
-        }
-        let image = AvifImageGuard(image);
-
-        let res = avifDecoderReadMemory(decoder.0, image.0, buf.as_ptr(), buf.len());
-        if res != avifResult_AVIF_RESULT_OK {
-            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", &format!("avifDecoderReadMemory: {}", res), 1));
-        }
-
-        let icc = if (*image.0).icc.size > 0 && !(*image.0).icc.data.is_null() {
-            Some(std::slice::from_raw_parts((*image.0).icc.data, (*image.0).icc.size).to_vec())
+        let icc = if (*image).icc.size > 0 && !(*image).icc.data.is_null() {
+            Some(std::slice::from_raw_parts((*image).icc.data, (*image).icc.size).to_vec())
         } else {
             None
         };
 
-        let exif_slice = if (*image.0).exif.size > 0 && !(*image.0).exif.data.is_null() {
-            Some(std::slice::from_raw_parts((*image.0).exif.data, (*image.0).exif.size))
+        let exif_slice = if (*image).exif.size > 0 && !(*image).exif.data.is_null() {
+            Some(std::slice::from_raw_parts((*image).exif.data, (*image).exif.size))
         } else {
             None
         };
@@ -2084,12 +2432,9 @@ pub(crate) fn decode_avif(
             None
         };
 
-        let w = (*image.0).width;
-        let h = (*image.0).height;
-        if w == 0 || h == 0 {
-            anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", "zero image dimensions", 1));
-        }
-        let has_alpha = !(*image.0).alphaPlane.is_null();
+        let w = (*image).width;
+        let h = (*image).height;
+        let has_alpha = !(*image).alphaPlane.is_null();
         let channels: u32 = if has_alpha { 4 } else { 3 };
         let row_bytes = w
             .checked_mul(channels)
@@ -2103,7 +2448,7 @@ pub(crate) fn decode_avif(
         }
 
         let mut rgb = std::mem::zeroed::<avifRGBImage>();
-        avifRGBImageSetDefaults(&mut rgb, image.0);
+        avifRGBImageSetDefaults(&mut rgb, image);
         rgb.depth = 8;
         rgb.format = if has_alpha {
             avifRGBFormat_AVIF_RGB_FORMAT_RGBA
@@ -2115,7 +2460,7 @@ pub(crate) fn decode_avif(
         let mut pixels = vec![0u8; size];
         rgb.pixels = pixels.as_mut_ptr();
 
-        let res = avifImageYUVToRGB(image.0, &mut rgb);
+        let res = avifImageYUVToRGB(image, &mut rgb);
         if res != avifResult_AVIF_RESULT_OK {
             anyhow::bail!("{}", msg().err_avif_decode.replacen("{}", &format!("avifImageYUVToRGB: {}", res), 1));
         }
@@ -2131,9 +2476,9 @@ pub(crate) fn decode_avif(
         };
         let img = apply_avif_orientation(
             img,
-            (*image.0).transformFlags,
-            (*image.0).irot.angle,
-            (*image.0).imir.axis,
+            (*image).transformFlags,
+            (*image).irot.angle,
+            (*image).imir.axis,
             exif_slice,
         );
         Ok((img, icc, exif))
@@ -2258,15 +2603,7 @@ fn tiff_max_ifd_dims(raw: &[u8]) -> Option<(u32, u32)> {
             if tag != 0x0100 && tag != 0x0101 {
                 continue;
             }
-            let Some(typ) = read16(raw, e + 2, little) else {
-                continue;
-            };
-            let val = match typ {
-                3 => read16(raw, e + 8, little).map(u32::from),
-                4 => read32(raw, e + 8, little),
-                _ => None,
-            };
-            if let Some(v) = val {
+            if let Some(v) = tiff_scalar(&raw[e..e+12], little) {
                 if tag == 0x0100 {
                     w = Some(v);
                 } else {
@@ -2332,6 +2669,27 @@ pub(crate) fn is_raw_bytes(raw: &[u8]) -> bool {
     false
 }
 
+// Only trust a renamed TIFF as an ordinary image when IFD0 is the sole
+// image. A reduced-resolution preview is not a successful RAW development.
+fn standalone_tiff(raw: &[u8]) -> bool {
+    let Some(le) = tiff_endian(raw) else { return false };
+    let Some(offset) = read32(raw, 4, le) else { return false };
+    let Some(ifd) = raw.get(offset as usize..) else { return false };
+    let Some(count) = read16(ifd, 0, le) else { return false };
+    let end = 2 + usize::from(count) * 12;
+    if count == 0 || read32(ifd, end, le) != Some(0) { return false; }
+    for tag in ifd[2..end].as_chunks::<12>().0 {
+        match read16(tag, 0, le) {
+            Some(0x014a) => return false, // SubIFDs
+            Some(0x00fe) if !tiff_scalar(tag, le).is_some_and(|n| n & 1 == 0) => return false,
+            Some(0x00ff) if matches!(tiff_scalar(tag, le), None | Some(2)) => return false,
+            Some(0x0106) if matches!(tiff_scalar(tag, le), None | Some(32803 | 34892)) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn camera_tiff(raw: &[u8]) -> bool {
     raw.get(8..10) == Some(b"CR")
         || matches!(raw.get(8..12), Some(b"IIII" | b"MMMM"))
@@ -2355,7 +2713,12 @@ extern "C" fn sm_raw_parallel(
     tile: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize, usize),
 ) -> i32 {
     use rayon::prelude::*;
-    if step == 0 || nx == 0 || ny == 0 { return 0; }
+    // Only the two layouts defined by sm_parallel_tiles are safe. Its
+    // C++ adapter narrows coordinates to int. Return 0 for serial fallback.
+    if ctx.is_null() || bytes == 0 || bytes > isize::MAX as usize
+        || !(step == 2 || (step == 1 && ny == 1))
+        || !(1..=i32::MAX as usize).contains(&nx) || !(1..=i32::MAX as usize).contains(&ny)
+        || nx.checked_mul(ny).is_none() { return 0; }
     let budget = mem_budget();
     let active = ACTIVE_LIBRAW.load(std::sync::atomic::Ordering::Relaxed);
     let lanes = raw_workers(rayon::current_num_threads(), active)
@@ -2414,7 +2777,7 @@ extern "C" {
 extern "C" fn allocate_raw(dest: *mut std::ffi::c_void, count: usize) -> *mut u16 {
     // The synchronous C++ call borrows this vector exclusively, once.
     let data = unsafe { &mut *dest.cast::<RawPixels>() };
-    if count > 125_000_000 * 3 || data.try_reserve_exact(count).is_err() {
+    if count > 125_000_000 * 3 || count as u64 > max_alloc() / 2 || data.try_reserve_exact(count).is_err() {
         return std::ptr::null_mut();
     }
     data.resize(count, 0);
@@ -2471,9 +2834,16 @@ fn develop_camera(raw: &[u8], profile: bool) -> Result<image::DynamicImage> {
 }
 
 fn decode_raw_bytes(raw: &[u8]) -> Result<image::DynamicImage> {
+    // A TIFF preview probe may have succeeded even when LibRaw cannot
+    // develop the sensor image. Check the fallback decoder's own header.
+    let expected = probe_rawler(raw).context("RAW dimensions unavailable or exceed memory limit")?;
     let source = rawler::rawsource::RawSource::new_from_slice(raw);
     let rawimage = rawler::decode(&source, &rawler::decoders::RawDecodeParams::default())
         .context(msg().err_raw_decode)?;
+    anyhow::ensure!(
+        rawler_dims(rawimage.width, rawimage.height, rawimage.cpp, max_alloc()) == Some(expected),
+        "RAW size differs from header or exceeds memory limit"
+    );
     develop_raw(rawimage)
 }
 
@@ -2481,12 +2851,30 @@ fn develop_raw(rawimage: rawler::RawImage) -> Result<image::DynamicImage> {
     let intermediate = rawler::imgop::develop::RawDevelop::default()
         .develop_intermediate(&rawimage)
         .context(msg().err_raw_decode)?;
+    let dims = intermediate.dim();
+    rawler_dims(dims.w, dims.h, 4, max_alloc()).context("Developed RAW exceeds memory limit")?;
     intermediate.to_dynamic_image().context(msg().err_raw_build)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit4_icc_checks_both_limits_before_allocating() {
+        let cap = crate::svg_pdf::ICC_LIMIT;
+        assert_eq!(jxl_icc_buffer(cap, cap as u64).unwrap().len(), cap);
+        assert!(jxl_icc_buffer(cap + 1, u64::MAX).is_err());
+        assert!(jxl_icc_buffer(256, 255).is_err());
+        assert!(jxl_icc_buffer(usize::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn audit4_unpremultiply_saturates_channels_above_alpha() {
+        let mut px = [129, 64, 0, 128, 1, 2, 3, 0];
+        unpremultiply_rgba(&mut px);
+        assert_eq!(px, [255, 128, 0, 128, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn memory_pressure_after_admission_recovers_without_a_permit_notification() {
@@ -2858,6 +3246,145 @@ mod tests {
     }
 
     #[test]
+    fn guardtest_codec_unwind_is_local_to_one_attempt() {
+        let failure: Option<u32> = guard_decoder(|| panic!("simulated decoder unwind"));
+        assert!(failure.is_none());
+        assert_eq!(guard_decoder(|| Some(17)), Some(17));
+    }
+
+    #[test]
+    fn audit3_tiff_flags_follow_type_count_and_byte_order() {
+        for le in [true, false] {
+            let short = |x: u16| if le { x.to_le_bytes() } else { x.to_be_bytes() };
+            let long = |x: u32| if le { x.to_le_bytes() } else { x.to_be_bytes() };
+            for kind in [3, 4] {
+                for (id, valid, rejected) in [(0xfe, 0, 1), (0xff, 1, 2), (0x106, 2, 32803), (0x106, 2, 34892)] {
+                    let mut data = if le { *b"II*\0" } else { *b"MM\0*" }.to_vec();
+                    data.extend(long(8));
+                    data.extend(short(1));
+                    data.extend(short(id));
+                    data.extend(short(kind));
+                    data.extend(long(1));
+                    data.resize(26, 0);
+                    for (value, allowed) in [(rejected, false), (valid, true)] {
+                        if kind == 3 {
+                            data[18..20].copy_from_slice(&short(value));
+                        } else {
+                            data[18..22].copy_from_slice(&long(u32::from(value)));
+                        }
+                        assert_eq!(standalone_tiff(&data), allowed, "le={le}, {kind}, {id}, {value}");
+                    }
+                    for count in [0, 2, u32::MAX] {
+                        data[14..18].copy_from_slice(&long(count));
+                        assert!(!standalone_tiff(&data));
+                    }
+                    data[14..18].copy_from_slice(&long(1));
+                    data[12..14].copy_from_slice(&short(5));
+                    assert!(!standalone_tiff(&data));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit3_image_errors_invalidate_svg_before_export() {
+        for href in ["data:image/jpeg;base64,!!", "data:image/jpeg;base64,/9j/",
+                     "data:image/png;base64", // Missing comma must not silently drop the image.
+                     "data:image/png;base64,iVBORw0KGgo=", "data:image/unknown,abc",
+                     "data:image/gif;base64,R0lGODlhAQAB", "data:image/webp;base64,UklGRgAAAABXRUJQ"] {
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="17.5px" height="9">
+                <image width="16" height="8" href="{href}"/></svg>"#);
+            assert_eq!(scheduling_svg_dims(svg.as_bytes()), Some((18, 9)));
+            assert!(parse_svg_for_render(svg.as_bytes(), None).is_err(), "{href}");
+            assert!(probe_dims(svg.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn audit3_resource_length_change_is_refused() {
+        let data = &b"1234"[..];
+        assert_eq!(read_svg_resource(data, 4).unwrap(), data);
+        assert!(read_svg_resource(data, 3).is_none());
+        assert!(read_svg_resource(data, 5).is_none());
+        assert!(read_svg_resource(data, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn audit4_memory_svg_cannot_read_from_working_directory() {
+        // This resource exists and decodes. Only the caller-provided base
+        // may grant access to it.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+            <image width="16" height="8" href="./tests/fixtures/cmyk-bars.jpg"/></svg>"#;
+        assert!(parse_svg_for_render(svg, Some(Path::new("page.svg"))).is_ok());
+        assert!(parse_svg_for_render(svg, None).is_err());
+    }
+
+    #[test]
+    fn file3_svg_links_are_bounded_and_detected_by_content() {
+        use std::io::{Cursor, Write};
+        let dir = std::env::temp_dir();
+        let svg_path = dir.join("page.svg");
+        let parse = |href: &str| {
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+                <image width="16" height="8" href="{href}"/></svg>"#);
+            parse_svg_for_render(svg.as_bytes(), Some(&svg_path))
+        };
+        let (guard, mut file) = crate::create_exclusive_temp_near(&svg_path).unwrap();
+        let name = guard.path().file_name().unwrap().to_str().unwrap().to_owned();
+        let mut samples = Vec::new();
+        for fmt in [image::ImageFormat::Jpeg, image::ImageFormat::Png,
+                    image::ImageFormat::Gif, image::ImageFormat::WebP] {
+            let pixels = image::RgbImage::from_pixel(16, 8, image::Rgb([22, 198, 45]));
+            let mut buf = Cursor::new(Vec::new());
+            pixels.write_to(&mut buf, fmt).unwrap();
+            samples.push(buf.into_inner());
+        }
+        let nested = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+            <rect width="16" height="8" fill="rgb(22,198,45)"/></svg>"#;
+        samples.push(nested.to_vec());
+        samples.push(gzip_bytes(nested));
+        for raw in samples {
+            use std::io::Seek;
+            file.rewind().unwrap();
+            file.set_len(0).unwrap();
+            file.write_all(&raw).unwrap();
+            file.flush().unwrap();
+            let parsed = parse(&name).unwrap();
+            let pixels = decode_svg(&parsed.tree, 16, 8).unwrap().to_rgba8();
+            let [r, g, b, a] = pixels.get_pixel(8, 4).0;
+            assert!(r < 40 && g > 180 && b < 65 && a == 255);
+        }
+        file.set_len(2).unwrap();
+        assert!(parse(&name).is_err());
+        drop(file);
+        drop(guard);
+        assert!(parse(&name).is_err());
+    }
+
+    #[test]
+    fn audit3_rejects_unsupported_tile_layouts_and_sizes() {
+        extern "C" fn unused(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void, _: usize, _: usize) {}
+        let mut cell = 0u8;
+        let ctx = std::ptr::addr_of_mut!(cell).cast();
+        for (bytes, nx, ny, step) in [(0, 8, 8, 2), (1024, 8, 2, 1), (1024, 8, 8, 3),
+                                       (usize::MAX, 8, 8, 2), (8, usize::MAX, 2, 2)] {
+            assert_eq!(sm_raw_parallel(ctx, bytes, nx, ny, step, unused), 0);
+        }
+    }
+
+    #[test]
+    fn audit3_track_probe_respects_bmff_side_limit() {
+        let mut raw = vec![0u8; 92];
+        raw[..4].copy_from_slice(&92u32.to_be_bytes());
+        raw[4..8].copy_from_slice(b"tkhd");
+        raw[88..].copy_from_slice(&(77u32 << 16).to_be_bytes());
+        for w in [32768u32, 32769, 65535] {
+            raw[84..88].copy_from_slice(&(w << 16).to_be_bytes());
+            assert_eq!(bmff_tkhd_dims(&raw), (w == 32768).then_some((w, 77)));
+        }
+    }
+
+    #[test]
     fn bmff_large_boxes_stay_inside_the_parent() {
         let mut raw = ftyp_header(b"crx ");
         raw[..4].copy_from_slice(&16u32.to_be_bytes());
@@ -3049,6 +3576,120 @@ mod tests {
             "at least one thread must take the release-and-reacquire path"
         );
         assert_eq!(budget.used(), 0, "all permits must be released after threads exit");
+    }
+
+    // Four RGB bars generated with TurboJPEG (8-bit, no subsampling).
+    fn check_embedded_bars(bytes: &[u8], marker: u8) {
+        let (sof, body) = crate::jpeg_frame_body(bytes).unwrap();
+        assert_eq!(sof, marker);
+        assert!(crate::metadata::is_complete_jpeg_stream(bytes, false));
+        let frame = crate::metadata::parse_jpeg_sof_body(sof, body, None).unwrap();
+        if marker == 0xC3 {
+            assert!(crate::metadata::is_single_lossless_scan(bytes));
+            assert!(decode_special_jpeg(bytes, marker, body, &frame).is_some(), "lossless decode");
+        } else {
+            assert!(crate::jpeg_dct::decode_scaled_jpeg(bytes, 8, 8).is_some(), "arithmetic decode");
+        }
+        let images = SvgImages::default();
+        let usvg::ImageKind::PNG(png) = images.resolve(usvg::ImageKind::JPEG(
+            std::sync::Arc::new(bytes.to_vec()))).expect("normalize JPEG for SVG") else {
+            panic!("unexpected DCT passthrough")
+        };
+        let img = image::load_from_memory(&png).unwrap().into_rgb8();
+        for (channel, x) in [20, 60, 100].into_iter().enumerate() {
+            let rgb = img.get_pixel(x, 40);
+            assert!(rgb[channel] >= 245 && rgb[(channel + 1) % 3] <= 10 && rgb[(channel + 2) % 3] <= 10);
+        }
+    }
+
+    #[test]
+    fn revision_renamed_tiff_keeps_pixels_but_never_accepts_a_camera_preview() {
+        let rgb = image::RgbImage::from_pixel(15, 11, image::Rgb([17, 133, 45]));
+        let input = crate::metadata::encode_tiff::<tiff::encoder::colortype::RGB8>(
+            15, 11, rgb.as_raw(), None, None,
+        ).unwrap();
+        for name in ["image.JPG", "image.png", "image.tiff"] {
+            let (img, _, _) = decode_image(&input, Some(Path::new(name)), None, None, false).unwrap();
+            assert_eq!(img.into_rgb8(), rgb);
+        }
+        for name in ["sensor.CR2", "sensor.nef", "sensor.iiq", "sensor.dng"] {
+            assert!(decode_image(&input, Some(Path::new(name)), None, None, false).is_err());
+        }
+        let mut multi = input.clone();
+        let le = tiff_endian(&multi).unwrap();
+        let off = read32(&multi, 4, le).unwrap() as usize;
+        let next = off + 2 + 12 * read16(&multi, off, le).unwrap() as usize;
+        multi[next..next + 4].fill(1);
+        assert!(!standalone_tiff(&multi));
+    }
+
+    #[test]
+    fn revision_rawler_geometry_is_checked_before_conversion() {
+        assert_eq!(rawler_dims(80, 55, 1, 105600), Some((80, 55)));
+        assert_eq!(rawler_dims(80, 55, 1, 105599), None);
+        for (w, h, cpp) in [(0, 32, 3), (32769, 4, 1), (16000, 8000, 1),
+                             (4, usize::MAX, 1), (1, 1, 0), (1, 1, 5)] {
+            assert!(rawler_dims(w, h, cpp, u64::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn revision_svgz_charges_live_bytes_and_releases_on_failure() {
+        use std::io::Write;
+        use flate2::write::GzEncoder;
+        let content = format!("<svg><!--{}--></svg>", "x".repeat(90_000));
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(content.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        let budget = MemBudget::new_for_test(240 * 1024);
+        with_svg_xml(&gz, &budget, |text| {
+            assert_eq!(text, content);
+            assert!(budget.used() >= text.len() as u64);
+            // A second extraction must not wait while the first holds a permit.
+            assert!(with_svg_xml(&gz, &budget, |_| Ok(())).is_err());
+            Ok(())
+        }).unwrap();
+        assert_eq!(budget.used(), 0);
+        assert!(with_svg_xml(&gz[..gz.len() - 4], &budget, |_| Ok(())).is_err());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn revision_unbalanced_or_too_deep_xml_never_reaches_parser() {
+        for xml in ["<svg><g></svg>".to_string(),
+                    format!("<svg>{}{}</svg>", "<g>".repeat(MAX_SVG_DEPTH), "</g>".repeat(MAX_SVG_DEPTH))] {
+            let result = with_svg_xml::<()>(xml.as_bytes(), mem_budget(), |_| panic!("must refuse"));
+            assert!(result.is_err());
+        }
+        let xml = b"<svg><!--</g>--><g data-v='>'/><![CDATA[</g>]]></svg>";
+        assert_eq!(svg_xml_max_depth(xml), Some(2));
+    }
+
+    #[test]
+    fn review_lossless_jpeg_in_svg() {
+        check_embedded_bars(include_bytes!("../tests/fixtures/lossless-rgb-bars.jpg"), 0xC3);
+    }
+
+    #[test]
+    fn review_arithmetic_jpeg_in_svg() {
+        check_embedded_bars(include_bytes!("../tests/fixtures/arithmetic-rgb-bars.jpg"), 0xC9);
+    }
+
+    #[test]
+    fn review_special_jpeg_limits_and_truncation() {
+        for original in [include_bytes!("../tests/fixtures/arithmetic-rgb-bars.jpg").as_slice(),
+                         include_bytes!("../tests/fixtures/lossless-rgb-bars.jpg").as_slice()] {
+            let (marker, body) = crate::jpeg_frame_body(original).unwrap();
+            let offset = body.as_ptr() as usize - original.as_ptr() as usize;
+            let mut oversized = original.to_vec();
+            oversized[offset + 1..offset + 5].fill(255);
+            for invalid in [oversized, original[..original.len() - 2].to_vec()] {
+                assert_eq!(crate::jpeg_frame_body(&invalid).unwrap().0, marker);
+                let resolver = SvgImages::default();
+                assert!(resolver.resolve(usvg::ImageKind::JPEG(std::sync::Arc::new(invalid))).is_none());
+                assert!(resolver.failed.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
     }
 
     #[test]

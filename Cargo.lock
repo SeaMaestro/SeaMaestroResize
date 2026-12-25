@@ -4,12 +4,13 @@ version = 4
 
 [[package]]
 name = "SeaMaestro"
-version = "2.5.10"
+version = "2.5.11"
 dependencies = [
  "anyhow",
  "cc",
  "clap",
  "crc32fast",
+ "data-url",
  "fast_image_resize",
  "fastrand",
  "flate2",
@@ -17,7 +18,9 @@ dependencies = [
  "half",
  "ico",
  "image",
+ "imagesize",
  "indicatif",
+ "jpeg-decoder",
  "jwalk",
  "kamadak-exif",
  "libavif-sys",
@@ -41,6 +44,7 @@ dependencies = [
  "unicode-width",
  "vcpkg",
  "webp",
+ "windows-sys",
  "winres",
  "zune-core",
  "zune-jpeg",
@@ -955,6 +959,12 @@ dependencies = [
  "getrandom",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"

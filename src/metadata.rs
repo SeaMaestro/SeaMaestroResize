@@ -263,6 +263,97 @@ fn append_missing_dpi(
     Some(out)
 }
 
+// A processed image cannot use the camera's preview. Keep offsets stable
+// (notably MakerNote and GPS), retaining only data reachable from IFD0.
+// Reject ambiguous overlapping metadata instead of exporting preview bytes.
+fn strip_preview(blob: &mut Vec<u8>, root: usize, next: usize, le: bool) -> Option<()> {
+    let preview = read32(blob, next, le)? as usize;
+    if preview == 0 {
+        return Some(());
+    }
+    let table_end = |off: usize| {
+        let count = read16(blob, off, le)? as usize;
+        let end = off.checked_add(2 + 12 * count)?;
+        read32(blob, end, le)?;
+        Some(end)
+    };
+    let end = table_end(preview)?;
+    let mut jpeg = None;
+    let mut length = None;
+    for e in (preview + 2..end).step_by(12) {
+        let dst = match read16(blob, e, le)? {
+            0x0201 => &mut jpeg,
+            0x0202 => &mut length,
+            _ => continue,
+        };
+        if dst.is_some() || read16(blob, e + 2, le)? != 4 || read32(blob, e + 4, le)? != 1 {
+            return None;
+        }
+        *dst = Some(read32(blob, e + 8, le)? as usize);
+    }
+    let pixels = match (jpeg, length) {
+        (Some(start), Some(len)) => {
+            let stop = start.checked_add(len)?;
+            blob.get(start..stop)?;
+            start..stop
+        }
+        (None, None) => 0..0, // Uncompressed strips are also unreachable below.
+        _ => return None,
+    };
+    let mut keep = vec![0..8];
+    let mut dirs = vec![(root, 0)];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut links = std::collections::BTreeSet::new();
+    while let Some((off, parent)) = dirs.pop() {
+        if !seen.insert(off) {
+            return None;
+        }
+        let last = table_end(off)?;
+        keep.push(off..last + 4);
+        for e in (off + 2..last).step_by(12) {
+            let tag = read16(blob, e, le)?;
+            let typ = read16(blob, e + 2, le)?;
+            let count = read32(blob, e + 4, le)? as usize;
+            let value = read32(blob, e + 8, le)? as usize;
+            if matches!((parent, tag), (0, 0x8769 | 0x8825) | (0x8769, 0xA005)) {
+                if typ != 4 || count != 1 || !links.insert(tag) {
+                    return None;
+                }
+                if value != 0 {
+                    dirs.push((value, tag));
+                }
+            }
+            let unit = match typ {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 | 13 => 4,
+                5 | 10 | 12 => 8,
+                _ => return None,
+            };
+            let bytes = count.checked_mul(unit)?;
+            if bytes > 4 {
+                let stop = value.checked_add(bytes)?;
+                blob.get(value..stop)?;
+                keep.push(value..stop);
+            }
+        }
+    }
+    keep.sort_unstable_by_key(|r| r.start);
+    let mut cursor = 0;
+    for r in keep {
+        if (r.start < end + 4 && preview < r.end) || (r.start < pixels.end && pixels.start < r.end) {
+            return None;
+        }
+        if cursor < r.start {
+            blob[cursor..r.start].fill(0);
+        }
+        cursor = cursor.max(r.end);
+    }
+    blob.truncate(cursor);
+    write32(blob, next, 0, le);
+    Some(())
+}
+
 pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32, dpi: Option<u32>) -> Option<Vec<u8>> {
     let little = match blob.get(..2) {
         Some(b) if b == b"II" => true,
@@ -278,6 +369,7 @@ pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32, dpi: Option<u32>
     if entries_end + 4 > blob.len() {
         return None;
     }
+    strip_preview(&mut blob, ifd0, entries_end, little)?;
     let mut exif_ifd: Option<usize> = None;
     let mut found = [false; 3];
     for i in 0..n {
@@ -342,14 +434,14 @@ pub(crate) fn normalize_exif(mut blob: Vec<u8>, w: u32, h: u32, dpi: Option<u32>
             _ => {}
         }
     }
-    if let Some(ifd1) = exif_ifd {
-        let n1 = read16(&blob, ifd1, little)? as usize;
-        let end1 = ifd1.checked_add(2)?.checked_add(n1.checked_mul(12)?)?;
+    if let Some(exif_dir) = exif_ifd {
+        let n1 = read16(&blob, exif_dir, little)? as usize;
+        let end1 = exif_dir.checked_add(2)?.checked_add(n1.checked_mul(12)?)?;
         if end1 + 4 > blob.len() {
             return None;
         }
         for i in 0..n1 {
-            let e = ifd1 + 2 + i * 12;
+            let e = exif_dir + 2 + i * 12;
             let tag = read16(&blob, e, little)?;
             if tag == 0xA002 || tag == 0xA003 {
                 let v = if tag == 0xA002 { w } else { h };
@@ -468,7 +560,9 @@ pub(crate) fn parse_jpeg_sof_body(
 fn walk_jpeg_stream(
     raw: &[u8],
     require_sof0: bool,
+    lossless_samples: bool,
     mut out: Option<&mut Vec<u8>>,
+    mut on_fill: impl FnMut(std::ops::Range<usize>),
 ) -> bool {
     if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
         return false;
@@ -484,6 +578,7 @@ fn walk_jpeg_stream(
     let mut sof_comp_blocks = [0u8; 256];
     let mut seen_dqt = false;
     let mut seen_sos = false;
+    let mut component_order = [0u8; 3];
 
     while i < raw.len() {
         if raw[i] != 0xFF {
@@ -497,6 +592,7 @@ fn walk_jpeg_stream(
             return false;
         }
         let marker = raw[j];
+        if j > i + 1 { on_fill(i..j-1); }
         match marker {
             0x00 | 0xD8 | 0xD0..=0xD7 => return false,
             0xD9 => {
@@ -556,6 +652,15 @@ fn walk_jpeg_stream(
                 let ss = raw[scan_start - 3];
                 let se = raw[scan_start - 2];
                 let ahal = raw[scan_start - 1];
+                if lossless_samples {
+                    // The component decoder expects a single untransformed
+                    // scan in frame order. APP data can contain fake markers.
+                    if sof != 0xC3 || seen_sos || ns != sof_components || ns > component_order.len()
+                        || (0..ns).any(|c| raw[j + 4 + 2 * c] != component_order[c])
+                        || !(1..=7).contains(&ss) || se != 0 || ahal != 0 {
+                        return false;
+                    }
+                }
                 if sof == 0xC0 {
                     if ss != 0 || se != 63 || ahal != 0 {
                         return false;
@@ -592,6 +697,8 @@ fn walk_jpeg_stream(
                         continue;
                     }
                     if (0xD0..=0xD7).contains(&m) {
+                        if lossless_samples { return false; }
+                        if k > pos + 1 { on_fill(pos..k-1); }
                         pos = k + 1;
                         continue;
                     }
@@ -632,6 +739,11 @@ fn walk_jpeg_stream(
                     };
                     sof_marker = Some(marker);
                     sof_components = sof.components;
+                    if lossless_samples {
+                        for (dst, comp) in component_order.iter_mut().zip(raw[j + 9..seg_end].as_chunks::<3>().0) {
+                            *dst = comp[0];
+                        }
+                    }
                 } else if marker == 0xDB {
                     if len < 67 {
                         return false;
@@ -658,7 +770,34 @@ fn walk_jpeg_stream(
 /// Validates that `raw` contains a structurally complete JPEG bitstream from SOI through
 /// SOF (SOF0-only when `require_sof0` is true) and SOS to EOI without allocating.
 pub(crate) fn is_complete_jpeg_stream(raw: &[u8], require_sof0: bool) -> bool {
-    walk_jpeg_stream(raw, require_sof0, None)
+    walk_jpeg_stream(raw, require_sof0, false, None, |_| {})
+}
+
+pub(crate) fn is_single_lossless_scan(raw: &[u8]) -> bool {
+    walk_jpeg_stream(raw, false, true, None, |_| {})
+}
+
+/// T.81 B.1.1.2 permits fill FF bytes immediately before a marker. Some
+/// dimension readers expect exactly one FF. Walk complete segments so that
+/// APP payloads, stuffed FF00 and compressed scan bytes are never edited.
+/// Ordinary inputs share their original buffer, including all metadata.
+pub(crate) fn jpeg_for_svg(raw: &std::sync::Arc<Vec<u8>>) -> Option<std::sync::Arc<Vec<u8>>> {
+    let mut normalized = Vec::new();
+    let mut start = 0;
+    let mut failed = false;
+    let valid = walk_jpeg_stream(raw, false, false, None, |fill| {
+        if failed { return; }
+        if start == 0 && normalized.try_reserve_exact(raw.len()).is_err() {
+            failed = true;
+            return;
+        }
+        normalized.extend_from_slice(&raw[start..fill.start]);
+        start = fill.end;
+    });
+    if !valid || failed { return None; }
+    if start == 0 { return Some(raw.clone()); }
+    normalized.extend_from_slice(&raw[start..]);
+    Some(std::sync::Arc::new(normalized))
 }
 
 /// Strips EXIF/XMP (APP1 `0xE1`), IPTC/Photoshop (APP13 `0xED`), and comments (COM `0xFE`)
@@ -668,7 +807,7 @@ pub(crate) fn is_complete_jpeg_stream(raw: &[u8], require_sof0: bool) -> bool {
 /// fall back to the standard decode/encode or raster pipeline.
 pub(crate) fn strip_jpeg_metadata(raw: &[u8], require_sof0: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len());
-    if walk_jpeg_stream(raw, require_sof0, Some(&mut out)) {
+    if walk_jpeg_stream(raw, require_sof0, false, Some(&mut out), |_| {}) {
         Some(out)
     } else {
         None
@@ -678,6 +817,41 @@ pub(crate) fn strip_jpeg_metadata(raw: &[u8], require_sof0: bool) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::{minimal_dpi_exif, normalize_exif};
+
+    #[test]
+    fn audit4_remove_preview_keeps_later_primary_exif_and_gps_data() {
+        use super::{read32, write16, write32};
+        for le in [true, false] {
+            let mut b = vec![0; 180];
+            b[..2].copy_from_slice(if le { b"II" } else { b"MM" });
+            write16(&mut b, 2, 42, le);
+            write32(&mut b, 4, 8, le);
+            for (off, n) in [(8, 3), (50, 2), (96, 1), (114, 1)] {
+                write16(&mut b, off, n, le);
+            }
+            write32(&mut b, 46, 50, le);
+            for (e, tag, typ, count, val) in [
+                (10, 0x010F, 2, 8, 132), (22, 0x8769, 4, 1, 96), (34, 0x8825, 4, 1, 114),
+                (52, 0x0201, 4, 1, 80), (64, 0x0202, 4, 1, 16),
+                (98, 0x9286, 7, 8, 140), (116, 2, 5, 3, 148),
+            ] {
+                write16(&mut b, e, tag, le);
+                write16(&mut b, e+2, typ, le);
+                write32(&mut b, e+4, count, le);
+                write32(&mut b, e+8, val, le);
+            }
+            b[80..96].fill(0xCA);
+            b[132..172].fill(0x31);
+            let out = normalize_exif(b.clone(), 100, 80, None).unwrap();
+            assert_eq!(read32(&out, 46, le), Some(0));
+            assert!(out[50..96].iter().all(|&v| v == 0));
+            assert_eq!(&out[96..172], &b[96..172]);
+            for invalid in [140, u32::MAX] {
+                write32(&mut b, 60, invalid, le);
+                assert!(normalize_exif(b.clone(), 100, 80, None).is_none());
+            }
+        }
+    }
 
     fn field_uint(exif: &exif::Exif, tag: exif::Tag) -> Option<u32> {
         exif.get_field(tag, exif::In::PRIMARY)?

@@ -671,7 +671,12 @@ fn encode_qoi_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
 
 fn encode_bmp_to_vec(img: &image::DynamicImage) -> Result<Vec<u8>> {
     let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Bmp)?;
+    // BMP has no gray+alpha mode. Replicate gray and keep the alpha byte.
+    if img.as_luma_alpha8().is_some() {
+        img.to_rgba8().write_to(&mut buf, image::ImageFormat::Bmp)?;
+    } else {
+        img.write_to(&mut buf, image::ImageFormat::Bmp)?;
+    }
     Ok(buf.into_inner())
 }
 
@@ -1211,6 +1216,17 @@ mod oxipng_probe {
             "the TIFF offset field is zero; the TIFF header follows it"
         );
         assert_eq!(&jxl[pos + 8..pos + 8 + blob.len()], blob, "the Exif payload must follow the offset");
+    }
+
+    #[test]
+    fn revision_jxl_large_exif_reads_one_complete_box() {
+        let img = image::DynamicImage::new_rgb8(8, 8);
+        let mut blob = vec![42; 2 * 1024 * 1024 + 37];
+        blob[..8].copy_from_slice(b"MM\x00*\x00\x00\x00\x08");
+        let jxl = super::encode_jxl_to_vec(&img, 90, false, None, Some(&blob)).unwrap();
+        let begin = jxl.windows(4).position(|w| w == b"Exif").unwrap();
+        assert!(crate::decode::jxl_exif(&jxl[..begin + 2048]).is_none());
+        assert_eq!(crate::decode::jxl_exif(&jxl).as_deref(), Some(blob.as_slice()));
     }
 
     #[test]
@@ -1840,6 +1856,23 @@ mod dpi_tests {
         }
         v.truncate(len);
         v
+    }
+
+    #[test]
+    fn review_grayscale_jpeg_png_full_size_retains_gray_profile() {
+        use crate::ImageFormat;
+        let gray = synthetic_icc(b"GRAY", 600);
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::Jpeg;
+        let image = image::DynamicImage::ImageLuma8(sample_rgb().to_luma8());
+        let jpeg = super::encode_to_vec(&image, &cfg, Some(&gray), None).unwrap();
+        assert_eq!(crate::svg_pdf::jpeg_icc(&jpeg).as_ref(), Some(&gray));
+        let (pixels, icc, _) = crate::decode::decode_image_profiled(&jpeg, None, None, None, false, false).unwrap();
+        assert_eq!(pixels.color(), image::ColorType::L8);
+        assert_eq!(icc.as_ref(), Some(&gray));
+        cfg.format = ImageFormat::Png;
+        let png = super::encode_to_vec(&pixels, &cfg, icc.as_deref(), None).unwrap();
+        assert_eq!(crate::decode::decode_with_limits(&png).unwrap().1.as_ref(), Some(&gray));
     }
 
     #[test]

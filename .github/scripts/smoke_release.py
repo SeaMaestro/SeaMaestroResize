@@ -1,5 +1,6 @@
 """Fast checks of the actual Windows distribution, using synthetic data only."""
 import argparse
+import base64
 import os
 from pathlib import Path
 import struct
@@ -21,6 +22,73 @@ def png(width, height):
             rows.extend([value] * 3)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def tiff(preview):
+    # Big-endian TIFF. The SHORT is in the high half of the four-byte slot.
+    tags = [(254, 3, int(preview)), (256, 4, 16), (257, 4, 16), (258, 3, 8),
+            (259, 3, 1), (262, 3, 1), (273, 4, 134), (277, 3, 1), (278, 4, 16), (279, 4, 256)]
+    entries = b"".join(struct.pack(">HHII", tag, kind, 1, value << 16 if kind == 3 else value)
+                       for tag, kind, value in tags)
+    return struct.pack(">2sHIH", b"MM", 42, 8, len(tags)) + entries + bytes(4) + b"\x74" * 256
+
+
+def jpeg_header(data):
+    if data[:2] != b"\xff\xd8":
+        raise RuntimeError("Missing JPEG SOI")
+    pos = 2
+    while pos < len(data):
+        start = pos
+        while data[pos] == 255:
+            pos += 1
+        marker = data[pos]
+        if pos == start or marker in (0xda, 0xd9):
+            break
+        yield marker, start
+        length, = struct.unpack_from(">H", data, pos + 1)
+        if length < 2:
+            raise RuntimeError("Invalid JPEG marker length")
+        pos += 1 + length
+
+
+def format_checks(run, root):
+    # Check the frame header, never search entropy-coded data for marker bytes.
+    def jpeg(*flags):
+        target = (flags[0][2:] if flags else "default") + ".jpg"
+        run("doc.png", "--format", "jpeg", *flags, "--output", target)
+        return (root / target).read_bytes()
+
+    default = jpeg()
+    baseline = jpeg("--baseline")
+    markers = dict(jpeg_header(default))
+    if 0xc2 not in markers or 0xc0 not in dict(jpeg_header(baseline)) or jpeg("--progressive") != default:
+        raise RuntimeError("Unexpected JPEG default, baseline or compatibility flag")
+
+    def svg(jpg):
+        return (b'<svg xmlns="http://www.w3.org/2000/svg" width="320" height="400">'
+                b'<image width="320" height="400" href="data:image/jpeg;base64,'
+                + base64.b64encode(jpg) + b'"/></svg>')
+
+    # Legal fill bytes before DQT must not erase an embedded image.
+    at = markers[0xdb]
+    padded = default[:at] + b"\xff" * 3 + default[at:]
+    original = run("--format", "png", data=svg(default))
+    raster = run("--format", "png", data=svg(padded))
+    doc = run("--format", "pdf", data=svg(padded))
+    if (not raster.startswith(b"\x89PNG") or raster != original or not doc.startswith(b"%PDF-")
+            or b"/DCTDecode" not in doc or b"/Subtype /Image" not in doc):
+        raise RuntimeError("Embedded padded JPEG changed or disappeared")
+    if run("--format", "pdf", data=svg(default[:at]), expected=1):
+        raise RuntimeError("Broken SVG image produced output")
+
+    for preview in (False, True):
+        (root / "renamed.jpg").write_bytes(tiff(preview))
+        dest = root / ("preview.png" if preview else "full.png")
+        run("renamed.jpg", "--format", "png", "--output", dest.name, expected=int(preview))
+        if preview and dest.exists():
+            raise RuntimeError("Preview-only TIFF was published")
+        if not preview and dest.read_bytes()[16:24] != struct.pack(">II", 16, 16):
+            raise RuntimeError("Valid TIFF lost")
 
 
 def check(exe, root):
@@ -62,6 +130,8 @@ def check(exe, root):
     if not doc.startswith(b"%PDF-") or b"/Subtype /Image" in doc:
         raise RuntimeError("Simple SVG was not preserved as a vector PDF")
     print(f"{exe.name}: batch safety, GIF, grayscale JXL crop and vector PDF passed")
+    format_checks(run, root)
+    print(f"{exe.name}: JPEG modes, SVG images and renamed TIFF passed")
     if exe.name.lower() == "seamaestrocut.exe":
         run("other.png", "--format", "png", "--output", "cut.png", cut=True)
         cut = (root / "cut.png").read_bytes()

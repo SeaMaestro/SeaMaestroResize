@@ -1,3 +1,5 @@
+[Regression gates and release checks](GATES.md)
+
 # Benchmarks: SeaMaestro vs ImageMagick
 
 Reproduction script for the numbers quoted in the SeaMaestro article. Only the script and the measured conditions live here; the input photographs are not in the repository.

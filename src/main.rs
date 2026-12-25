@@ -226,6 +226,13 @@ fn normalize_path(p: &Path) -> PathBuf {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
+                // POSIX resolves the preceding symlink before "..", including
+                // when the output filename does not exist yet. Win32 folds
+                // these segments lexically before resolving junctions.
+                #[cfg(unix)]
+                if let Ok(real) = fs::canonicalize(&folded) {
+                    folded = real;
+                }
                 folded.pop();
             }
             other => folded.push(other.as_os_str()),
@@ -412,7 +419,7 @@ use unicode_width::UnicodeWidthStr;
 use indicatif::{ProgressBar, ProgressStyle};
 use encode::{encode_to_vec, set_avif_threads};
 use decode::{
-    decode_image, is_avif, is_heif, is_raw_bytes, looks_like_svg, mem_budget, parse_svg,
+    decode_image, is_avif, is_heif, is_raw_bytes, looks_like_svg, mem_budget, parse_svg_for_render,
     probe_dims, raster_need, JxlPrepared, MemBudget, MemPermit, PermitUpgrade,
 };
 use rename::try_apply_single;
@@ -1703,19 +1710,23 @@ fn resolve_invocation_output(config: &mut Config, collected: &CollectedInputs) -
     }
 }
 
-const SUPPORTED_INPUT_EXTS: &[&str] = &[
-    "jpg","jpeg","png","apng","webp","avif","jxl","ico","tiff","tif","qoi","bmp","gif",
-    "heic","heif","hif",
-    "cr2","cr3","crw","nef","nrw",
-    "arw","srf","sr2","dng",
-    "raf","orf","pef","rw2",
-    "mrw","mef","erf","kdc",
-    "dcs","dcr","srw","iiq",
-    "3fr","mos","x3f","ari",
-    "svg","svgz",
-    "tga","pnm","pbm","pgm","ppm","pam",
-    "dds","hdr","exr","ff",
-];
+// Keep directory discovery and TIFF/RAW dispatch on the same extension lists.
+macro_rules! input_extensions {
+    (images: [$($image:literal),*], cameras: [$($camera:literal),*]) => {
+        const IMAGE_INPUT_EXTS: &[&str] = &[$($image),*];
+        const SUPPORTED_INPUT_EXTS: &[&str] = &[$($image,)* $($camera),*];
+    };
+}
+input_extensions! {
+    images: [
+        "jpg","jpeg","png","apng","webp","avif","jxl","ico","tiff","tif","qoi","bmp","gif",
+        "heic","heif","hif","svg","svgz","tga","pnm","pbm","pgm","ppm","pam","dds","hdr","exr","ff"
+    ],
+    cameras: [
+        "cr2","cr3","crw","nef","nrw","arw","srf","sr2","dng","raf","orf","pef","rw2",
+        "mrw","mef","erf","kdc","dcs","dcr","srw","iiq","3fr","mos","x3f","ari"
+    ]
+}
 
 fn collect_jwalk_entries<I>(
     root: &Path,
@@ -2253,11 +2264,16 @@ fn probe_frame_need(path: &Path, config: &Config, probe_bytes: u64) -> Option<u6
     let mut limited = Read::take(file, probe_bytes);
     let mut head = Vec::new();
     limited.read_to_end(&mut head).ok()?;
-    let (w, h) = crate::decode::probe_dims(&head)?;
     let is_svg = crate::decode::looks_like_svg(&head);
+    let (w, h) = if is_svg {
+        crate::decode::scheduling_svg_dims(&head)?
+    } else {
+        crate::decode::probe_dims(&head)?
+    };
     let (target, _) = svg_target_dims((w, h), config.target_size.as_ref());
-    let cut_dims = cut_stage_dims((w, h), target, config);
-    Some(compute_need_inner(&head, w, h, w, h, cut_dims, is_svg, config))
+    let dims = if is_svg { svg_render_dims((w, h), config).0 } else { (w, h) };
+    let cut_dims = cut_stage_dims(dims, target, config);
+    Some(compute_need_inner(&head, w, h, dims.0, dims.1, cut_dims, is_svg, config))
 }
 
 fn batch_frame_need(entries: &[InputEntry], config: &Config) -> u64 {
@@ -3735,13 +3751,13 @@ fn process_image_staged_with_cache(
     let (raw, file_permit) = read_input_with_evict(input, evictor)?;
 
     let svg = if looks_like_svg(&raw) {
-        Some(parse_svg(&raw, Some(input))?)
+        Some(parse_svg_for_render(&raw, Some(input))?)
     } else {
         None
     };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_render_dims((s.width, s.height), config));
+        .map(|s| parsed_svg_dims(s, config));
 
     if !config.sharpen
         && !config.scan
@@ -3751,7 +3767,7 @@ fn process_image_staged_with_cache(
         && matches!(config.format, ImageFormat::Pdf)
     {
         if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
-            if let Some(mut vp) = crate::svg_pdf::build_vector_page(&s.tree, tw, th, config.grayscale) {
+            if let Some(mut vp) = crate::svg_pdf::build_svg_page(s, tw, th, config.grayscale) {
                 apply_vector_bg(&mut vp, config);
                 ensure_dir(staged_path)?;
                 let mut page = crate::pdf::PdfPage::Vector(vp);
@@ -4339,13 +4355,13 @@ fn write_final_preview(
         fc.trim_pad_scale = entry.trim_pad_scale;
         let (raw, file_permit) = read_input(&entry.input_path)?;
         let svg = if looks_like_svg(&raw) {
-            Some(parse_svg(&raw, Some(&entry.input_path))?)
+            Some(parse_svg_for_render(&raw, Some(&entry.input_path))?)
         } else {
             None
         };
         let svg_render = svg
             .as_ref()
-            .map(|s| svg_render_dims((s.width, s.height), &fc));
+            .map(|s| parsed_svg_dims(s, &fc));
         let (mut decoded, _) = run_pipeline_owned_with_evict(
             raw,
             &fc,
@@ -4854,6 +4870,17 @@ struct Preflight {
     dct_n: Option<u32>,
 }
 
+impl Preflight {
+    fn decode_dims(&mut self, native: (u32, u32), svg: Option<((u32, u32), bool)>) -> (u32, u32) {
+        if let Some((render, exact)) = svg {
+            if self.exact && exact { self.target = render; }
+            render
+        } else {
+            self.dct_n.map_or(native, |n| jpeg_dct::scaled_dims(native, n))
+        }
+    }
+}
+
 fn preflight_with_orient(
     is_jpeg: bool,
     config: &Config,
@@ -4870,10 +4897,13 @@ fn preflight_with_orient(
     };
     let ((tw, th), exact) = svg_target_dims(logical, config.target_size.as_ref());
     let exact = exact && config.trim.is_none() && !config.crop;
-    let skip_dct = (matches!(config.target_size, Some(Size::MaxLongEdge(_))) && (config.crop || config.scan))
+    // The page may occupy only a fraction of a JPEG. Its final scale is
+    // unknown until we find the corners on the oriented image.
+    let skip_dct = config.crop
+        || (matches!(config.target_size, Some(Size::MaxLongEdge(_))) && config.scan)
         || (config.cut && config.trim.is_some())
         || (matches!(config.target_size, Some(Size::Percent(_)))
-            && (config.trim.is_some() || config.crop || config.scan));
+            && (config.trim.is_some() || config.scan));
     let dct_n = if !is_svg && !skip_dct && is_jpeg && (tw < logical.0 || th < logical.1) {
         let s = (tw as f64 / logical.0 as f64).max(th as f64 / logical.1 as f64);
         let n = (s * 8.0).ceil() as u32;
@@ -5067,21 +5097,23 @@ fn contain_fit_dims(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32
 
 #[allow(clippy::too_many_arguments)]
 fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decode_h: u32, cut_dims: (u32, u32), is_svg: bool, config: &Config) -> u64 {
-    let ((tw, th), _) = svg_target_dims((orig_w, orig_h), config.target_size.as_ref());
-    let (svg_w, svg_h) = if is_svg {
-        svg_render_dims((orig_w, orig_h), config).0
+    let base_dims = (decode_w, decode_h);
+    let (tw, th) = if is_svg && !config.crop && config.trim.is_none() {
+        base_dims
     } else {
-        (decode_w, decode_h)
+        svg_target_dims((orig_w, orig_h), config.target_size.as_ref()).0
     };
-    let base_dims = if is_svg { (svg_w, svg_h) } else { (decode_w, decode_h) };
     let decode_raster = raster_need(base_dims.0, base_dims.1);
 
     let (in_mult, in_oh): (u64, u64) = if is_svg {
         (1, 16)
-    } else if (raw.len() >= 8 && &raw[4..8] == b"JXL ") || raw.starts_with(&[0xFF, 0x0A]) {
-        (8, 256)
+    } else if crate::decode::is_jxl(raw) {
+        // The decoder writes Exif into a single bounded buffer within this reserve.
+        (8, crate::decode::JXL_EXIF_LIMIT.div_ceil(1024 * 1024))
     } else if is_heif(raw) || is_avif(raw) {
         (4, 128)
+    } else if matches!(jpeg_frame_body(raw), Some((0xC3 | 0xC9 | 0xCA, _))) {
+        (8, 16) // Full component and prediction buffers, see special_jpeg_peak.
     } else if is_raw_bytes(raw) {
         (6, 128)
     } else if (raw.len() >= 30 && raw.starts_with(b"RIFF") && &raw[8..12] == b"WEBP")
@@ -5373,6 +5405,12 @@ fn jpeg_sof_info(raw: &[u8]) -> Option<(u32, u32, bool)> {
 }
 
 fn jpeg_frame_header(raw: &[u8]) -> Option<(u8, crate::metadata::JpegSofHeader)> {
+    let (marker, body) = jpeg_frame_body(raw)?;
+    if !matches!(marker, 0xC0..=0xC2) { return None; }
+    Some((marker, metadata::parse_jpeg_sof_body(marker, body, None)?))
+}
+
+fn jpeg_frame_body(raw: &[u8]) -> Option<(u8, &[u8])> {
     if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
         return None;
     }
@@ -5390,7 +5428,7 @@ fn jpeg_frame_header(raw: &[u8]) -> Option<(u8, crate::metadata::JpegSofHeader)>
         }
         let marker = raw[j];
         match marker {
-            0xC0..=0xC2 => {
+            0xC0..=0xC3 | 0xC9 | 0xCA => {
                 if j + 3 > raw.len() {
                     return None;
                 }
@@ -5398,14 +5436,9 @@ fn jpeg_frame_header(raw: &[u8]) -> Option<(u8, crate::metadata::JpegSofHeader)>
                 if len < 2 || j + 1 + len > raw.len() {
                     return None;
                 }
-                let sof = crate::metadata::parse_jpeg_sof_body(
-                    marker,
-                    &raw[j + 3..j + 1 + len],
-                    None,
-                )?;
-                return Some((marker, sof));
+                return Some((marker, &raw[j + 3..j + 1 + len]));
             }
-            0x00 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE
+            0x00 | 0xC5 | 0xC6 | 0xC7 | 0xCB | 0xCD | 0xCE
             | 0xCF | 0xD0..=0xD9 | 0xDA => return None,
             0x01 => i = j + 1,
             _ => {
@@ -5786,10 +5819,7 @@ fn run_pipeline(
     };
     let is_svg = svg.is_some();
     let mut pf = preflight(raw, config, is_svg, native);
-    let decode_dims = match pf.dct_n {
-        Some(n) => jpeg_dct::scaled_dims(native, n),
-        None => native,
-    };
+    let decode_dims = pf.decode_dims(native, svg_render);
     let cut_dims = cut_stage_dims(decode_dims, pf.target, config);
     let full_need = compute_need_inner(
         raw,
@@ -5903,10 +5933,7 @@ fn run_pipeline_owned_with_evict(
     };
     let is_svg = svg.is_some();
     let mut pf = preflight(&raw, config, is_svg, native);
-    let decode_dims = match pf.dct_n {
-        Some(n) => jpeg_dct::scaled_dims(native, n),
-        None => native,
-    };
+    let decode_dims = pf.decode_dims(native, svg_render);
     let cut_dims = cut_stage_dims(decode_dims, pf.target, config);
     let full_need = compute_need_inner(
         &raw,
@@ -5937,13 +5964,13 @@ fn run_pipeline_owned_with_evict(
             PermitUpgrade::Reacquired(mut p) => {
                 let reread = read_file_into_permit(path, &mut p, evictor)?;
                 svg = if looks_like_svg(&reread) {
-                    Some(parse_svg(&reread, Some(path))?)
+                    Some(parse_svg_for_render(&reread, Some(path))?)
                 } else {
                     None
                 };
                 svg_render = svg
                     .as_ref()
-                    .map(|s| svg_render_dims((s.width, s.height), config));
+                    .map(|s| parsed_svg_dims(s, config));
                 let r_jxl_dims = JxlPrepared::prepare(&reread).map(|j| j.dims());
                 let (r_native, r_dims_known) = if let Some(s) = &svg {
                     ((s.width, s.height), true)
@@ -5960,10 +5987,7 @@ fn run_pipeline_owned_with_evict(
                 if !r_dims_known {
                     dims_known = false;
                 } else {
-                    let r_decode_dims = match pf.dct_n {
-                        Some(n) => jpeg_dct::scaled_dims(r_native, n),
-                        None => r_native,
-                    };
+                    let r_decode_dims = pf.decode_dims(r_native, svg_render);
                     let r_cut_dims = cut_stage_dims(r_decode_dims, pf.target, config);
                     let r_full_need = compute_need_inner(
                         &reread,
@@ -6213,11 +6237,11 @@ fn process_image(
     }
 
     let svg = if looks_like_svg(&raw) {
-        Some(parse_svg(&raw, Some(input))?)
+        Some(parse_svg_for_render(&raw, Some(input))?)
     } else { None };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_render_dims((s.width, s.height), config));
+        .map(|s| parsed_svg_dims(s, config));
 
     let auto_named = !config.allows_explicit_replace();
     if config.format == ImageFormat::Pdf {
@@ -6538,49 +6562,34 @@ fn apply_resize(
 }
 
 fn svg_target_dims(native: (u32, u32), size: Option<&Size>) -> ((u32, u32), bool) {
-    let (nw, nh) = native;
+    target_from_extent((native.0 as f64, native.1 as f64), size)
+}
+
+// Keep the SVG viewport in user units until the final pixel dimensions
+// are known. Rounding 1.5 x 2 to 2 x 2 before scaling changes the aspect.
+fn target_from_extent((w, h): (f64, f64), size: Option<&Size>) -> ((u32, u32), bool) {
+    let native = (w.ceil() as u32, h.ceil() as u32);
+    let pixels = |n: f64| (n as u32).max(1);
+    let by_width = |x| ((x, pixels(h * x as f64 / w)), true);
+    let by_height = |y| ((pixels(w * y as f64 / h), y), true);
     match size {
-        None => ((nw, nh), true),
-        Some(Size::Width(tw)) => {
-            let h = ((nh as f64 * *tw as f64 / nw as f64) as u32).max(1);
-            ((*tw, h), true)
-        }
-        Some(Size::Height(th)) => {
-            let w = ((nw as f64 * *th as f64 / nh as f64) as u32).max(1);
-            ((w, *th), true)
-        }
-        Some(Size::LongEdge(n)) => {
-            if *n == nw.max(nh) {
-                ((nw, nh), true)
-            } else if nw >= nh {
-                let h = ((nh as f64 * *n as f64 / nw as f64) as u32).max(1);
-                ((*n, h), true)
+        None => (native, true),
+        Some(Size::Width(tw)) => by_width(*tw),
+        Some(Size::Height(th)) => by_height(*th),
+        Some(Size::MaxLongEdge(n)) if *n as f64 >= w.max(h) => (native, true),
+        Some(Size::LongEdge(n) | Size::MaxLongEdge(n)) => {
+            if *n as f64 == w.max(h) && w.fract() == 0. && h.fract() == 0. {
+                (native, true)
+            } else if w >= h {
+                by_width(*n)
             } else {
-                let w = ((nw as f64 * *n as f64 / nh as f64) as u32).max(1);
-                ((w, *n), true)
+                by_height(*n)
             }
         }
-        Some(Size::MaxLongEdge(n)) => {
-            if *n >= nw.max(nh) {
-                ((nw, nh), true)
-            } else if nw >= nh {
-                let h = ((nh as f64 * *n as f64 / nw as f64) as u32).max(1);
-                ((*n, h), true)
-            } else {
-                let w = ((nw as f64 * *n as f64 / nh as f64) as u32).max(1);
-                ((w, *n), true)
-            }
-        }
-        Some(Size::Percent(p)) => {
-            let w = ((nw as f64 * *p) as u32).max(1);
-            let h = ((nh as f64 * *p) as u32).max(1);
-            ((w, h), true)
-        }
+        Some(Size::Percent(p)) => ((pixels(w * *p), pixels(h * *p)), true),
         Some(Size::Dimensions(tw, th)) => {
-            let ratio = (*tw as f64 / nw as f64).max(*th as f64 / nh as f64);
-            let iw = (nw as f64 * ratio).ceil() as u32;
-            let ih = (nh as f64 * ratio).ceil() as u32;
-            ((iw, ih), false)
+            let ratio = (*tw as f64 / w).max(*th as f64 / h);
+            (((w * ratio).ceil() as u32, (h * ratio).ceil() as u32), false)
         }
     }
 }
@@ -6607,24 +6616,32 @@ fn clamp_dims_proportional(w: f64, h: f64, max_dim: u32) -> (u32, u32) {
     (rw, rh)
 }
 
+fn parsed_svg_dims(svg: &decode::ParsedSvg, config: &Config) -> ((u32, u32), bool) {
+    let extent = svg.tree.size();
+    render_extent((extent.width() as f64, extent.height() as f64), config)
+}
+
 fn svg_render_dims(native: (u32, u32), config: &Config) -> ((u32, u32), bool) {
-    let ((tw, th), exact) = svg_target_dims(native, config.target_size.as_ref());
+    render_extent((native.0 as f64, native.1 as f64), config)
+}
+
+fn render_extent((nw, nh): (f64, f64), config: &Config) -> ((u32, u32), bool) {
+    let ((tw, th), exact) = target_from_extent((nw, nh), config.target_size.as_ref());
     if config.trim.is_none() && !(config.crop && matches!(config.target_size, Some(Size::Percent(_)))) {
         return ((tw, th), exact);
     }
-    let (nw, nh) = (native.0.max(1), native.1.max(1));
     if matches!(config.target_size, Some(Size::Percent(_))) {
         return (
-            clamp_dims_proportional(nw as f64, nh as f64, trim::MAX_CANVAS_DIM),
+            clamp_dims_proportional(nw, nh, trim::MAX_CANVAS_DIM),
             false,
         );
     }
     let scale = 1.0f64
-        .max(tw as f64 / nw as f64)
-        .max(th as f64 / nh as f64);
+        .max(tw as f64 / nw)
+        .max(th as f64 / nh);
     let (rw, rh) = clamp_dims_proportional(
-        nw as f64 * scale,
-        nh as f64 * scale,
+        nw * scale,
+        nh * scale,
         trim::MAX_CANVAS_DIM,
     );
     ((rw, rh), false)
@@ -6957,7 +6974,7 @@ fn vector_pdf_page(
         return None;
     }
     let ((w, h), true) = render? else { return None };
-    let mut vector = crate::svg_pdf::build_vector_page(&svg?.tree, w, h, config.grayscale)?;
+    let mut vector = crate::svg_pdf::build_svg_page(svg?, w, h, config.grayscale)?;
     apply_vector_bg(&mut vector, config);
     let mut page = crate::pdf::PdfPage::Vector(vector);
     page.apply_print_page(config);
@@ -6966,11 +6983,11 @@ fn vector_pdf_page(
 
 fn process_bytes(raw: &[u8], config: &Config, held: Option<&MemPermit<'_>>) -> Result<Vec<u8>> {
     let svg = if looks_like_svg(raw) {
-        Some(parse_svg(raw, None)?)
+        Some(parse_svg_for_render(raw, None)?)
     } else { None };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_render_dims((s.width, s.height), config));
+        .map(|s| parsed_svg_dims(s, config));
 
     if config.format == ImageFormat::Pdf {
         if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
@@ -8162,13 +8179,13 @@ fn process_one_to_pdf_path_with_cache(
     }
 
     let svg = if looks_like_svg(&raw) {
-        Some(parse_svg(&raw, Some(path))?)
+        Some(parse_svg_for_render(&raw, Some(path))?)
     } else {
         None
     };
     let svg_render = svg
         .as_ref()
-        .map(|s| svg_render_dims((s.width, s.height), config));
+        .map(|s| parsed_svg_dims(s, config));
 
     if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
         return Ok((page, None));
@@ -12981,7 +12998,7 @@ mod trim_tests {
 
         // 2) SVG 100x100 + --trim=0 --size 200% -> exactly 200x200 (not 400x400)
         let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect x="0" y="0" width="100" height="100" fill="#ff3300"/></svg>"##;
-        let parsed = parse_svg(svg_bytes, None).unwrap();
+        let parsed = decode::parse_svg(svg_bytes, None).unwrap();
         let mut svg_cfg = config_default();
         svg_cfg.format = ImageFormat::Png;
         svg_cfg.trim = Some(TrimMargin::Px(0));
@@ -13174,6 +13191,24 @@ mod trim_tests {
             stripped.capacity(),
             bloated.len()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_planned_output_uses_real_parent_of_symlink() {
+        let root = std::env::temp_dir().join(format!("seamaestro_paths_{:016x}", fastrand::u64(..)));
+        fs::create_dir(&root).unwrap();
+        let child = root.join("real/child");
+        fs::create_dir_all(&child).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&child, &link).unwrap();
+        let planned = normalize_path(&link.join("../new.png"));
+        let expected = fs::canonicalize(root.join("real")).unwrap().join("new.png");
+        fs::remove_file(link).unwrap();
+        fs::remove_dir(child).unwrap();
+        fs::remove_dir(root.join("real")).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert_eq!(planned, expected);
     }
 
     #[cfg(windows)]
@@ -13528,7 +13563,7 @@ mod trim_tests {
 
         // 2) Small SVG 100x100 + --trim 5mm --size w20cm --dpi 300 renders crisply to exact 2362 px width & 59 px pad.
         let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect x="25" y="35" width="50" height="25" fill="#1188dd"/></svg>"##;
-        let parsed = parse_svg(svg_bytes, None).unwrap();
+        let parsed = decode::parse_svg(svg_bytes, None).unwrap();
         let mut svg_cfg = config_default();
         svg_cfg.format = ImageFormat::Png;
         svg_cfg.dpi = 300;
@@ -13656,6 +13691,31 @@ mod trim_tests {
             let decoded = crate::decode::decode_with_limits(&bytes).unwrap().0;
             assert_eq!(downscale_depth(decoded, &c), normalized);
         }
+    }
+
+    #[test]
+    fn review_fractional_svg_uses_viewport_for_render_and_preflight() {
+        let raw = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1.5" height="2"><circle r="1"/></svg>"#;
+        let svg = decode::parse_svg(raw, None).unwrap();
+        let mut c = config_default();
+        for (size, expected) in [(Size::LongEdge(200), (150, 200)), (Size::Width(90), (90, 120)),
+                                 (Size::Percent(20.), (30, 40)), (Size::Height(40), (30, 40))] {
+            c.target_size = Some(size);
+            let render = parsed_svg_dims(&svg, &c);
+            assert_eq!(render, (expected, true));
+            let (decoded, _) = run_pipeline(raw, &c, None, Some(&svg), Some(render), None).unwrap();
+            assert_eq!((decoded.img.width(), decoded.img.height()), expected);
+        }
+    }
+
+    #[test]
+    fn review_crop_keeps_jpeg_detail_until_page_size_is_known() {
+        let mut c = config_default();
+        c.target_size = Some(Size::LongEdge(800));
+        let scale = |c: &Config| preflight_with_orient(true, c, false, (4000, 3000), None).dct_n;
+        assert!(scale(&c).is_some());
+        c.crop = true;
+        assert!(scale(&c).is_none());
     }
 
     #[test]

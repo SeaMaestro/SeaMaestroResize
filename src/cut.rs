@@ -66,28 +66,45 @@ impl std::error::Error for DmlFatal {}
 
 fn classify_dml_failure(text: &str) -> Option<DmlFailure> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("8007000e")
-        || lower.contains("e_outofmemory")
+    // ORT can print the entire provider list even for an unrelated CPU error.
+    let has_code = |code: &str| {
+        lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|token| token.strip_prefix("0x").unwrap_or(token) == code)
+    };
+    if has_code("8007000e")
+        || has_code("e_outofmemory")
         || lower.contains("out of memory")
         || lower.contains("not enough memory")
     {
         return Some(DmlFailure::Oom);
     }
-    let gpu = lower.contains("887a0020")
-        || lower.contains("887a0005")
-        || lower.contains("887a0006")
-        || lower.contains("887a0001")
+    let gpu = has_code("887a0020")
+        || has_code("887a0005")
+        || has_code("887a0006")
+        || has_code("887a0001")
         || lower.contains("driver's state is probably suspect")
         || lower.contains("an internal issue prevented the driver")
         || lower.contains("device removed")
         || lower.contains("device hung")
-        || lower.contains("dmlexecutionprovider")
+        || lower.contains("dmlexecutionprovider failure")
         || lower.contains("dmlgraphfusionhelper")
-        || lower.contains("directml");
+        || lower.contains("directml failure");
     if gpu {
         Some(DmlFailure::Gpu)
     } else {
         None
+    }
+}
+
+fn classify_ort_failure(code: ort::error::ErrorCode, text: &str) -> Option<DmlFailure> {
+    use ort::error::ErrorCode;
+    match code {
+        ErrorCode::ExecutionProviderFailure => classify_dml_failure(text).or(Some(DmlFailure::Gpu)),
+        ErrorCode::GenericFailure | ErrorCode::RuntimeException | ErrorCode::EngineError => {
+            classify_dml_failure(text)
+        }
+        // An invalid tensor or graph is not fixed by retrying on the CPU.
+        _ => None,
     }
 }
 
@@ -292,7 +309,7 @@ fn infer(session: &mut Session, tensor: Tensor<f32>) -> Result<Vec<f32>> {
         .run(ort::inputs![input_name.as_str() => tensor])
         .map_err(|err| {
             let detail = format!("{err:#}");
-            match classify_dml_failure(&detail) {
+            match classify_ort_failure(err.code(), &detail) {
                 Some(kind) => anyhow::Error::new(DmlFatal { kind, detail }),
                 None => ort_err(err).context(crate::msg().err_infer_failed),
             }
@@ -1799,7 +1816,7 @@ fn init_from(path: &Path, bundled: bool) -> Result<()> {
     let path = std::path::absolute(path)?;
     let _module = crate::ort_runtime::prepare(&path, bundled)
         .with_context(|| crate::msg().err_cut_load.replacen("{}", &path.display().to_string(), 1))?;
-    ort::init_from(&path)
+    let configured = ort::init_from(&path)
         .map_err(|err| {
             anyhow::anyhow!(
                 "{}: {err}",
@@ -1808,8 +1825,12 @@ fn init_from(path: &Path, bundled: bool) -> Result<()> {
                     .replacen("{}", &path.display().to_string(), 1)
             )
         })?
+        .with_telemetry(false)
         .with_logger(ort_logger())
         .commit();
+    // A previous implicit initialization would keep the default telemetry
+    // setting. Never run inference against an unconfigured environment.
+    anyhow::ensure!(configured, "ONNX Runtime environment was already configured");
     Ok(())
 }
 
@@ -2011,7 +2032,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 let (session, _) = guard.as_mut().expect("session is initialized above");
                 frame_logits(session, img, EDGE_REFINE_MAX_TILES_CPU, false, config, true)?
             }
-            Err(err) if err.is::<DmlFatal>() => {
+            Err(err) if err.downcast_ref::<DmlFatal>().is_some_and(|e| e.kind == DmlFailure::Oom) => {
                 bail!("{}", crate::msg().err_cut_oom_no_fallback);
             }
             Err(err) => return Err(err),
@@ -2256,6 +2277,20 @@ mod tests {
             !cpu_refine_note_once(false),
             "the note must not repeat for the next files"
         );
+    }
+
+    #[test]
+    fn review_only_explicit_provider_failures_and_whole_codes_trigger_fallback() {
+        for text in ["invalid shape (DirectML, DmlExecutionProvider, CPU)", "0x18007000e",
+                     "8007000ef", "foo887a0006", "0x887a00201"] {
+            assert_eq!(classify_dml_failure(text), None);
+        }
+        assert_eq!(classify_dml_failure("HRESULT=0x8007000E."), Some(DmlFailure::Oom));
+        assert_eq!(classify_dml_failure("(0x887A0005)"), Some(DmlFailure::Gpu));
+        use ort::error::ErrorCode;
+        assert_eq!(super::classify_ort_failure(ErrorCode::InvalidArgument, "device removed"), None);
+        assert_eq!(super::classify_ort_failure(ErrorCode::ExecutionProviderFailure, "failed kernel"), Some(DmlFailure::Gpu));
+        assert_eq!(super::classify_ort_failure(ErrorCode::RuntimeException, "0x8007000E"), Some(DmlFailure::Oom));
     }
 
     #[test]
@@ -2667,6 +2702,34 @@ mod strip_probe {
             );
         }
     }
+
+    #[test]
+    fn large_fringe_blocks_match_whole_rgba() {
+        // Force the production planner to split both axes, regardless of host RAM.
+        let (w, h) = (1500, 995);
+        let mut whole = RgbaImage::from_fn(w, h, |x, y| {
+            Rgba([
+                (x % 251) as u8,
+                (y % 241) as u8,
+                ((x + y) / 11) as u8,
+                ((x * 3 + y * 5) % 256) as u8,
+            ])
+        });
+        let mut split = whole.clone();
+        let radius = de_fringe_radius(w);
+        let plan = live_fringe_plan(w, h, 1 << 30, 40 << 20).unwrap();
+        assert!(plan.block.0 < w && plan.block.1 < h);
+        apply_de_fringe(&mut whole, radius, true);
+        apply_de_fringe_blocks(&mut split, radius, plan);
+        let max_error = whole
+            .as_raw()
+            .iter()
+            .zip(split.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert_eq!(max_error, Some(0));
+    }
+
     #[test]
     fn fringe_replans_when_runtime_memory_drops() {
         let plan = |mib: u64| live_fringe_plan(4096, 4096, 4 << 30, mib << 20);

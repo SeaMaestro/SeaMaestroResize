@@ -102,14 +102,6 @@ pub(crate) fn deskew(
         Some(c) => c,
         None => return img,
     };
-    if !img.color().has_alpha() && !tuning_enabled()
-        && paper::ambiguous(&corners, w as f32, h as f32)
-    {
-        if crop_debug() {
-            eprintln!("  [crop] unreliable clipped outline -> keep frame");
-        }
-        return img;
-    }
     warp(&img, &corners, focal, reserve).unwrap_or(img)
 }
 
@@ -277,34 +269,59 @@ fn detector_luma(img: &image::DynamicImage, w: u32, h: u32) -> image::GrayImage 
     }
 }
 
+fn clockwise_page(q: &[(f32, f32); 4]) -> bool {
+    (0..4).all(|i| {
+        let turn = cross_f(q[i], q[(i + 1) % 4], q[(i + 2) % 4]);
+        turn.is_finite() && turn > 0.
+    })
+}
+
+fn from_proxy(q: [(f32, f32); 4], w: u32, h: u32, dw: u32, dh: u32) -> [(f32, f32); 4] {
+    // Each dimension of the detector image is rounded independently.
+    q.map(|(x, y)| (x * w as f32 / dw as f32, y * h as f32 / dh as f32))
+}
+
 fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>) -> Option<[(f32, f32); 4]> {
     let long = w.max(h);
     let scale = (DETECT_LONG_EDGE as f32 / long as f32).min(1.0);
     let dw = ((w as f32 * scale).round() as u32).max(2);
     let dh = ((h as f32 * scale).round() as u32).max(2);
 
-    let small = if !img.color().has_alpha() && !tuning_enabled() {
+    let full_size = |q| from_proxy(q, w, h, dw, dh);
+    let (small, colour) = if !img.color().has_alpha() && !tuning_enabled() {
         let proxy = img.resize_exact(dw, dh, image::imageops::FilterType::Triangle);
         let gray = proxy.to_luma8();
         let rgb = proxy.into_rgb8();
         let (pixels, _) = rgb.as_raw().as_chunks::<3>();
         if let Some((method, quad)) = paper::detect(pixels, gray.as_raw(), dw as usize, dh as usize, focal) {
-            if method == "hold" || (0..4).any(|i| cross_f(quad[i], quad[(i+1)%4], quad[(i+2)%4]) <= 0.) {
+            if method == "hold" {
                 if crop_debug() {
                     eprintln!("  [crop] proxy {dw}x{dh} img={w}x{h} hypotheses=0 -> keep frame");
                 }
                 return None;
             }
-            let full = quad.map(|(x, y)| (x * w as f32 / dw as f32, y * h as f32 / dh as f32));
-            if crop_debug() {
-                eprintln!("  [crop] proxy {dw}x{dh} img={w}x{h} hypotheses=1");
-                eprintln!("  [crop] pick reason={method} idx=0 quad=[{}]", fmt_pts(&full).trim_end_matches(';'));
+            if clockwise_page(&quad) {
+                let full = full_size(quad);
+                if crop_debug() {
+                    eprintln!("  [crop] proxy {dw}x{dh} img={w}x{h} hypotheses=1");
+                    eprintln!("  [crop] pick reason={method} idx=0 quad=[{}]", fmt_pts(&full).trim_end_matches(';'));
+                }
+                if paper::ambiguous(&full, w as f32, h as f32)
+                    && !(method == "surface"
+                        && paper::support::side_sheet(pixels, gray.as_raw(), dw as usize, dh as usize, &quad))
+                {
+                    if crop_debug() {
+                        eprintln!("  [crop] unreliable clipped outline -> keep frame");
+                    }
+                    return None;
+                }
+                return Some(full);
             }
-            return Some(full);
+            // Invalid geometry is not a request to keep the original frame.
         }
-        gray
+        (gray, Some(rgb))
     } else {
-        detector_luma(img, dw, dh)
+        (detector_luma(img, dw, dh), None)
     };
     let (dwi, dhi) = (dw as usize, dh as usize);
     let n = dwi * dhi;
@@ -378,24 +395,24 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>)
             vctx.step_thr,
             vctx.contrast_w
         );
-        let dbg_inv_scale = 1.0 / scale;
         let dbg_hyp_max = env_u8(HYP_DBG_ENV, HYP_DBG_DEFAULT) as usize;
         for (i, c) in hyp.iter().take(dbg_hyp_max).enumerate() {
             let q = c.quad;
+            let full = full_size(q);
             let paper_cover = match dbg_paper.as_ref() {
                 Some(p) => quad_mask_stats(&q, p, dwi, dhi, dbg_paper_px).0,
                 None => 0.0,
             };
             let quad = format!(
                 "quad=[{:.1},{:.1};{:.1},{:.1};{:.1},{:.1};{:.1},{:.1}]",
-                q[0].0 * dbg_inv_scale,
-                q[0].1 * dbg_inv_scale,
-                q[1].0 * dbg_inv_scale,
-                q[1].1 * dbg_inv_scale,
-                q[2].0 * dbg_inv_scale,
-                q[2].1 * dbg_inv_scale,
-                q[3].0 * dbg_inv_scale,
-                q[3].1 * dbg_inv_scale
+                full[0].0,
+                full[0].1,
+                full[1].0,
+                full[1].1,
+                full[2].0,
+                full[2].1,
+                full[3].0,
+                full[3].1
             );
             eprintln!(
                 "  [crop]   #{} {:<6} area={:.3} edges={} frame={} score={:.4} step={}/4 fg={:.2} bg={:.2} cover={:.2} {}",
@@ -414,11 +431,10 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>)
         }
     }
 
-    let inv_scale = 1.0 / scale;
     let region_idx = region_pick_index(&hyp);
     let (pick_idx, pick_reason) = pick_index(&hyp, vctx.enabled, dwi as f32, dhi as f32);
     if crop_debug() {
-        let pq = hyp[pick_idx].quad;
+        let pq = full_size(hyp[pick_idx].quad);
         eprintln!(
             "  [crop] pick reason={} idx={} area={:.3} winner_area={:.3} region_area={:.3} ratio={:.2} quad=[{:.1},{:.1};{:.1},{:.1};{:.1},{:.1};{:.1},{:.1}]",
             pick_reason,
@@ -427,14 +443,14 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>)
             hyp[0].area_ratio,
             hyp[region_idx].area_ratio,
             hyp[region_idx].area_ratio / hyp[0].area_ratio.max(1e-6),
-            pq[0].0 * inv_scale,
-            pq[0].1 * inv_scale,
-            pq[1].0 * inv_scale,
-            pq[1].1 * inv_scale,
-            pq[2].0 * inv_scale,
-            pq[2].1 * inv_scale,
-            pq[3].0 * inv_scale,
-            pq[3].1 * inv_scale
+            pq[0].0,
+            pq[0].1,
+            pq[1].0,
+            pq[1].1,
+            pq[2].0,
+            pq[2].1,
+            pq[3].0,
+            pq[3].1
         );
     }
     if crop_debug() {
@@ -502,9 +518,8 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>)
                 raw,
                 fw,
                 fh,
-                inv_scale,
-                &hyp[region_idx].quad,
-                &hyp[legacy_idx].quad,
+                &full_size(hyp[region_idx].quad),
+                &full_size(hyp[legacy_idx].quad),
                 vctx.otsu,
             );
             eprintln!(
@@ -630,7 +645,73 @@ fn detect_corners(img: &image::DynamicImage, w: u32, h: u32, focal: Option<u32>)
         pick
     };
 
-    Some(pick.map(|(x, y)| (x * inv_scale, y * inv_scale)))
+    // A contour assembled with the image border may cut straight across
+    // a bright document. Keep the photograph if the apparent edge is
+    // actually a continuous surface with a transverse boundary.
+    if !img.color().has_alpha() && !tuning_enabled() && hull_is_quad(&pick)
+        && cuts_across_sheet(&pick, &soft, dwi, dhi)
+    {
+        if crop_debug() {
+            eprintln!("  [crop] contour crosses paper -> keep frame");
+        }
+        return None;
+    }
+    if let Some(rgb) = colour {
+        let (pixels, _) = rgb.as_raw().as_chunks::<3>();
+        if paper::ambiguous(&full_size(pick), w as f32, h as f32)
+            || !paper::support::credible_fallback(pixels, luma, dwi, dhi, &pick) {
+            if crop_debug() {
+                eprintln!("  [crop] uncertain contour -> keep frame");
+            }
+            return None;
+        }
+    }
+    Some(full_size(pick))
+}
+
+fn cuts_across_sheet(q: &[(f32, f32); 4], luma: &[u8], w: usize, h: usize) -> bool {
+    let touches_frame = q.iter().any(|&(x, y)| {
+        x.min(y).min(w as f32 - x).min(h as f32 - y) <= FRAME_EPS
+    });
+    if !touches_frame {
+        return false;
+    }
+    for side in 0..4 {
+        let (x, y) = q[side];
+        let (u, v) = q[(side + 1) % 4];
+        let (dx, dy) = (u - x, v - y);
+        let step = RING_OFF as f32 / dx.hypot(dy).max(1.);
+        // Sample both sides and the edge. Missing samples provide no vote.
+        // Only a sustained light patch ending abruptly on a dark surface
+        // qualifies. A blank border or a single glint is insufficient.
+        let strip: [i8; EDGE_SUP_SAMPLES] = std::array::from_fn(|i| {
+            let t = (i as f32 + 0.5) / EDGE_SUP_SAMPLES as f32;
+            let mut lo = u8::MAX;
+            let mut hi = 0;
+            for r in [-step, 0., step] {
+                let Some(p) = sample_luma(luma, w, h, x + t * dx - r * dy, y + t * dy + r * dx)
+                else {
+                    return 0;
+                };
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            if lo >= 176 && hi - lo < 24 {
+                1
+            } else if hi < 128 {
+                -1
+            } else {
+                0
+            }
+        });
+        // A diagonal boundary can occupy one mixed sample.
+        if strip.windows(4).any(|s| matches!(s, [1, 1, 1, -1] | [-1, 1, 1, 1]))
+            || strip.windows(5).any(|s| matches!(s, [1, 1, 1, 0, -1] | [-1, 0, 1, 1, 1]))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn region_score(
@@ -678,8 +759,8 @@ fn region_pick_index(hyp: &[Hypothesis]) -> usize {
 }
 
 fn quad_aspect(q: &[(f32, f32); 4]) -> f32 {
-    let w = ((q[1].0 - q[0].0).powi(2) + (q[1].1 - q[0].1).powi(2)).sqrt();
-    let h = ((q[2].0 - q[1].0).powi(2) + (q[2].1 - q[1].1).powi(2)).sqrt();
+    let w = dist(q[0], q[1]) + dist(q[2], q[3]);
+    let h = dist(q[1], q[2]) + dist(q[3], q[0]);
     if w <= 0.0 || h <= 0.0 {
         return 0.0;
     }
@@ -1956,19 +2037,15 @@ fn ring_ink_probe(
     full: &[u8],
     fw: usize,
     fh: usize,
-    scale_up: f32,
     pick: &[(f32, f32); 4],
     base: &[(f32, f32); 4],
     thr: u8,
 ) -> (usize, usize, f32) {
-    if fw < 8 || fh < 8 || full.len() < fw * fh || !(scale_up > 0.0) {
+    if fw < 8 || fh < 8 || full.len() < fw * fh {
         return (0, 0, 0.0);
     }
     let bright = thr.saturating_add(40);
-    let pickf: [(f32, f32); 4] =
-        std::array::from_fn(|i| (pick[i].0 * scale_up, pick[i].1 * scale_up));
-    let basef: [(f32, f32); 4] =
-        std::array::from_fn(|i| (base[i].0 * scale_up, base[i].1 * scale_up));
+    let (pickf, basef) = (*pick, *base);
     let grid = (fw.max(fh) / 500).max(2);
     let ring = (fw.max(fh) / 200).max(4);
     let bmin_x = basef.iter().map(|p| p.0).fold(f32::MAX, f32::min).clamp(0.0, (fw - 1) as f32) as usize;
@@ -3152,6 +3229,26 @@ fn warp(
         return None;
     }
 
+    // Corner residuals alone can be tiny even when the sheet is almost
+    // folded onto a diagonal. The area scale varies as 1 / denominator^3.
+    // The denominator is affine and normalized to +1 at (0,0), so checking
+    // the four corners bounds the whole page. Keep the frame on a pole or
+    // more than 64:1 variation in sampled area. Even at this limit a
+    // stroke at the far end can have just 1/8 the equivalent linear
+    // resolution of one at the near end. Prefer the uncropped original.
+    const MAX_DEPTH_RATIO: f32 = 4.;
+    let depths = dst.map(|(x, y)| h[6] * x + h[7] * y + h[8]);
+    let nearest = depths.into_iter().fold(f32::INFINITY, f32::min);
+    let farthest = depths.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    if gauss_degenerate || !depths.into_iter().all(f32::is_finite)
+        || nearest <= 0. || farthest > MAX_DEPTH_RATIO * nearest
+    {
+        if crop_debug() {
+            eprintln!("  [crop] warp_fallback reason=perspective -> original");
+        }
+        return None;
+    }
+
     let channels = if img.color().has_alpha() { 4 } else { 3 };
     let conversion = match img {
         image::DynamicImage::ImageRgb8(_) | image::DynamicImage::ImageRgba8(_) => 0,
@@ -3211,8 +3308,17 @@ fn sample_warp<const N: usize>(
         for x in 0..dw as usize {
             let fx = x as f32;
             let inv = 1.0 / (h[6] * fx + row_denom);
-            let sx = ((h[0] * fx + row_nx) * inv).clamp(0.0, (sw - 1) as f32);
-            let sy = ((h[3] * fx + row_ny) * inv).clamp(0.0, (sh - 1) as f32);
+            let sx = (h[0] * fx + row_nx) * inv;
+            let sy = (h[3] * fx + row_ny) * inv;
+            // A clipped paper corner can be outside the photograph. Leave
+            // the missing triangle blank instead of smearing the last line
+            // of handwriting across it. Ignore round-off at the sensor.
+            if N == 3 && (sx < -0.5 || sy < -0.5 || sx > sw as f32 + 0.5 || sy > sh as f32 + 0.5) {
+                row[x * N..][..N].fill(255);
+                continue;
+            }
+            let sx = sx.clamp(0.0, (sw - 1) as f32);
+            let sy = sy.clamp(0.0, (sh - 1) as f32);
 
             let xi = (sx.floor() as i32).clamp(0, sw - 2);
             let yi = (sy.floor() as i32).clamp(0, sh - 2);
@@ -3266,6 +3372,79 @@ fn sample_warp<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crop_surface_contour_crosses_sheet_only_with_transverse_contrast() {
+        let (w, h) = (240, 320);
+        let q = [(0., 0.), (200., 0.), (200., 320.), (0., 320.)];
+        let mut image = vec![40; w * h];
+        let check = |pixels: &[u8]| cuts_across_sheet(&q, pixels, w, h);
+        for y in 100..220 {
+            image[y * w..y * w + 200].fill(212);
+        }
+        assert!(!check(&image), "the edge follows the sheet");
+        for y in 100..220 {
+            image[y * w + 200..(y + 1) * w].fill(212);
+        }
+        assert!(check(&image), "the edge crosses the sheet");
+        image.fill(212);
+        assert!(!check(&image), "no transverse contrast");
+        image.fill(40);
+        image[140 * w..150 * w].fill(212);
+        assert!(!check(&image), "isolated glint");
+    }
+
+    #[test]
+    fn crop_surface_prefer_frame_when_one_corner_nearly_flattens() {
+        let image = image::DynamicImage::new_rgb8(360, 360);
+        // For this family the ratio of depths is 360 / (2 * t - 360).
+        // The quadrilaterals are convex, even at a ratio of six.
+        for (t, allowed) in [(210., false), (240., true)] {
+            let mut q = [(0., 0.), (360., 0.), (t, t), (0., 360.)];
+            for _ in 0..4 {
+                assert!(clockwise_page(&q));
+                assert_eq!(warp(&image, &q, None, |_, _| true).is_some(), allowed);
+                q.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
+    fn reject_extreme_perspective_before_resampling() {
+        // Convex and exactly projectable, but the last corner almost lies on
+        // the diagonal. A successful corner fit alone does not protect text.
+        let image = image::DynamicImage::new_rgb8(320, 420);
+        let mut folded = [(0., 0.), (300., 0.), (300., 400.), (60., 96.)];
+        let mut page = [(0., 0.), (300., 0.), (300., 400.), (60., 300.)];
+        for _ in 0..4 {
+            assert!(clockwise_page(&folded));
+            assert!(warp(&image, &folded, None, |_, _| true).is_none());
+            assert!(warp(&image, &page, None, |_, _| true).is_some());
+            folded.rotate_left(1);
+            page.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn review_proxy_corners_and_opposite_sides() {
+        let q = [(0., 0.), (512., 0.), (512., 321.), (0., 321.)];
+        assert_eq!(from_proxy(q, 8000, 5008, 512, 321)[2], (8000., 5008.));
+        assert!(clockwise_page(&q));
+        assert!(!clockwise_page(&[(0., 0.), (100., 0.), (80., 100.), (40., 30.)]));
+        assert!(!clockwise_page(&[(f32::NAN, 0.), q[1], q[2], q[3]]));
+        let mut trapezoid = [(0., 0.), (200., 0.), (200., 270.), (-100., 270.)];
+        let r = quad_aspect(&trapezoid);
+        assert!(r > 0.8 && r < 0.95);
+        trapezoid.rotate_left(2);
+        assert_eq!(quad_aspect(&trapezoid), r);
+    }
+
+    #[test]
+    fn review_clipped_page_distinguishes_acute_from_obtuse() {
+        let page = |y| [(0., 0.), (1000., 0.), (1000., 800.), (200., y)];
+        assert!(!paper::ambiguous(&page(470.), 1000., 800.));
+        assert!(paper::ambiguous(&page(160.), 1000., 800.));
+    }
 
     #[test]
     fn detector_ignores_hidden_gray_before_resampling() {

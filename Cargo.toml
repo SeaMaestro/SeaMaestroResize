@@ -7,7 +7,7 @@ panic = "unwind"
 
 [package]
 name = "SeaMaestro"
-version = "2.5.10"
+version = "2.5.11"
 edition = "2021"
 rust-version = "1.89"
 
@@ -18,7 +18,8 @@ png = "0.18"
 clap = { version = "4.6", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff", "bmp", "gif", "ico", "qoi", "tga", "pnm", "dds", "hdr", "exr", "ff"] }
 rayon = "1.12"
-mozjpeg-sys = { version = "2.2", features = ["icc_io"] }
+mozjpeg-sys = { version = "2.2", features = ["icc_io", "arith_dec"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
 libc = "0.2"
 libavif-sys = { path = "vendor/libavif-sys" }
 libjxl-sys = { path = "vendor/libjxl-sys" }
@@ -42,6 +43,9 @@ jwalk = "0.8"
 tiff = "0.11"
 mimalloc = "0.1"
 resvg = "=0.51.0"
+# Keep the checks before handing off an SVG image consistent with usvg.
+imagesize = "0.15"
+data-url = "0.3"
 subsetter = { version = "0.2.6", default-features = false }
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
 ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["std", "api-24", "directml", "half", "load-dynamic"] }
@@ -62,6 +66,12 @@ path = "src/main.rs"
 [build-dependencies]
 cc = "1"
 vcpkg = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_System_IO",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

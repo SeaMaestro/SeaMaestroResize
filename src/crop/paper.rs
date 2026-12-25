@@ -1,6 +1,8 @@
 //! Page boundaries on the small, oriented detector image. Never read or resample
 //! the original a second time. No assumed paper size, camera make or orientation.
 use super::{dilate_rect, dist, find, homography, label_components, polygon_area, validate};
+mod enclosed;
+pub(super) mod support;
 type Pt = (f32, f32);
 type Quad = [Pt; 4];
 
@@ -618,7 +620,83 @@ fn surface(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, compact: bool) -> O
         || (super::validate_reason(&q, w as f32, h as f32) == Some("aspect")
             && narrow
             && lines.iter().all(|l| l.support > 0.54)))
-    .then_some(q)
+    .then(|| {
+        if seam.is_none() {
+            preserve_clipped_print(q, raw, &mask, gray, w, h)
+        } else {
+            q
+        }
+    })
+}
+
+// A fitted side may leave the sensor before it reaches the binding. Moving
+// just its end onto the sensor rotates the whole line through the margin.
+// Retain the measured perspective only when actual strokes would be lost.
+// Small fitting/padding errors at the frame still snap to the sensor.
+fn preserve_clipped_print(
+    q: Quad,
+    raw: Quad,
+    mask: &[u8],
+    gray: &[u8],
+    w: usize,
+    h: usize,
+) -> Quad {
+    let (wf, hf) = (w as f32, h as f32);
+    let snap = |v: f32, n: f32| {
+        let c = v.clamp(0., n);
+        if (v - c).abs() < 0.02 * n {
+            c
+        } else {
+            v
+        }
+    };
+    let fit = raw.map(|(x, y)| (snap(x, wf), snap(y, hf)));
+    // Only extrapolate the broad end of a trapezoid that actually
+    // crosses both opposite borders. One protruding corner can simply
+    // belong to a bent page, an adjacent book or a spiral.
+    let spans = (0..4).any(|i| {
+        let (a, b) = (fit[i], fit[(i + 1) % 4]);
+        match i {
+            0 => a.0 < 0. && b.0 > wf,
+            1 => a.1 < 0. && b.1 > hf,
+            2 => a.0 > wf && b.0 < 0.,
+            _ => a.1 > hf && b.1 < 0.,
+        }
+    });
+    if !spans
+        || fit.iter().any(|&(x, y)| {
+            !(-0.1 * wf..=1.1 * wf).contains(&x) || !(-0.1 * hf..=1.1 * hf).contains(&y)
+        })
+        || !super::clockwise_page(&fit)
+        || polygon_area(&fit) > 1.06 * polygon_area(&q)
+    {
+        return q;
+    }
+    let mut hits = 0;
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let p = y * w + x;
+            if mask[p] == 0 || gray[p] >= 160 {
+                continue;
+            }
+            let light = gray[p - 2]
+                .min(gray[p + 2])
+                .max(gray[p - 2 * w].min(gray[p + 2 * w]));
+            if light < 130 || light < gray[p] + 24 {
+                continue;
+            }
+            let point = (x as f32 + 0.5, y as f32 + 0.5);
+            let inside =
+                |v: &Quad| (0..4).all(|i| super::cross_f(v[i], v[(i + 1) % 4], point) >= 0.);
+            if !inside(&q) && inside(&fit) {
+                hits += 1;
+                if hits >= 5 {
+                    return fit;
+                }
+            }
+        }
+    }
+    q
 }
 
 // A faint shadow on white, or a distant sheet, may have no isolated mask.
@@ -760,6 +838,36 @@ fn line_score(e: &Edge, x: f32, y: f32) -> Option<(f32, f32)> {
         signal / n,
     ))
 }
+// When overlapping sheets have similar outlines, prefer the one that
+// leaves fewer strokes just outside it. Only small, fully visible sheets
+// have a reliable exterior band. The ranking must not admit weak lines.
+fn outside_detail(q: &Quad, gray: &[u8], w: usize, h: usize) -> f32 {
+    let mut strokes = 0;
+    for i in 0..4 {
+        let (x, y) = q[i];
+        let (dx, dy) = (q[(i + 1) % 4].0 - x, q[(i + 1) % 4].1 - y);
+        let len = dx.hypot(dy);
+        for j in 2..30 {
+            let t = j as f32 / 32.;
+            for r in [4., 7., 10.] {
+                let u = (x + dx * t + r * dy / len) as usize;
+                let v = (y + dy * t - r * dx / len) as usize;
+                if (2..w - 2).contains(&u) && (2..h - 2).contains(&v) {
+                    let p = v * w + u;
+                    let light = gray[p - 2]
+                        .max(gray[p + 2])
+                        .max(gray[p - 2 * w])
+                        .max(gray[p + 2 * w]);
+                    if light > gray[p].saturating_add(8) {
+                        strokes += 1;
+                    }
+                }
+            }
+        }
+    }
+    strokes as f32 / 336.
+}
+
 fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) -> Option<Quad> {
     let g = super::box_blur_gray(gray, w, h, 1);
     let mut tmp = vec![0; w * h];
@@ -772,7 +880,11 @@ fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) 
     let edges: [Vec<Edge>; 4] = std::array::from_fn(|i| boundaries(rgb, &g, &ink, i, w, h));
     let (wf, hf) = (w as f32, h as f32);
     let mut choice = None;
-    let mut best = 2.16;
+    const MIN_SCORE: f32 = 2.16;
+    let mut best = MIN_SCORE;
+    let mut alternate = None;
+    let mut alternate_score = best;
+    let focal = focal.filter(|mm| (10..=200).contains(mm));
     for t in &edges[0] {
         for r in &edges[1] {
             for b in &edges[2] {
@@ -785,7 +897,11 @@ fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) 
                     }) {
                         continue;
                     }
-                    if q[1].0 <= q[0].0 || q[2].1 <= q[1].1 || q[3].0 >= q[2].0 || q[0].1 >= q[3].1
+                    if !super::clockwise_page(&q)
+                        || q[1].0 <= q[0].0
+                        || q[2].1 <= q[1].1
+                        || q[3].0 >= q[2].0
+                        || q[0].1 >= q[3].1
                     {
                         continue;
                     }
@@ -820,11 +936,31 @@ fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) 
                     let p = q.map(|(x, y)| ((x - wf * 0.5) / d, (y - hf * 0.5) / d));
                     let (a, bad) = homography(&[(0., 0.), (1., 0.), (1., 1.), (0., 1.)], &p);
                     let den = a[0].hypot(a[3]).hypot(a[6]) * a[1].hypot(a[4]).hypot(a[7]);
-                    let err = (a[0] * a[1] + a[3] * a[4] + a[6] * a[7]).abs() / den;
-                    if bad || err > 0.106 {
+                    let xy = a[0] * a[1] + a[3] * a[4];
+                    let z = a[6] * a[7];
+                    let err = (xy + z).abs() / den;
+                    if bad || !err.is_finite() {
                         continue;
                     }
-                    let physical = a[0].hypot(a[3]).hypot(a[6]) / a[1].hypot(a[4]).hypot(a[7]);
+                    // With no EXIF, a second candidate may be rectangular under
+                    // a different lens. Solve the orthogonality constraint for
+                    // focal length, but never displace a good nominal match.
+                    let alternative = err > 0.106;
+                    let scale = if alternative {
+                        if focal.is_some() || choice.is_some() || a[6].abs().min(a[7].abs()) < 0.035
+                        {
+                            continue;
+                        }
+                        let s = (-xy / z).sqrt();
+                        if !(10.0..=200.0).contains(&(s * 24.)) {
+                            continue;
+                        }
+                        s
+                    } else {
+                        1.
+                    };
+                    let physical =
+                        a[0].hypot(a[3]).hypot(a[6] * scale) / a[1].hypot(a[4]).hypot(a[7] * scale);
                     let shape = physical.min(1. / physical);
                     let common = ((-0.5)
                         * (((shape - 0.707).abs().min((shape - 0.773).abs())) / 0.039).powi(2))
@@ -840,7 +976,21 @@ fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) 
                         })
                         .sum::<f32>();
                     score += 0.26 * area.sqrt() - off * 2. + 0.36 * min - 4.1 * err + 0.93 * common;
-                    if score > best {
+                    let (winner, threshold) = if alternative {
+                        (&mut alternate, &mut alternate_score)
+                    } else {
+                        (&mut choice, &mut best)
+                    };
+                    if score > MIN_SCORE && (winner.is_none() || score > *threshold) {
+                        if area < 0.28
+                            && q.iter()
+                                .all(|&(x, y)| x.min(y).min(wf - x).min(hf - y) >= 12.)
+                        {
+                            score -= 2. * outside_detail(&q, gray, w, h);
+                            if winner.is_some() && score <= *threshold {
+                                continue;
+                            }
+                        }
                         // A line running through a page can masquerade as an edge. Look
                         // for type extending well beyond it on a similarly bright support.
                         let (mut outside, mut total) = (0usize, 0usize);
@@ -862,12 +1012,12 @@ fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) 
                         if total > 35 && outside * 100 > total * 30 && area > 0.18 {
                             continue;
                         }
-                        best = score;
+                        *threshold = score;
                         let (x, y) = q
                             .iter()
                             .fold((0., 0.), |(x, y), p| (x + p.0 / 4., y + p.1 / 4.));
                         let pad = 0.008 / area.sqrt();
-                        choice = Some(bound(
+                        *winner = Some(bound(
                             q.map(|(u, v)| (u + (u - x) * pad, v + (v - y) * pad)),
                             w,
                             h,
@@ -877,7 +1027,7 @@ fn shadow(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize, focal: Option<u32>) 
             }
         }
     }
-    choice
+    choice.or(alternate)
 }
 // A printed rule can be a stronger edge than a white-on-white page.
 // Widen only the risky end of a boundary close to the sensor.
@@ -956,7 +1106,7 @@ pub(super) fn ambiguous(q: &Quad, w: f32, h: f32) -> bool {
         let dx = u - x;
         let dy = v - y;
         miss |= dx * (h * 0.5 - y) - dy * (w * 0.5 - x) < 0.;
-        let angle = (dx * (a - x) + dy * (b - y)).abs();
+        let angle = dx * (a - x) + dy * (b - y);
         acute |= angle > 0.71 * dx.hypot(dy) * (a - x).hypot(b - y);
     }
     touches >= 2 && (miss || (touches >= 3 && acute))
@@ -1010,6 +1160,11 @@ fn cluttered(rgb: &[[u8; 3]], w: usize, h: usize, q: &Quad) -> bool {
 // A coloured illustration on a printed page also has four sharp sides.
 // Repeated fine strokes on light paper on opposite sides invalidate it.
 fn surrounded_by_print(q: &Quad, gray: &[u8], w: usize, h: usize) -> bool {
+    let [left, right, above, below] = printed_sides(q, gray, w, h);
+    (left && right) || (above && below)
+}
+
+fn printed_sides(q: &Quad, gray: &[u8], w: usize, h: usize) -> [bool; 4] {
     let mut ink = [0; 4];
     let mut count = [0; 4];
     let lo = q.iter().fold((w, h), |(x, y), p| {
@@ -1041,13 +1196,21 @@ fn surrounded_by_print(q: &Quad, gray: &[u8], w: usize, h: usize) -> bool {
             }
         }
     }
-    let dense = |i: usize| ink[i] > 40 && ink[i] * 35 > count[i];
-    (dense(0) && dense(1)) || (dense(2) && dense(3))
+    std::array::from_fn(|i| ink[i] > 40 && ink[i] * 35 > count[i])
 }
 
 // A small sheet may have the same luminance as the desk. Look for an
 // interior peak in chroma, discounted by its frequency near the frame.
-fn tint_mask(rgb: &[[u8; 3]], w: usize, h: usize) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Tint {
+    Normal,
+    Narrow,
+    Interior,
+}
+
+fn tint_mask(rgb: &[[u8; 3]], w: usize, h: usize, mode: Tint) -> Option<Vec<u8>> {
+    let edge = if mode == Tint::Interior { 8 } else { 4 };
+    let radius = if mode == Tint::Narrow { 6 } else { 13 };
     let n = w * h;
     // Each bin covers an 8-level step in red-green and blue-green.
     // Ignore common colours across the frame and isolated peaks.
@@ -1061,7 +1224,7 @@ fn tint_mask(rgb: &[[u8; 3]], w: usize, h: usize) -> Option<Vec<u8>> {
             }
             let a = ((r - g + 84) / 8) as usize;
             let c = ((b - g + 84) / 8) as usize;
-            let vote = if x < w / 4 || x >= w - w / 4 || y < h / 4 || y >= h - h / 4 {
+            let vote = if x < w / edge || x >= w - w / edge || y < h / edge || y >= h - h / edge {
                 -1
             } else {
                 1
@@ -1078,7 +1241,11 @@ fn tint_mask(rgb: &[[u8; 3]], w: usize, h: usize) -> Option<Vec<u8>> {
         .iter()
         .flatten()
         .enumerate()
-        .filter(|(i, _)| density[i / 21][i % 21] * 9 * 4 < n as i32)
+        .filter(|(i, v)| {
+            let count = density[i / 21][i % 21];
+            // Search off-centre only for a colour almost absent on the rim.
+            count * 9 * 4 < n as i32 && (mode != Tint::Interior || **v * 100 >= count * 99)
+        })
         .max_by_key(|(_, p)| **p)?;
     if peak * 9 * 50 < n as i32 {
         return None;
@@ -1103,7 +1270,7 @@ fn tint_mask(rgb: &[[u8; 3]], w: usize, h: usize) -> Option<Vec<u8>> {
         .map(|p| {
             let [r, g, b] = p.map(i32::from);
             let (x, y) = (r - g - u, b - g - v);
-            u8::from(g > 108 && x.abs().max(y.abs()).max((x - y).abs()) <= 13)
+            u8::from(g > 108 && x.abs().max(y.abs()).max((x - y).abs()) <= radius)
         })
         .collect();
     let hits = mask.iter().filter(|&&m| m != 0).count();
@@ -1139,7 +1306,7 @@ fn light_mask(gray: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     (hits * 40 >= w * h && hits * 3 < w * h).then_some(mask)
 }
 
-fn distant(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize) -> Option<(Quad, bool)> {
+fn distant(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize) -> Option<(Quad, usize)> {
     let n = w * h;
     // A colour illustration may be the only saturated region on a
     // monochrome page. On a largely neutral scene search for the light
@@ -1150,11 +1317,22 @@ fn distant(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize) -> Option<(Quad, bo
         .filter(|&&[r, g, b]| r.max(g).max(b) - r.min(g).min(b) < 14)
         .count()
         * 9;
-    let mut mask = if neutral * 4 > n * 3 {
-        light_mask(gray, w, h).or_else(|| tint_mask(rgb, w, h))
+    let mask = if neutral * 4 > n * 3 {
+        light_mask(gray, w, h).or_else(|| tint_mask(rgb, w, h, Tint::Normal))
     } else {
-        tint_mask(rgb, w, h).or_else(|| light_mask(gray, w, h))
+        tint_mask(rgb, w, h, Tint::Normal).or_else(|| light_mask(gray, w, h))
     }?;
+    fit_sheet(rgb, gray, w, h, mask)
+}
+
+fn fit_sheet(
+    rgb: &[[u8; 3]],
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    mut mask: Vec<u8>,
+) -> Option<(Quad, usize)> {
+    let n = w * h;
     // Close small gaps in the print, then break thin bridges.
     let mut tmp = vec![0; n];
     let mut buf = vec![0; n];
@@ -1289,8 +1467,49 @@ fn distant(rgb: &[[u8; 3]], gray: &[u8], w: usize, h: usize) -> Option<(Quad, bo
             w,
             h,
         ),
-        verified == 4,
+        verified,
     ))
+}
+
+// An edge can pivot through a heading while each endpoint moves less
+// than the displacement tolerance. Compare their signed offsets from
+// the original line. Parallel shifts and extensions are not rotations.
+fn edge_pivots(first: &Quad, second: &Quad, tolerance: f32) -> bool {
+    (0..4).any(|i| {
+        let j = (i + 1) % 4;
+        let offset = |p| super::cross_f(first[i], first[j], p);
+        let (a, b) = (offset(second[i]), offset(second[j]));
+        a * b < 0. && (a - b).abs() > tolerance * dist(first[i], first[j])
+    })
+}
+
+// A close luminance fit can run through a logo. Check the narrow strip
+// around each edge for dark strokes flanked by lighter paper along the
+// side. Only defer to a separately supported outline with more clearance.
+fn tight_print(q: &Quad, outer: &Quad, gray: &[u8], w: usize, h: usize) -> bool {
+    (0..4).any(|i| {
+        let j = (i + 1) % 4;
+        let (x, y) = q[i];
+        let (dx, dy) = (q[j].0 - x, q[j].1 - y);
+        let length = dx.hypot(dy);
+        let step = if dx.abs() > dy.abs() { 2 } else { 2 * w };
+        (4..(length as usize).saturating_sub(4)).any(|n| {
+            [-1., 0., 1., 2.].into_iter().any(|r| {
+                let u = x + (dx * n as f32 - r * dy) / length;
+                let v = y + (dy * n as f32 + r * dx) / length;
+                if u < 2. || v < 2. || u >= (w - 2) as f32 || v >= (h - 2) as f32 {
+                    return false;
+                }
+                let k = v as usize * w + u as usize;
+                let light = gray[k - step].min(gray[k + step]);
+                light > 130
+                    && gray[k] < 155
+                    && light > gray[k].saturating_add(12)
+                    && super::cross_f(outer[i], outer[j], (u, v))
+                        > (r + 4.) * dist(outer[i], outer[j])
+            })
+        })
+    })
 }
 
 fn primary(
@@ -1319,16 +1538,26 @@ fn primary(
         * 100
         > w * h * 87;
     let sheet = surface(rgb, gray, w, h, false);
-    if sheet.is_none() || sheet.is_some_and(|q| polygon_area(&q) > 0.65 * (w * h) as f32) {
+    // A light tabletop can form its own large quadrilateral. When it runs
+    // into the frame, also look for an isolated sheet inside it. Keep the
+    // ordinary surface if the inner object is surrounded by printed text.
+    let clipped = sheet.is_some_and(|q| {
+        q.iter()
+            .filter(|&&(x, y)| x.min(w as f32 - x).min(y).min(h as f32 - y) < 1.)
+            .count()
+            >= 2
+    });
+    let large = sheet.is_none_or(|q| polygon_area(&q) > 0.65 * (w * h) as f32);
+    if large || clipped {
         if let Some(q) = surface(rgb, gray, w, h, true) {
-            return Some((
-                if cluttered(rgb, w, h, &q) {
-                    "hold"
-                } else {
-                    "isolated"
-                },
-                q,
-            ));
+            let noisy = cluttered(rgb, w, h, &q);
+            if large
+                || (!noisy
+                    && polygon_area(&q) <= 0.28 * (w * h) as f32
+                    && !surrounded_by_print(&q, gray, w, h))
+            {
+                return Some((if noisy { "hold" } else { "isolated" }, q));
+            }
         }
     }
     if sheet.is_none() || neutral * 100 > w * h * 76 {
@@ -1372,6 +1601,26 @@ pub(super) fn detect(
     h: usize,
     focal: Option<u32>,
 ) -> Option<(&'static str, Quad)> {
+    let pick = page_candidate(rgb, gray, w, h, focal);
+    if w.min(h) < 100 {
+        return pick;
+    }
+    if let Some(("outline" | "distant" | "paper", q)) = pick {
+        if enclosed::inner_grid(&q, rgb, gray, w, h) {
+            return Some(("hold", q));
+        }
+    }
+    let page = enclosed::recover(rgb, gray, w, h, pick).or(pick);
+    support::review(rgb, gray, w, h, page)
+}
+
+fn page_candidate(
+    rgb: &[[u8; 3]],
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    focal: Option<u32>,
+) -> Option<(&'static str, Quad)> {
     let pick = primary(rgb, gray, w, h, focal);
     if w.min(h) < 100 {
         return pick;
@@ -1390,7 +1639,53 @@ pub(super) fn detect(
             return pick;
         }
     }
-    let Some((q, clear)) = distant(rgb, gray, w, h) else {
+    let retry = |mode| fit_sheet(rgb, gray, w, h, tint_mask(rgb, w, h, mode)?);
+    let mut proposal = distant(rgb, gray, w, h);
+    // A broad tint can merge the sheet into a similarly lit table. Retry
+    // only if the main search found no page or followed the sensor border.
+    if proposal.is_none() && matches!(pick, None | Some(("paper", _))) {
+        proposal = [Tint::Narrow, Tint::Interior].into_iter().find_map(|mode| {
+            retry(mode).filter(|(q, edges)| {
+                (*edges == 4 || (mode == Tint::Narrow && matches!(pick, Some(("paper", _)))))
+                    && !cluttered(rgb, w, h, q)
+            })
+        });
+    }
+    // A union of overlapping sheets can give one long diagonal instead
+    // of a page edge. A tighter cluster must agree on centre and scale.
+    if let Some((outer, 0..=2)) = proposal {
+        let skew = |q: &Quad| {
+            (0..4)
+                .map(|i| dist(q[i], q[(i + 1) % 4]) / dist(q[(i + 2) % 4], q[(i + 3) % 4]))
+                .fold(1f32, f32::max)
+        };
+        if pick.is_none() {
+            if let Some((inner, verified)) = retry(Tint::Narrow) {
+                let area = polygon_area(&outer);
+                // A loose cluster can also pick up the corner of the sheet
+                // underneath. Keep the closer fit only if all corners agree
+                // and the reduction does not expose more printed strokes.
+                let close = polygon_area(&inner) < 0.97 * area
+                    && inner
+                        .iter()
+                        .zip(outer)
+                        .all(|(&a, b)| dist(a, b) < area.sqrt() * 0.075)
+                    && outside_detail(&inner, gray, w, h) <= outside_detail(&outer, gray, w, h);
+                if close
+                    || (skew(&outer) > 1.6
+                        && skew(&inner) < 1.45
+                        && (0.65..1.3).contains(&(polygon_area(&inner) / area))
+                        && inner
+                            .iter()
+                            .zip(outer)
+                            .all(|(&a, b)| dist(a, b) < area.sqrt() * 0.6))
+                {
+                    proposal = Some((inner, verified));
+                }
+            }
+        }
+    }
+    let Some((q, edges)) = proposal else {
         return pick;
     };
     if surrounded_by_print(&q, gray, w, h) {
@@ -1401,13 +1696,61 @@ pub(super) fn detect(
     }
     if let Some((kind, prev)) = pick {
         let area = polygon_area(&prev);
+        if kind == "hold" && edges < 3 && area < 0.28 * (w * h) as f32 {
+            // A second sheet can extend the envelope. Do not trim it
+            // unless a tighter colour cluster supports the isolated page.
+            if (1.2..1.5).contains(&(polygon_area(&q) / area))
+                && !surrounded_by_print(&prev, gray, w, h)
+            {
+                if let Some((tight, _)) = retry(Tint::Narrow) {
+                    if tight
+                        .iter()
+                        .zip(prev)
+                        .all(|(&a, b)| dist(a, b) < 0.15 * area.sqrt())
+                    {
+                        // If both ends of a side move together, keep that
+                        // margin rather than risk cutting a column of text.
+                        let moved = |i: usize| dist(tight[i], prev[i]) > 0.10 * area.sqrt();
+                        if (0..4).any(|i| moved(i) && moved((i + 1) % 4)) {
+                            return Some(("distant", tight));
+                        }
+                        return Some(("isolated", prev));
+                    }
+                }
+            }
+        }
         if kind != "hold" && area < 0.30 * (w * h) as f32 {
+            // Prefer coherent colour steps to a shadow reaching away
+            // from the sheet. Conversely a tight colour mask can miss the
+            // white margins, especially where illumination varies.
+            let ratio = polygon_area(&q) / area;
+            let tolerance = area.sqrt() * 0.075;
+            let displaced = q.iter().zip(prev).any(|(&a, b)| dist(a, b) > tolerance);
+            if edges >= 3 && kind == "outline" && (ratio < 0.85 || (displaced && ratio < 1.25)) {
+                return Some(("distant", q));
+            }
+            if edges == 4
+                && kind == "isolated"
+                && (1.0..1.25).contains(&ratio)
+                && (displaced
+                    || edge_pivots(&prev, &q, tolerance)
+                    || tight_print(&prev, &q, gray, w, h))
+            {
+                // Both fits include a safety margin. Use only the observed
+                // edges plus a small allowance for quantisation.
+                let cx = q.iter().map(|p| p.0).sum::<f32>() / 4.;
+                let cy = q.iter().map(|p| p.1).sum::<f32>() / 4.;
+                return Some((
+                    "distant",
+                    q.map(|(x, y)| (x + 0.025 * (cx - x), y + 0.025 * (cy - y))),
+                ));
+            }
             // Keep a close fit. Reconsider a small outline only if the
             // surrounding paper extends materially past the selected sides.
             // With a broken edge (stacked pages, cables) the larger envelope
             // may belong to a second page. Protect the current crop unless
             // at least a third of that envelope was left outside.
-            let expansion = if clear { 1.08 } else { 1.50 };
+            let expansion = if edges == 4 { 1.08 } else { 1.50 };
             if polygon_area(&q) < area * expansion
                 || !q.iter().any(|&(x, y)| {
                     (0..4).any(|i| {
@@ -1430,7 +1773,11 @@ mod tests {
     #[test]
     fn short_profiles_and_extreme_tints_have_defined_results() {
         let edge = Edge {
-            line: Line { k: 0., b: 0., support: 0.75 },
+            line: Line {
+                k: 0.,
+                b: 0.,
+                support: 0.75,
+            },
             profile: vec![Sample::default(); 18],
         };
         for n in 0..=6 {
@@ -1438,7 +1785,7 @@ mod tests {
         }
         assert!(line_score(&edge, 0., 7.).unwrap().0.is_finite());
         for color in [[54, 120, 120], [255, 189, 255], [0, 255, 0]] {
-            let _ = tint_mask(&[color; 256], 16, 16);
+            let _ = tint_mask(&[color; 256], 16, 16, Tint::Normal);
         }
     }
     fn desk(tint: [u8; 3], print: bool, split: bool) -> (Vec<[u8; 3]>, Vec<u8>) {
@@ -1687,5 +2034,215 @@ mod tests {
         let gray: Vec<_> = scene.iter().map(|p| p[1]).collect();
         let (_, q) = detect(&scene, &gray, w, h, None).unwrap();
         assert!(q[0].0 < 38. && q[1].0 > 282. && q[1].1 < 32. && q[3].1 > 210.);
+    }
+}
+
+#[cfg(test)]
+mod crop_quality {
+    use super::*;
+
+    #[test]
+    fn opposite_edge_offsets_can_clip_a_heading() {
+        let page = [(10., 10.), (110., 10.), (110., 90.), (10., 90.)];
+        let mut tilted = page;
+        tilted[0].1 += 5.;
+        tilted[1].1 -= 5.;
+        assert!(edge_pivots(&tilted, &page, 8.));
+        assert!(!edge_pivots(&tilted, &page, 11.));
+        assert!(!edge_pivots(&page, &page.map(|(x, y)| (x, y + 9.)), 8.));
+        assert!(!edge_pivots(&page, &page.map(|(x, y)| (x * 1.2, y)), 8.));
+    }
+
+    #[test]
+    fn clipping_only_yields_to_ink_on_visible_paper() {
+        let (w, h) = (200, 160);
+        let raw = [(42., 15.), (158., 15.), (215., 145.), (-15., 145.)];
+        let clipped = [(25., 15.), (175., 15.), (200., 145.), (0., 145.)];
+        let mask = vec![1; w * h];
+        let mut gray = vec![200; w * h];
+        let correct = |g: &[u8], m: &[u8]| preserve_clipped_print(clipped, raw, m, g, w, h);
+        assert_eq!(correct(&gray, &mask), clipped);
+        for y in 115..121 {
+            gray[y * w + 3] = 44;
+        }
+        assert_eq!(correct(&gray, &vec![0; w * h]), clipped);
+        assert_eq!(correct(&gray, &mask), raw);
+        let mut far = raw;
+        far[2].0 = 242.;
+        assert_eq!(
+            preserve_clipped_print(clipped, far, &mask, &gray, w, h),
+            clipped
+        );
+    }
+
+    #[test]
+    fn missing_corner_never_replicates_print() {
+        let matrix = [1., 0., -2., 0., 1., 0., 0., 0., 1.];
+        let row = super::super::sample_warp::<3>(&[60; 48], (4, 4), 5, 1, &matrix);
+        assert_eq!(&row[..6], &[255; 6]);
+        assert_eq!(&row[6..], &[60; 9]);
+    }
+
+    #[test]
+    fn overlapping_outline_should_not_run_through_strokes() {
+        let mut gray = vec![204; 160 * 160];
+        for y in 45..110 {
+            gray[y * 160 + 84] = 60;
+        }
+        let short = [(30., 30.), (80., 30.), (80., 130.), (30., 130.)];
+        let full = [(30., 30.), (100., 30.), (100., 130.), (30., 130.)];
+        assert!(outside_detail(&short, &gray, 160, 160) > outside_detail(&full, &gray, 160, 160));
+    }
+
+    #[test]
+    fn touching_print_needs_a_second_edge_with_more_room() {
+        let first = [(20., 20.), (110., 20.), (110., 110.), (20., 110.)];
+        let second = [(20., 13.), (110., 13.), (110., 110.), (20., 110.)];
+        let mut gray = vec![215; 128 * 128];
+        assert!(!tight_print(&first, &second, &gray, 128, 128));
+        for y in 19..=25 {
+            gray[y * 128 + 60] = 82;
+        }
+        assert!(tight_print(&first, &second, &gray, 128, 128));
+        assert!(!tight_print(&first, &first, &gray, 128, 128));
+        assert!(!tight_print(&second, &first, &gray, 128, 128));
+    }
+
+    #[test]
+    fn interior_colour_requires_a_printed_page() {
+        let (w, h) = (400, 300);
+        for printed in [false, true] {
+            let mut pixels = vec![[173, 144, 130]; w * h];
+            for y in 75..221 {
+                for x in 248..340 {
+                    let line = printed && y % 12 == 5 && (260..330).contains(&x);
+                    pixels[y * w + x] = if line { [40; 3] } else { [180, 180, 212] };
+                }
+            }
+            let gray: Vec<_> = pixels.iter().map(|p| p[1]).collect();
+            let mask = tint_mask(&pixels, w, h, Tint::Interior).unwrap();
+            let sheet = fit_sheet(&pixels, &gray, w, h, mask);
+            assert_eq!(sheet.is_some(), printed);
+            if let Some((q, _)) = sheet {
+                assert!(dist(q[0], (248., 75.)) < 7. && dist(q[2], (340., 221.)) < 7.);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod crop_closed {
+    use super::*;
+
+    // The upper part of the receipt and the desk share a dim pool of light.
+    // The paper is bluer, but the contrast reverses along the page.
+    fn receipt(print: bool) -> (Vec<[u8; 3]>, Vec<u8>) {
+        let mut pixels = Vec::new();
+        let mut luma = Vec::new();
+        for y in 0..400 {
+            for x in 0..300 {
+                let light = 40 + (80 * y / 400) as u8;
+                let mut rgb = [light + 14, light + 3, light];
+                if (82..218).contains(&x) && (68..332).contains(&y) {
+                    let ink =
+                        print && (95..206).contains(&x) && (82..320).contains(&y) && y % 14 < 2;
+                    let v = if ink { light - 30 } else { light };
+                    rgb = [v, v + 1, v + 17];
+                }
+                pixels.push(rgb);
+                luma.push(rgb[1]);
+            }
+        }
+        (pixels, luma)
+    }
+
+    #[test]
+    fn finds_dark_receipt_across_a_gradient() {
+        let (rgb, gray) = receipt(true);
+        let (kind, q) = detect(&rgb, &gray, 300, 400, None).expect("missing receipt");
+        assert_ne!(kind, "hold");
+        for (a, b) in q
+            .into_iter()
+            .zip([(82., 68.), (218., 68.), (218., 332.), (82., 332.)])
+        {
+            assert!(dist(a, b) < 6., "{kind} {q:?}");
+        }
+    }
+
+    #[test]
+    fn blank_panel_is_not_print() {
+        let (rgb, gray) = receipt(false);
+        assert!(enclosed::recover(&rgb, &gray, 300, 400, None).is_none());
+    }
+
+    #[test]
+    fn leave_two_complete_pages_alone() {
+        let (w, h) = (400, 320);
+        let mut rgb = vec![[106; 3]; w * h];
+        for y in 50..270 {
+            for x in (40..180).chain(220..360) {
+                let ink = y % 13 < 2 && (54..165).contains(&(x % 180));
+                rgb[y * w + x] = [if ink { 40 } else { 230 }; 3];
+            }
+        }
+        let gray: Vec<_> = rgb.iter().map(|p| p[1]).collect();
+        assert!(enclosed::recover(&rgb, &gray, w, h, None).is_none());
+    }
+
+    #[test]
+    fn picks_complete_sheet_beside_partial_neighbours() {
+        let (w, h) = (400, 320);
+        let mut rgb = vec![[115, 72, 46]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if (y < 87 && (x < 173 || x > 272))
+                    || ((145..265).contains(&x) && (124..290).contains(&y))
+                {
+                    rgb[y * w + x] =
+                        if y % 12 < 2 && (158..252).contains(&x) && (139..279).contains(&y) {
+                            [70; 3]
+                        } else {
+                            [237; 3]
+                        };
+                }
+            }
+        }
+        let gray: Vec<_> = rgb.iter().map(|p| p[1]).collect();
+        let (_, q) = detect(&rgb, &gray, w, h, None).expect("no separate page");
+        for (a, b) in q
+            .into_iter()
+            .zip([(145., 124.), (265., 124.), (265., 290.), (145., 290.)])
+        {
+            assert!(dist(a, b) < 7., "{q:?}");
+        }
+    }
+
+    #[test]
+    fn keep_print_above_a_grid_only_when_there_is_no_desk_edge() {
+        let (w, h) = (300, 400);
+        let q = [(40., 70.), (260., 70.), (260., 340.), (40., 340.)];
+        let mut rgb = vec![[220; 3]; w * h];
+        let check = |rgb: &[[u8; 3]]| {
+            let g: Vec<_> = rgb.iter().map(|p| p[1]).collect();
+            enclosed::inner_grid(&q, rgb, &g, w, h)
+        };
+        for y in 70..341 {
+            for x in 40..261 {
+                if x == 40 || x == 260 || y == 70 || y == 340 || x == 180 {
+                    rgb[y * w + x] = [50; 3];
+                }
+            }
+        }
+        assert!(!check(&rgb));
+        for x in 55..245 {
+            rgb[30 * w + x] = [60; 3];
+        }
+        assert!(check(&rgb));
+        for y in 0..h {
+            for x in 0..40 {
+                rgb[y * w + x] = [45; 3];
+            }
+        }
+        assert!(!check(&rgb));
     }
 }

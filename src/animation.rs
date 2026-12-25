@@ -1054,13 +1054,13 @@ fn process(
                 path.display()
             );
             let svg = if looks_like_svg(&raw) {
-                Some(parse_svg(&raw, Some(path))?)
+                Some(parse_svg_for_render(&raw, Some(path))?)
             } else {
                 None
             };
             let render = svg
                 .as_ref()
-                .map(|s| svg_render_dims((s.width, s.height), c));
+                .map(|s| parsed_svg_dims(s, c));
             #[cfg(feature = "bg")]
             let frame = cut_frame_config(c, _pb, i);
             #[cfg(feature = "bg")]

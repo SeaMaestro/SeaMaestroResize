@@ -40,6 +40,51 @@ fn invisible_rgb_cannot_change_visible_scan_pixels() {
     }
 }
 
+#[test]
+fn scan_colour_on_lit_paper_keeps_sixteen_bit_gradient_and_alpha() {
+    use image::{DynamicImage, ImageBuffer, Rgba};
+    for paper in [[60000u16, 52000, 42000], [42000, 52000, 60000]] {
+        let doc = ImageBuffer::from_fn(512, 320, |x, y| {
+            let rgb = if (128..384).contains(&x) && (64..256).contains(&y) {
+                [5100, 13000 + (x * 53) as u16, 56000]
+            } else {
+                paper.map(|v| (u32::from(v) * (768 + y / 2) / 1024) as u16)
+            };
+            Rgba([rgb[0], rgb[1], rgb[2], (41000 + 7 * x + y) as u16])
+        });
+        let out = smart_scan(DynamicImage::ImageRgba16(doc.clone()));
+        let out = out.as_rgba16().unwrap();
+        assert!(out.pixels().zip(doc.pixels()).all(|(a, b)| a[3] == b[3]));
+        for y in 64..256 {
+            assert!(out.get_pixel(48, y).0[..3].iter().all(|&v| v > 64000));
+        }
+        let mid = out.get_pixel(256, 144);
+        assert!(mid[2] > 60000 && mid[0] < 6000);
+        assert!(out.get_pixel(310, 144)[1] > out.get_pixel(200, 144)[1] + 3000);
+        assert!((200..310).any(|x| out.get_pixel(x, 144)[1] % 257 != 0));
+    }
+}
+
+#[test]
+fn small_sheet_on_a_differently_lit_desk_stays_white() {
+    use image::{DynamicImage, ImageBuffer, Rgb};
+    for left in [32, 160, 288] {
+        for (paper, desk) in [([158u8, 195, 220], [220, 195, 158]),
+                              ([220, 195, 158], [158, 195, 220])] {
+            let photo = ImageBuffer::from_fn(512, 384, |x, y| {
+                let on_page = (left..left + 192).contains(&x) && (96..288).contains(&y);
+                if !on_page { return Rgb(desk); }
+                if y % 16 == 0 { Rgb([18; 3]) } else { Rgb(paper) }
+            });
+            let out = smart_scan(DynamicImage::ImageRgb8(photo)).into_rgb8();
+            for x in left + 64..left + 128 {
+                assert!(out.get_pixel(x, 185).0.iter().all(|&v| v >= 250));
+                assert!(out.get_pixel(x, 192).0.iter().all(|&v| v < 16));
+            }
+        }
+    }
+}
+
 const DOWNSAMPLE: usize = 16;
 const BLUR_RADIUS: usize = 2;
 const BLACK_PT: f32 = 0.25;
@@ -156,6 +201,7 @@ fn scan_planes<T: ScanSample>(buf: &mut [T], w: usize, h: usize, ch: usize, ncol
         }
     }
 
+    preserve_tile_colour(&mut bg_small, ncolor);
     let bg_blur = box_blur_chan(&bg_small, bg_w, bg_h, ncolor, ncolor, BLUR_RADIUS);
 
     let inv_range = 1.0 / (WHITE_PT - BLACK_PT);
@@ -188,6 +234,41 @@ fn scan_planes<T: ScanSample>(buf: &mut [T], w: usize, h: usize, ch: usize, ncol
             }
         }
     });
+}
+
+// Bright in all three channels is better evidence of the illuminant
+// than brightness in a single channel. Avoid a hard selection of white tiles.
+fn preserve_tile_colour<T: ScanSample>(tiles: &mut [T], ncolor: usize) {
+    if ncolor != 3 { return; }
+    let max = T::MAX as f64;
+    let mut paper = [0.0_f64; 3];
+    for tile in tiles.chunks_exact(3) {
+        let low = tile[0].value().min(tile[1].value()).min(tile[2].value());
+        let weight = (low as f64 / max).powi(4);
+        for (sum, channel) in paper.iter_mut().zip(tile) {
+            *sum += weight * channel.value() as f64;
+        }
+    }
+    let peak = paper[0].max(paper[1]).max(paper[2]);
+    let white = paper.map(|v| v / peak.max(f64::MIN_POSITIVE));
+    for tile in tiles.chunks_exact_mut(3) {
+        let rgb = [tile[0].value() as f64, tile[1].value() as f64, tile[2].value() as f64];
+        let high = rgb[0].max(rgb[1]).max(rgb[2]);
+        let low = rgb[0].min(rgb[1]).min(rgb[2]);
+        // Discount a shared colour cast. Never boost neutral ink or shade.
+        let residual: [f64; 3] = std::array::from_fn(|i| rgb[i] - white[i] * high);
+        let hi = residual[0].max(residual[1]).max(residual[2]);
+        let lo = residual[0].min(residual[1]).min(residual[2]);
+        let chroma = (hi - lo).min(high - low) / max;
+        let t = (4.0 * chroma - 0.5).clamp(0.0, 1.0);
+        // A slight cast is weak evidence of print, even under a different light.
+        let saturation = (high - low) / high.max(1.0);
+        let s = (4.0 * saturation - 1.0).clamp(0.0, 1.0);
+        let weight = t * t * (3.0 - 2.0 * t) * s * s * (3.0 - 2.0 * s);
+        for (channel, value) in tile.iter_mut().zip(rgb) {
+            *channel = T::sample((value + weight * (high - value)).round() as u32);
+        }
+    }
 }
 
 fn luma<T: ScanSample>(row: &[T], x: usize, ch: usize, ncolor: usize) -> u32 {

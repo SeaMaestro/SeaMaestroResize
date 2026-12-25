@@ -400,7 +400,10 @@ impl<W: Write> PdfSink<W> {
                 .map(|(_, i)| *i)
                 .ok_or_else(|| anyhow::anyhow!("shading '{}' not found", pat.shading))?;
             let shading = vp.shadings.iter().find(|s| s.name == pat.shading).unwrap();
-            let m = scale_pattern_matrix(shading.matrix, sx, sy);
+            // A Form's default user space already includes the CTM at Do.
+            let m = if pat.in_form { shading.matrix } else {
+                scale_pattern_matrix(shading.matrix, sx, sy)
+            };
 
             let id = self.alloc_id();
             pat_refs.push((pat.name.clone(), id));
@@ -591,12 +594,20 @@ impl<W: Write> PdfSink<W> {
     }
 
     fn write_text_font(&mut self, font: &FontRes) -> Result<u32> {
-        let base = format!("SeaMaestro{}", font.name);
         let to_unicode_id = self.alloc_id();
         let fontfile_id = self.alloc_id();
         let desc_id = self.alloc_id();
         let cidfont_id = self.alloc_id();
         let type0_id = self.alloc_id();
+        // Resource names restart on each page. Object numbers are document-wide.
+        let mut number = type0_id;
+        let mut prefix = [b'A'; 6];
+        for letter in prefix.iter_mut().rev() {
+            *letter += (number % 26) as u8;
+            number /= 26;
+        }
+        anyhow::ensure!(number == 0, "PDF subset name space exhausted");
+        let base = format!("{}+SeaMaestro{}", std::str::from_utf8(&prefix)?, font.name);
 
         let u1000 = 1000.0 / font.upem as f32;
         let b = font.bbox;
@@ -692,9 +703,20 @@ impl<W: Write> PdfSink<W> {
             format!("{} 0 R", func_id)
         } else {
             let mut sub_refs: Vec<String> = Vec::with_capacity(n - 1);
-            for i in 0..n - 1 {
-                let (_, c0) = sh.stops[i];
-                let (_, c1) = sh.stops[i + 1];
+            let mut bounds = Vec::new();
+            for pair in sh.stops.windows(2) {
+                let (left, c0) = pair[0];
+                let (right, c1) = pair[1];
+                anyhow::ensure!(left <= right, "Unordered gradient stops");
+                // Drop empty intervals at PDF precision, retaining the different
+                // colours on either side of a hard stop.
+                let start = fmt_num(left);
+                if start == fmt_num(right) {
+                    continue;
+                }
+                if !sub_refs.is_empty() {
+                    bounds.push(start);
+                }
                 let sub_id = self.alloc_id();
                 self.begin_obj(sub_id)?;
                 self.raw(&Self::function2_dict(c0, c1))?;
@@ -702,14 +724,8 @@ impl<W: Write> PdfSink<W> {
                 sub_refs.push(format!("{} 0 R", sub_id));
             }
 
-            let mut bounds: Vec<String> = Vec::new();
-            for (off, _) in &sh.stops[1..n - 1] {
-                bounds.push(fmt_num(*off));
-            }
-            let mut encode: Vec<String> = Vec::with_capacity((n - 1) * 2);
-            for i in 0..(n - 1) * 2 {
-                encode.push(if i % 2 == 0 { "0".to_string() } else { "1".to_string() });
-            }
+            anyhow::ensure!(!sub_refs.is_empty(), "Empty gradient domain");
+            let encode = vec!["0 1"; sub_refs.len()];
 
             let stitch_id = self.alloc_id();
             self.begin_obj(stitch_id)?;
@@ -811,6 +827,23 @@ mod tests {
 
     use super::{page_pdf, page_points, scale_pattern_matrix, single_page_pdf, PdfPage};
     use crate::config_default;
+
+    #[test]
+    fn audit4_stitching_omits_empty_intervals_but_keeps_both_colours() {
+        let red = [1., 0., 0.];
+        let blue = [0., 0., 1.];
+        let mut bytes = Vec::new();
+        let mut pdf = super::PdfSink::new(&mut bytes).unwrap();
+        pdf.write_shading(&super::ShadingRes {
+            name: "Sh0".into(), kind: 2, coords: [0.; 6], matrix: [0.; 6],
+            stops: vec![(0., blue), (1e-10, red), (0.5, red), (0.5, blue), (1., blue), (1., red)],
+        }).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Bounds [0.5]"));
+        assert_eq!(text.matches("/FunctionType 2").count(), 2);
+        assert!(text.contains("/C0 [1 0 0] /C1 [1 0 0]"));
+        assert!(text.contains("/C0 [0 0 1] /C1 [0 0 1]"));
+    }
 
     fn cfg(w: Option<f64>, h: Option<f64>) -> crate::Config {
         let mut c = config_default();
