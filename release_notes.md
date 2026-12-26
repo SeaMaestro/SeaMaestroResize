@@ -1,5 +1,56 @@
 <!-- Only the first block before the divider is published. Keep the general Discussions link here. The release workflow creates a discussion and inserts its URL on GitHub. -->
 
+## SeaMaestro v2.6.0-dev.6
+
+### Turn local videos into GIFs, animated WebP or animated PNG
+
+Drop a recording on `SeaMaestro_video.exe` or `SeaMaestroCut_video.exe`.
+By default each video produces one GIF at the original display size and 10 fps.
+Rename a copy to `SeaMaestro_video_webp.exe` for animated WebP or
+`SeaMaestro_video_png.exe` for a single full-colour animated PNG.
+Use `speed2x` for double speed or `speed0.5x` for slow motion.
+Try `SeaMaestro_video_1280_fps15.exe` for a smaller frame with smoother motion.
+
+```powershell
+.\SeaMaestro.exe --video demo.mp4 --start 12.5 --duration 6 --output excerpt.gif
+.\SeaMaestro.exe --video demo.mp4 --format webp --lossless --start 10 --duration 6 --speed 2
+.\SeaMaestro.exe --video demo.mp4 --format png --duration 5 --size 1280
+```
+
+The banner shows the active video settings. The console shows the original
+file size and video length, gives an example at the prompts and compares
+the source and output sizes after saving. For a long recording, type
+`all` at the start prompt for the entire video, or enter a start time
+and duration. Press Enter twice for the first 15 seconds. You can correct
+a mistyped time in the same window. For batch jobs, specify a duration or
+`--duration all` to include videos longer than 30 seconds. A folder in
+ordinary photo mode continues to ignore movies.
+Open a video preset without a file for help. Recordings with audio extending
+past the video keep the final picture until the end of the clip.
+
+Video decoding uses Windows Media Foundation and the codecs on your PC.
+MP4/H.264 is the recommended starting point. Clip times refer to the original
+recording. Six seconds at double speed play in three seconds. Output is silent.
+For screen recordings, the GIF encoder reuses unchanged areas and can
+compress several frames in parallel within its memory budget.
+GIF has limited colour. APNG can get large and some viewers show only the
+first picture. Try a browser for playback. Use Ctrl+C to cancel during conversion.
+
+SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
+
+SHA-256 (cut build, SeaMaestroCut.exe): TO_BE_FILLED
+
+Size: TO_BE_FILLED MB (PE executable, 64-bit)
+
+VirusTotal (light build): TO_BE_FILLED
+
+VirusTotal (cut build): TO_BE_FILLED
+
+[Discussion and feedback](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+· [MIT license](https://github.com/SeaMaestro/SeaMaestroResize/blob/main/LICENSE)
+
+---
+
 ## SeaMaestro v2.5.11
 
 ### Document photos · straighter pages and fewer clipped lines

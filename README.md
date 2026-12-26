@@ -115,6 +115,12 @@ SeaMaestro runs on Windows x64. Use drag and drop, a renamed EXE or the
 command line. There is no graphical editor. The Cut download includes the
 model and inference libraries. Both downloads are unsigned.
 
+## Preview · video to GIF, WebP or animated PNG
+
+The **2.6.0-dev.6** working builds of Light and Cut can turn a screen recording
+into a GIF, animated WebP or animated PNG (APNG). Published 2.5.11 downloads still have the photo and
+animation commands only. [Video instructions](#video)
+
 ## Changes in 2.5.11
 
 - Crop detects the page before resizing. Scan retains more colour in
@@ -268,6 +274,109 @@ file, use `SeaMaestro_baseline.exe` or `--baseline`. For Cut, select JPEG too
   resizes every frame and still gives you JPEGs at quality 85. Add a format
   to choose a different result. A still photo stays a single image.
 
+<a id="video"></a>
+<details>
+<summary><b>Video • make one animation per recording (development builds)</b></summary>
+
+Rename a copy to `SeaMaestro_video.exe` and drop a short MP4 onto it.
+`demo.mp4` makes `demo.gif` next to it. If the name is taken, the next
+automatic name is `demo_1.gif`. For smaller files try `SeaMaestro_video_1280.exe`.
+For more motion try `SeaMaestroCut_video_960_fps15.exe`. Both editions use the
+same video path. The Cut name alone never runs background removal on video.
+
+| Drop your recording on a copy named | Result |
+|---|---|
+| `SeaMaestro_video.exe` | GIF at the video's display size and 10 fps |
+| `SeaMaestro_video_webp.exe` | Animated WebP at quality 85 |
+| `SeaMaestro_video_webp_lossless.exe` | Animated WebP without additional colour loss |
+| `SeaMaestro_video_png.exe` | One animated `.png` file with full colour |
+| `SeaMaestro_video_1280_speed2x.exe` | GIF at double speed with a 1280 px long edge |
+
+Open an animated PNG in a browser if your photo viewer shows a still picture.
+`png` and `apng` mean the same thing in video mode. To make a WebP or PNG,
+select the format in the EXE name or with `--format` even when using `--output`.
+
+```powershell
+.\SeaMaestro.exe --video demo.mp4
+.\SeaMaestro.exe --video demo.mp4 --format webp --quality 90 --output motion.webp
+.\SeaMaestro.exe --video demo.mp4 --format png --start 10 --duration 6 --speed 2 --output fast.png
+.\SeaMaestro.exe --video demo.mp4 --start 12.5 --duration 6 --size 1280 --fps 15 --output excerpt.gif
+.\SeaMaestroCut.exe --video .\recordings --duration 10 --size 960 --nopause
+```
+
+- **Keep the default size for small text.** Default output uses the displayed
+  dimensions, including rotation and pixel aspect ratio. An explicit size can
+  enlarge the image. Use a long edge, width, height, percentage or cover size
+  as for photos. `--size 0` clears a size in the EXE name.
+- **Pick a time range.** Files up to 30 seconds run immediately at 10 fps.
+  When you open one longer video, the banner shows the mode, frame rate,
+  loop count and size. The next line shows the source file size and length.
+  At **Start**, type `all` for the whole recording. For a clip from 0:10 to
+  0:16, enter `10`, press Enter, then enter `6` at **Duration** and press
+  Enter again. The equivalent command-line options are `--start 10 --duration 6`.
+  Type `all` at **Duration** to keep everything from your chosen start.
+  Press Enter twice for the first 15 seconds. If you mistype a time, the prompt
+  repeats. The final sizes compare the entire input file with the saved animation.
+  Times accept seconds, `m:ss` or
+  `h:mm:ss` with an optional decimal point or comma. A duration extending
+  past the end stops there. A start beyond the end is an error.
+- **Automate safely.** A batch, redirected console or `--nopause` never asks
+  for the interval. Use `--duration 10` for up to 10 seconds per file or
+  `--duration all` for full length. Without a duration, long or unknown-length
+  inputs are skipped and the command reports failure after processing the rest.
+  Large dimensions or long clips can use gigabytes of disk. Watch the size
+  counter and press Ctrl+C to cancel. Completed files stay in place.
+- **Folders keep the usual output layout.** Only explicit video mode looks
+  for movies in folders. It ignores photos there and rejects an explicit mix
+  of images and movies. A batch takes an output directory. A single explicit
+  output file can replace a previous result. Keep original inputs separate.
+- **Change speed.** Choose the start and duration in the source recording.
+  Six seconds at `--speed 2` take three seconds to play. Use `--speed 0.5` for
+  slow motion. Factors from 0.01 to 100 accept up to three decimal places.
+  Use `speed2.6x` or `speed2,6x` in a preset. Keep neighboring numbers
+  separate, e.g. `fps15_1280`. Use `1280x720` for exact dimensions.
+  `--fps` is the sampling rate of the output.
+  Slowing down repeats existing pictures without inventing intermediate ones.
+  Allow at least 20 ms of playback. Fast playback can skip short events.
+- **Measure processing time.** Add `--profile` for video stage times in
+  milliseconds. `samples` counts selected source pictures. `submit_drain`
+  includes waiting for the encoder to finish. GIF palette mapping, changed
+  areas and compression are timed separately. `reused_blocks` counts groups
+  of up to 64 pixels that kept their palette indices. `depth` is the GIF
+  queue limit (1–3 frames, depending on memory, frame size and CPU threads).
+  With room for more than one frame, the encoder also keeps the previous
+  mapping while testing a new palette. `wait` measures time waiting for
+  compressed frames. `lzw_write` includes
+  overlapping work on multiple frames, so adding the stage times would
+  overcount. Use the final `--video` time for the whole conversion.
+- **Timing and colour.** The sample grid follows presentation timestamps.
+  Identical displays can share one frame. GIF uses hundredths of a second.
+  WebP and APNG use milliseconds.
+  When a complete recording ends with a still image or a longer audio track,
+  the final picture stays on screen for the remaining presentation time.
+  An event shorter than one sampling interval can be missed. Try `--fps 15`
+  for smoother movement or `--fps 30` for brief click indicators. Even at
+  30 fps a short flash between samples can disappear. GIF limits each
+  palette to 256 colours, so gradients can show bands. No audio is copied.
+- **Options.** Use `--loop`, `--bw`, `--sharpen`, `--name`, `--output` or
+  `--format gif|webp|png|apng`. For WebP use either `--quality` or `--lossless`.
+  The WebP container must stay below 4 GiB and its sides at or below 16383 px.
+  APNG can get large. For a smaller output, try a shorter clip or `--size 1280`
+  on a large screen recording. Photo-only options, `--cut`, `--frames`,
+  `--animate`, `--delay`, print sizes and `--max` conflict with video mode.
+- **Compatibility.** Local files only. Windows Media Foundation opens the
+  first video stream using installed codecs. Try MP4/H.264 first. Other
+  candidates include MOV, M4V, MKV, WebM, AVI, WMV, ASF, TS, M2TS, MTS,
+  3GP, 3G2, MPG and MPEG. Container support depends on Windows and the
+  encoded tracks. Recognized HDR (PQ/HLG) and changing frame sizes are
+  unsupported. Without colour metadata, NV12 uses a limited-range fallback
+  and BT.709 for HD or BT.601 for SD. Windows N may need the Media Feature
+  Pack. Network paths, junctions and symlinks are rejected. A synced folder
+  can be used if Windows can supply the file locally.
+  No external video executable is required.
+
+</details>
+
 <a id="animation"></a>
 <details>
 <summary><b>Animation • resize, create and extract frames</b></summary>
@@ -386,8 +495,8 @@ means a directory.
 
 ## CLI options & EXE rename
 
-Every option has two spellings: a CLI flag (`--flag`) and an exe-name token
-(no `--`). Drop the `--` and write the word into the file name — that is all.
+Many options have both a CLI flag (`--flag`) and a matching EXE name token
+(`flag`). Video start and duration are command-line options only.
 Use spaces, hyphens, underscores or no separator. For example,
 `SeaMaestro GIF delay500.exe`, `SeaMaestro-GIF-delay500.exe`,
 `SeaMaestro_GIF_delay500.exe` and `SeaMaestroGIFdelay500.exe` all set the
@@ -403,6 +512,11 @@ while `100pctPNG` means 100 percent and PNG.
 | `--dpi <1..10000>` | `dpi150` | Print resolution used by cm/mm sizes and `--trim` mm/cm margins (default 300) |
 | `--quality <1..100>` | `q85` | Quality, default 85. JPEG XL at 100 uses lossless compression. |
 | `--format webp\|jpg\|png\|apng\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token (`jpeg`, `tif` too) | Output format; jpeg by default, png with `cut` |
+| `--video` | `video` | One animation per local movie, GIF by default, also WebP or APNG |
+| `--fps 15` | `fps15` | Output samples per second, 1–30, default 10 |
+| `--speed 2.6` | `speed2.6x` | Playback speed, 0.01–100, default 1 |
+| `--start 1:20.5` | — | Start at 80.5 seconds |
+| `--duration 6` / `--duration all` | — | Up to 6 seconds or the remaining video |
 | `--animate` | `animate` | Create a slideshow or request animated WebP or PNG |
 | `--delay 1000` | `delay1000` | Milliseconds per frame. Photos default to 1000 ms (1 second). GIF step 10 ms |
 | `--loop 3` | `loop3` | Play three times. Use 0 for continuous playback |

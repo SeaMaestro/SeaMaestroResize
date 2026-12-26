@@ -225,6 +225,11 @@ pub(crate) fn manual(lang: Lang, cut: bool, framed: bool) -> String {
     h.row("delay500", "--delay 500", anim[1]);
     h.row("loop0", "--loop 0", anim[2]);
     h.row("frames", "--frames", anim[3]);
+    h.text(crate::animation::video::help(lang));
+    h.text("SeaMaestro_video.exe · --video --fps 1…30 · --start 1:20 --duration 15 / all");
+    h.text("SeaMaestro_video_960_fps15.exe · --video --size 960 --fps 15");
+    h.text("SeaMaestro_video_webp_speed2x.exe · --video --format webp --speed 2");
+    h.text("SeaMaestro_video_png.exe · --video --format png (APNG) · --speed 0.5 / 1 / 2.6");
     if cut { h.row("cut", "--cut", anim[6]); }
     h.text(match lang {
         Lang::En => "One clip, JPG / PNG / WebP. The filename becomes a prefix for numbered frames.",

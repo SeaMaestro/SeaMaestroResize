@@ -18,6 +18,24 @@ pub(crate) fn ignored_tokens() -> Vec<String> {
 
 pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
     let t = token.to_lowercase();
+    if t == "video" {
+        config.motion.video.enabled = true;
+        return true;
+    }
+    if let Some(value) = t.strip_prefix("speed") {
+        if let Some(n) = value.strip_suffix('x').and_then(crate::animation::video::parse_speed) {
+            config.motion.video.speed = Some(n);
+            return true;
+        }
+        return false;
+    }
+    if let Some(value) = t.strip_prefix("fps") {
+        if let Ok(n @ 1..=30) = value.parse::<u8>() {
+            config.motion.video.fps = Some(n);
+            return true;
+        }
+        return false;
+    }
     if let Some(value) = t.strip_prefix("delay") {
         if let Ok(ms @ 1..=655350) = value.parse::<u32>() {
             config.motion.delay = Some(ms);
@@ -358,16 +376,22 @@ impl Config {
 }
 
 fn stem_tokens(stem: &str) -> Vec<String> {
-    let chars: Vec<char> = stem.chars().collect();
-    let cleaned: String = chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            if c == '.'
+    // Comma still separates photo presets (e.g. 1280,720). Accept a decimal
+    // comma only within the self-delimiting speed<number>x video token.
+    let speed_comma = |i: usize| {
+        let left = stem[..i].trim_end_matches(|c: char| c.is_ascii_digit());
+        let right = stem[i + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+        left.get(left.len().saturating_sub(5)..).is_some_and(|s| s.eq_ignore_ascii_case("speed"))
+            && right.starts_with(['x', 'X'])
+    };
+    let bytes = stem.as_bytes();
+    let cleaned: String = stem.char_indices()
+        .map(|(i, c)| {
+            if (c == '.' || (c == ',' && speed_comma(i)))
                 && i > 0
-                && i + 1 < chars.len()
-                && chars[i - 1].is_ascii_digit()
-                && chars[i + 1].is_ascii_digit()
+                && i + 1 < bytes.len()
+                && bytes[i - 1].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit()
             {
                 '.'
             } else if "_-.,; ".contains(c) {
@@ -469,7 +493,7 @@ fn apply_token(config: &mut Config, token: &str) -> Result<bool> {
     if invalid_timing {
         return Err(crate::animation::conflict(
             config,
-            &format!("{token} · delay 1–655350 ms (GIF 10, 20, …) / loop 0–65535"),
+            &format!("{token} · delay 1–655350 ms (GIF 10, 20, …) / loop 0–65535 / fps 1–30 / speed0.01x–speed100x"),
         ));
     }
     Ok(false)
@@ -518,7 +542,7 @@ fn apply_parts_rec(
     if failed.contains(&remaining.len()) {
         return false;
     }
-    let timing = remaining.starts_with("delay") || remaining.starts_with("loop");
+    let timing = remaining.starts_with("delay") || remaining.starts_with("loop") || remaining.starts_with("fps") || remaining.starts_with("speed");
     for (matched, rest) in match_candidates(remaining) {
         let mut branch = config.clone();
         if let Some(l) = Lang::from_code(matched) {
@@ -681,7 +705,7 @@ fn get_bare_re() -> &'static Regex {
 pub(crate) const SOFT_ALPHA_DEFAULT: bool = true;
 
 const KEYWORDS_ORDERED: &[&str] = &[
-    "animate", "frames", "apng",
+    "animate", "frames", "apng", "video",
     "jpeg", "jxl", "webp", "avif", "png", "ico", "tiff", "qoi", "bmp", "gif", "jpg", "tif", "pdf", "grayscale", "gray", "grey", "mono", "bw", "lossless", "baseline", "progressive", "profile", "prog", "shanty", "sharp", "scan", "crop", "trim", "exif", "merge", "cutout", "cut", "tile", "soft", "hard", "plain", "nopause", "norefine", "name", "nocut", "epcpu", "epdml", "epauto",
 ];
 
@@ -696,7 +720,11 @@ pub(crate) fn try_match_at_start(s: &str) -> Option<(&str, &str)> {
         return None;
     }
 
-    for prefix in ["delay", "loop"] {
+    if let Some(value) = s.strip_prefix("speed") {
+        let n = value.find('x')?;
+        return Some(s.split_at(5 + n + 1));
+    }
+    for prefix in ["delay", "loop", "fps"] {
         if let Some(value) = s.strip_prefix(prefix) {
             let n = value.bytes().take_while(u8::is_ascii_digit).count();
             return (n > 0).then(|| s.split_at(prefix.len() + n));
@@ -870,6 +898,42 @@ mod tests {
         let mut c = config();
         assert!(decompose_and_apply(&mut c, "de1920jpgq85"));
         assert!(matches!(c.lang, Lang::De));
+    }
+
+    #[test]
+    fn video_five_name_separators_and_conflicts() {
+        assert_eq!(stem_tokens("SeaMaestro_1280,720"), ["1280", "720"]);
+        for base in ["SeaMaestro", "SeaMaestroCut"] {
+            for sep in ["", "_", " ", "-", ".", ",", ";"] {
+                for fmt in ["webp", "png", "apng", "gif"] {
+                    for speed in ["speed2.6x", "SPEED2,6X"] {
+                        let name = [base, "ru", "video", "1280", speed, "fps15", fmt].join(sep);
+                        let c = Config::from_stem(&name).unwrap();
+                        assert!(c.motion.video.enabled && c.motion.named, "{name}");
+                        assert!(matches!(c.target_size, Some(Size::LongEdge(1280))), "{name}");
+                        assert_eq!(c.motion.video.fps, Some(15), "{name}");
+                        assert_eq!(c.motion.video.speed, Some(2600), "{name}");
+                        assert_eq!(c.lang, Lang::Ru, "{name}");
+                        assert_eq!(c.format, match fmt {
+                            "webp" => ImageFormat::WebP, "gif" => ImageFormat::Gif, _ => ImageFormat::Png
+                        }, "{name}");
+                        c.motion.video.validate(&c, &["movie.mp4".into()]).unwrap();
+                    }
+                }
+            }
+        }
+        for stem in ["SeaMaestroCut", "SeaMaestro_scan_crop_png", "SeaMaestro_animate_webp",
+                     "SeaMaestro_frames_png", "SeaMaestro_1280jpgq80", "SeaMaestro_w29.7cm"] {
+            let c = Config::from_stem(stem).unwrap();
+            assert!(!c.motion.video.enabled && c.motion.video.speed.is_none() && c.motion.video.fps.is_none(), "{stem}");
+        }
+        for entry in ["crop", "scan", "cut", "frames", "animate", "jpg", "delay20", "trim", "w20cm"] {
+            let c = Config::from_stem(&format!("SeaMaestro_video_{entry}")).unwrap();
+            assert!(c.motion.video.validate(&c, &["movie.mp4".into()]).is_err(), "{entry}");
+        }
+        for suffix in ["fps151280", "speed1,2500x", "speed0,0x"] {
+            assert!(Config::from_stem(&format!("SeaMaestro_video_{suffix}")).is_err());
+        }
     }
 
     #[test]

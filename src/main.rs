@@ -533,6 +533,16 @@ enum EpChoice {
 )]
 struct Cli {
     #[arg(long)]
+    video: bool,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=30))]
+    fps: Option<u8>,
+    #[arg(long, value_name = "FACTOR")]
+    speed: Option<String>,
+    #[arg(long, value_name = "TIME")]
+    start: Option<String>,
+    #[arg(long, value_name = "TIME|all")]
+    duration: Option<String>,
+    #[arg(long)]
     animate: bool,
     #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(1..=655350))]
     delay: Option<u32>,
@@ -914,7 +924,7 @@ fn main() -> std::process::ExitCode {
             for warning in PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 eprintln!("  ⚠ {warning}");
             }
-            if !config.no_pause && std::io::stdin().is_terminal() {
+            if !config.no_pause && !animation::video::cancelled() && std::io::stdin().is_terminal() {
                 pause();
             }
             if HAD_ERRORS.load(Ordering::Relaxed) {
@@ -925,7 +935,7 @@ fn main() -> std::process::ExitCode {
         }
         Err(e) => {
             eprintln!("  {} {:#}", msg().mayday_captain, e);
-            if !pause_is_disabled() && std::io::stdin().is_terminal() {
+            if !pause_is_disabled() && !animation::video::cancelled() && std::io::stdin().is_terminal() {
                 pause();
             }
             std::process::ExitCode::FAILURE
@@ -992,7 +1002,7 @@ fn normalize_oneline_args_with_exists(
         if let Some(body) = a.strip_prefix("--") {
             if !body.is_empty() && !body.contains('=') {
                 let mut matched = None;
-                for key in ["bg", "ep", "threads", "max", "trim", "delay", "loop"] {
+                for key in ["bg", "ep", "threads", "max", "trim", "delay", "loop", "fps", "speed"] {
                     if let Some(rest) = body.strip_prefix(key) {
                         if !rest.is_empty() {
                             matched = Some(format!("--{}={}", key, rest));
@@ -1104,6 +1114,7 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
         matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
     };
 
+    config.motion.video.arguments(cli)?;
     config.motion.animate |= cli.animate;
     config.motion.frames |= cli.frames;
     config.motion.delay = cli.delay.or(config.motion.delay);
@@ -1224,6 +1235,13 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
     Ok(format_set)
 }
 
+fn print_drop_help(exe_path: &Path) {
+    let exe_name = exe_path.file_name().unwrap_or_default().to_string_lossy();
+    eprintln!("  {}", msg().drop_onto.replacen("{}", &exe_name, 1));
+    print_help_table();
+    eprintln!();
+}
+
 fn run() -> Result<Config> {
     HAD_ERRORS.store(false, Ordering::Relaxed);
     let args = normalize_oneline_args(env::args().collect());
@@ -1302,6 +1320,12 @@ fn run() -> Result<Config> {
         validate_max_config(&config)?;
 
         let mut collected = collect_input_files(&cli.files, &mut config)?;
+        if config.motion.video.enabled && cli.files.is_empty() {
+            // A bare EXE still requires --video. Only a video preset can
+            // promise conversion when the user drops a file on the EXE.
+            animation::video::show_help(&mut config, None);
+            return Ok(config);
+        }
         if collected.error_count != 0 {
             HAD_ERRORS.store(true, Ordering::Relaxed);
         }
@@ -1440,7 +1464,11 @@ fn run() -> Result<Config> {
     if !unknown.is_empty() {
         eprintln!("  {}", msg().note_unknown_tokens.replacen("{}", &unknown.join(", "), 1));
     }
-    if !collected.entries.is_empty() && animation::dispatch(&mut collected, &mut config)? {
+    if config.motion.video.enabled && args.len() < 2 {
+        animation::video::show_help(&mut config, Some(&exe_path));
+        return Ok(config);
+    }
+    if (config.motion.video.enabled || !collected.entries.is_empty()) && animation::dispatch(&mut collected, &mut config)? {
         return Ok(config);
     }
     validate_jpeg_mode(&config)?;
@@ -1465,13 +1493,7 @@ fn run() -> Result<Config> {
     banner(&config);
 
     if args.len() < 2 {
-        let exe_name = exe_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        eprintln!("  {}", msg().drop_onto.replacen("{}", &exe_name, 1));
-        print_help_table();
-        eprintln!();
+        print_drop_help(&exe_path);
         return Ok(config);
     }
 
@@ -1795,6 +1817,9 @@ fn collect_jwalk_entries<I>(
 }
 
 fn collect_input_files(paths: &[String], config: &mut Config) -> Result<CollectedInputs> {
+    let video = &config.motion.video;
+    video.validate(config, paths)?;
+    let extensions = if video.enabled { animation::video::EXTENSIONS } else { SUPPORTED_INPUT_EXTS };
     let mut failed_files = Vec::new();
     let mut result = Vec::new();
     let mut any_dir_supplied = false;
@@ -1804,6 +1829,9 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
         let meta_path = fs_path(path);
         match fs::metadata(&meta_path) {
             Ok(meta) if meta.is_file() => {
+                if !video.enabled && animation::video::extension(path) {
+                    return Err(animation::conflict(config, "--video / SeaMaestro_video.exe"));
+                }
                 let root = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
                 result.push(InputEntry { file: path.to_path_buf(), root, direct_file: true });
             }
@@ -1815,7 +1843,7 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
                     &meta_path,
                     raw,
                     jwalk::WalkDir::new(&meta_path).skip_hidden(false),
-                    SUPPORTED_INPUT_EXTS,
+                    extensions,
                     &mut result,
                     &mut error_count,
                 );
@@ -1831,7 +1859,7 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
                 error_count += 1;
                 if !has_trailing_dir_sep(raw)
                     && path.extension().and_then(|s| s.to_str())
-                        .is_some_and(|ext| SUPPORTED_INPUT_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))) {
+                        .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e))) {
                     let parent = path.parent().unwrap_or(Path::new("."));
                     failed_files.push(InputEntry {
                         file: path.to_owned(), root: parent.to_owned(), direct_file: true,

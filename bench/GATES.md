@@ -18,6 +18,63 @@ python -I -B bench/test_regression.py -v
 .\run_gate.cmd full --bin-dir "$bin" --data "$data" --report full.json
 ```
 
+### Video to GIF, animated WebP and APNG
+
+Run this additional process suite on the exact same pair. It does not replace
+the photo, animation or Cut tests. On Windows with H.264, VP9, HEVC and MPEG-TS support use
+
+```powershell
+python -I -B bench/video_gate.py "$bin/SeaMaestro.exe" "$bin/SeaMaestroCut.exe" --webm --hevc --transport
+```
+
+If a system decoder is unavailable, omit only its flag and record the skip. Test real local
+screen recordings separately, including small text, a window change, pauses
+and a non-keyframe seek. Compare original size with 1280 and 960 when the
+source allows it. Check readability, timing, file sizes and the last-to-first
+transition. In a console, verify the video banner precedes the first path and
+shows the effective format, frame rate, loop count and size. On a long recording
+check that the choices appear before input. Enter twice selects 15 seconds,
+`all` at Start selects the whole video and `all` at Duration keeps the chosen
+start. Mistyped times must prompt again at the same field. Check that size
+warnings explain the suggested options and Ctrl+C during writing preserves
+a previous explicit output and leaves no temporary file. Compare GIF bytes
+before and after palette optimizations on large captures with odd widths.
+Use `--profile` on the same complete videos and record elapsed time and peak
+working set. Test both static screen content and continuous motion. Vary the
+process's `SEAMAESTRO_RAM_MB` setting to exercise GIF queue depths 1, 2 and 3
+on a multicore host. Check identical files at every depth and verify that
+insufficient memory for a single frame preserves an existing output.
+With terminal input, launch the renamed video preset with no arguments and
+the regular EXE with just `--video`. Both should show help and exit successfully.
+Redirected stdin with no file is an error. Verify that a junction is rejected
+and, where available, try a local clip in a synced Cloud Files directory.
+
+For video, compare the decoded RGBA pixels and frame delays of lossless WebP
+and APNG on identical clips. Verify acTL, fcTL/fdAT sequence numbers and CRCs.
+Confirm the loop count, source-relative trimming, output sampling rate, and
+playback at 0.5×, 1×, 2× and 2.6×. Exercise both png and apng names, long holds,
+preset overrides, incompatible options and explicit paths. Test cancellation
+for each output format. Check that the existing stills-to-animation writer
+still enforces the input frame count. Record checks on both editions.
+
+The small silent test inputs under `tests/fixtures/video` use generated
+graphics. The 320×180, 30 fps chart has eight colour bars, a text sample,
+a moving red 8×8 square and a late blue patch. The MP4 and VP9 WebM use
+BT.709. The turn fixture adds a 90-degree display rotation to the MP4.
+The pause fixture advances the second half by half a second. The 35.5 s
+clock at 2 fps marks only [12.5, 13) with red. Its GOP is five seconds.
+The HEVC chart has a padded surface. The TS chart has a video frame
+starting past the estimated duration on the original Windows test host.
+The tail MP4 pairs the one-second chart with 2.5 seconds of silent AAC.
+The test also removes the last tenth of a private copy to exercise early
+EOF with incomplete media data. The 104 ms edge MP4 is a 250 fps grayscale
+ramp. Requesting 110 ms at 30 fps must retain four distinct displays with
+delays of 30, 30, 20 and 20 ms. A 30 ms remainder can fit only one display.
+Checks read the composited GIF including timing, loop and disposal information.
+The test runner requires no video tools beyond the two binaries.
+
+### Existing profiles
+
 - `--only core` runs the same distribution checks as CI on both executables.
   They include an actual CPU inference with the embedded model. The CI script
   itself only needs Python's standard library and can run on one binary.

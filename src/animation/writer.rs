@@ -7,7 +7,7 @@ type Sink<'a> = &'a mut BufWriter<fs::File>;
 
 pub(super) struct Writer<'a> {
     queue: SyncSender<Job>,
-    writer: Option<ScopedJoinHandle<'a, Result<()>>>,
+    writer: Option<ScopedJoinHandle<'a, Result<u32>>>,
     config: std::sync::Arc<Config>,
     parallel: bool,
 }
@@ -17,7 +17,7 @@ type Stage<'a> = &'a mut (dyn FnMut(&[u8]) -> Result<()> + Send);
 enum Output<'a> {
     Gif(gif::Encoder<Sink<'a>>),
     Files(Stage<'a>),
-    Png(Box<png::Writer<Sink<'a>>>),
+    Png(Box<png::Writer<Sink<'a>>>, Option<Vec<u8>>),
     WebP {
         out: Sink<'a>,
         alpha: bool,
@@ -159,6 +159,9 @@ fn prepare(img: DynamicImage, delay: Delay, c: &Config) -> Result<Ready> {
     if c.motion.frames {
         return Ok(Ready::File(encode_to_vec(&img, c, None, None)?));
     }
+    if c.format == WebP && c.motion.video.enabled && img.as_rgb8().is_some() {
+        return Ok(Ready::WebP(encode_to_vec(&img, c, None, None)?, false, img.width(), img.height(), delay));
+    }
     let rgba = img.into_rgba8();
     Ok(match c.format {
         Gif => Ready::Gif(prepare_gif(rgba, delay)?),
@@ -173,13 +176,22 @@ fn prepare(img: DynamicImage, delay: Delay, c: &Config) -> Result<Ready> {
     })
 }
 
+pub(super) fn set_repeat<W: Write>(enc: &mut gif::Encoder<W>, plays: u32) -> Result<()> {
+    match plays {
+        0 => enc.set_repeat(gif::Repeat::Infinite)?,
+        1 => {}
+        n => enc.set_repeat(gif::Repeat::Finite((n - 1).try_into()?))?,
+    }
+    Ok(())
+}
+
 impl<'a> Writer<'a> {
     pub(super) fn new(
         out: Sink<'a>,
         scope: &'a Scope<'a, '_>,
         (w, h): (u32, u32),
         c: &Config,
-        count: u32,
+        count: Option<u32>,
         plays: u32,
         progress: Option<ProgressBar>,
     ) -> Result<Self> {
@@ -189,20 +201,20 @@ impl<'a> Writer<'a> {
         let output = match c.format {
             Gif => {
                 let mut enc = gif::Encoder::new(out, w as u16, h as u16, &[])?;
-                match plays {
-                    0 => enc.set_repeat(gif::Repeat::Infinite)?,
-                    1 => {}
-                    n => enc.set_repeat(gif::Repeat::Finite((n - 1).try_into()?))?,
-                }
+                set_repeat(&mut enc, plays)?;
                 Output::Gif(enc)
             }
             Png => {
                 let mut enc = png::Encoder::new(out, w, h);
                 enc.set_color(png::ColorType::Rgba);
                 enc.set_depth(png::BitDepth::Eight);
-                enc.set_animated(count, plays)?;
-                enc.validate_sequence(true);
-                Output::Png(Box::new(enc.write_header()?))
+                // Video is sampled in one pass. Its final count is known only
+                // at EOS, after coalescing identical displays. Patch acTL on
+                // the staged file after joining and checking the writer.
+                enc.set_animated(count.unwrap_or(i32::MAX as u32), plays)?;
+                enc.validate_sequence(count.is_some());
+                if count.is_none() { enc.set_compression(png::Compression::Fast); }
+                Output::Png(Box::new(enc.write_header()?), count.is_none().then(Vec::new))
             }
             WebP => {
                 ensure!(w <= 16383 && h <= 16383, "WebP 16383×16383");
@@ -225,11 +237,11 @@ impl<'a> Writer<'a> {
     pub(super) fn files(
         scope: &'a Scope<'a, '_>, stage: Stage<'a>, c: &Config, progress: Option<ProgressBar>, count: u32,
     ) -> Result<Self> {
-        Self::start(scope, Output::Files(stage), c, progress, count)
+        Self::start(scope, Output::Files(stage), c, progress, Some(count))
     }
 
     fn start(
-        scope: &'a Scope<'a, '_>, mut output: Output<'a>, c: &Config, progress: Option<ProgressBar>, count: u32,
+        scope: &'a Scope<'a, '_>, mut output: Output<'a>, c: &Config, progress: Option<ProgressBar>, count: Option<u32>,
     ) -> Result<Self> {
         let config = std::sync::Arc::new(c.clone());
         let inline = config.clone();
@@ -240,6 +252,7 @@ impl<'a> Writer<'a> {
         if c.profile { eprintln!("  frame_queue_slots={slots}"); }
         let (queue, jobs) = mpsc::sync_channel(slots);
         let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let max = count.unwrap_or(i32::MAX as u32);
             let mut written = 0;
             for job in jobs {
                 match job {
@@ -247,7 +260,8 @@ impl<'a> Writer<'a> {
                         let _ = done.send(());
                         continue;
                     }
-                    _ if written >= count => bail!("frames > {count}"),
+                    _ if written >= max => bail!("frames > {max}"),
+                    _ if inline.motion.video.enabled && video::cancelled() => bail!("Ctrl+C"),
                     Job::Parallel(frame) => {
                         let (ready, _permit) = frame.recv()??;
                         output.write(ready)?;
@@ -261,8 +275,9 @@ impl<'a> Writer<'a> {
                 written += 1;
                 if let Some(bar) = &progress { bar.inc(1); }
             }
-            ensure!(written == count, "frames {written}/{count}");
-            output.finish()
+            ensure!(written > 0 && count.is_none_or(|n| n == written), "frames {written}/{max}");
+            output.finish()?;
+            Ok(written)
         })?;
         Ok(Self { queue, writer: Some(writer), config, parallel: slots > 0 })
     }
@@ -314,6 +329,10 @@ impl<'a> Writer<'a> {
     }
 
     pub(super) fn finish(self) -> Result<()> {
+        self.finish_count().map(|_| ())
+    }
+
+    pub(super) fn finish_count(self) -> Result<u32> {
         drop(self.queue);
         self.writer.context("frame writer")?.join().map_err(|e| anyhow::anyhow!("{}", panic_message(e)))?
     }
@@ -324,7 +343,20 @@ impl Output<'_> {
         match (self, frame) {
             (Self::Gif(enc), Ready::Gif(frame)) => enc.write_lzw_pre_encoded_frame(&frame)?,
             (Self::Files(stage), Ready::File(bytes)) => stage(&bytes)?,
-            (Self::Png(enc), Ready::Png(rgba, delay)) => {
+            (Self::Png(enc, canvas), Ready::Png(mut rgba, delay)) => {
+                // Video supplies opaque frames. After the full first image,
+                // transparent pixels keep precisely the previous RGB value.
+                if let Some(previous) = canvas {
+                    if previous.is_empty() {
+                        previous.extend_from_slice(&rgba);
+                    } else {
+                        ensure!(previous.len() == rgba.len(), "APNG canvas");
+                        enc.set_blend_op(png::BlendOp::Over)?;
+                        for (old, new) in previous.chunks_exact_mut(4).zip(rgba.chunks_exact_mut(4)) {
+                            if old == new { new.fill(0); } else { old.copy_from_slice(new); }
+                        }
+                    }
+                }
                 let (n, d) = seconds(delay)?;
                 enc.set_frame_delay(n, d)?;
                 enc.write_image_data(&rgba)?;
@@ -363,7 +395,7 @@ impl Output<'_> {
         match self {
             Self::Gif(enc) => { enc.into_inner()?; }
             Self::Files(_) => {}
-            Self::Png(enc) => enc.finish()?,
+            Self::Png(enc, _) => enc.finish()?,
             Self::WebP { out, alpha, bytes } => {
                 ensure!(out.stream_position()? == bytes, "WebP RIFF size");
                 let size = u32::try_from(out.stream_position()? - 8)?;

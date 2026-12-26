@@ -12,11 +12,15 @@ model on your device.
 ## Files and metadata
 
 The apps read the files and folders you specify, including file names,
-images, documents and embedded metadata. They use this information to
+images, documents, videos and embedded metadata. They use this information to
 perform the operations you request. Rendering an SVG may also read installed
 fonts and linked images in the SVG's folder or its subfolders. The SVG
 renderer does not download images over HTTP or HTTPS. If you choose a
 mapped drive or synced folder, Windows may retrieve files from that service.
+
+In video mode, Windows Media Foundation decodes the selected local video.
+The GIF, WebP or animated PNG contains the displayed images and playback timing. Audio is excluded.
+A screen recording can show private messages, names or notifications.
 
 The apps can read camera settings and orientation to process photos.
 By default, they do not copy the original EXIF data to the output. If you

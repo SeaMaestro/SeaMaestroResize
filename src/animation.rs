@@ -6,10 +6,12 @@ use std::io::{BufRead, BufReader, BufWriter, Cursor, Seek, SeekFrom};
 use ImageFormat::{Gif, Jpeg, Png, WebP};
 
 mod writer;
+pub(crate) mod video;
 use writer::Writer;
 
 #[derive(Clone, Default)]
 pub(super) struct Options {
+    pub video: video::Settings,
     pub animate: bool,
     pub frames: bool,
     pub delay: Option<u32>,
@@ -452,6 +454,10 @@ fn qualify_gif_names(
 // CLI and renamed EXEs share the same decisions. A named WebP target means
 // still frames unless the user also asks for an animation.
 pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Result<bool> {
+    if base.motion.video.enabled {
+        video::process(inputs, base)?;
+        return Ok(true);
+    }
     // A bad path cannot turn a batch into a single-file replacement.
     let directory = inputs.directory_output();
     let original_count = inputs.entries.len();
@@ -851,7 +857,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
                             let rgba = fit(img, dims, c, budget, encoder.as_mut())?;
                             if encoder.is_none() {
                                 encoder =
-                                    Some(Writer::new(sink.take().unwrap(), scope, dims, c, count, plays, pb.clone())?)
+                                    Some(Writer::new(sink.take().unwrap(), scope, dims, c, Some(count), plays, pb.clone())?)
                             }
                             let dt = c
                                 .motion

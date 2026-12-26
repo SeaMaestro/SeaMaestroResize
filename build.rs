@@ -1,6 +1,19 @@
 fn main() {
     raw_decoder();
     jpegli_encoder();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=src/mf_video.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag_if_supported("/EHsc")
+            .flag_if_supported("/utf-8")
+            .file("src/mf_video.cpp")
+            .compile("seamaestro_video");
+        // GUID constants and COM only. Media Foundation is loaded on demand.
+        println!("cargo:rustc-link-lib=mfuuid");
+        println!("cargo:rustc-link-lib=ole32");
+    }
     #[cfg(windows)]
     windows_resources();
 }
@@ -62,7 +75,11 @@ fn windows_resources() {
     }
 
     res.set("CompanyName", "Independent Developer — Capt. Volodymyr Gumanyuk");
-    let version = format!("{}.0", env!("CARGO_PKG_VERSION"));
+    let version = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+        format!("{}.0", env!("CARGO_PKG_VERSION"))
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    };
     res.set("FileVersion", &version);
     res.set("ProductVersion", &version);
     res.set("LegalCopyright", "Copyright (c) Captain Volodymyr Gumanyuk");
