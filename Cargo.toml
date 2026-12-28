@@ -7,7 +7,7 @@ panic = "unwind"
 
 [package]
 name = "SeaMaestro"
-version = "2.6.0-dev.6"
+version = "2.6.0"
 edition = "2021"
 rust-version = "1.89"
 
@@ -70,7 +70,7 @@ vcpkg = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security",
-    "Win32_Storage_FileSystem", "Win32_System_IO",
+    "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Console",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

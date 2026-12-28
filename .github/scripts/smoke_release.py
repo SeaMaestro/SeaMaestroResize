@@ -130,6 +130,18 @@ def check(exe, root):
     if not doc.startswith(b"%PDF-") or b"/Subtype /Image" in doc:
         raise RuntimeError("Simple SVG was not preserved as a vector PDF")
     print(f"{exe.name}: batch safety, GIF, grayscale JXL crop and vector PDF passed")
+    # Real MF decoding on both packaged executables, including the Cut default override.
+    clip = Path(__file__).resolve().parents[2] / "tests/fixtures/video/chart.mp4"
+    run("--video", clip, "--output", "chart.gif")
+    data = (root / "chart.gif").read_bytes()
+    if (not data.startswith(b"GIF89a" + struct.pack("<HH", 320, 180))
+            or not data.endswith(b";") or data.count(b"\x21\xf9\x04") < 6):
+        raise RuntimeError("Incomplete video GIF or unexpected display size")
+    run("chart.gif", "--frames", "--format", "png", "--output", "decoded")
+    frames = sorted((root / "decoded").rglob("*.png"))
+    if not 6 <= len(frames) <= 10 or frames[0].read_bytes() == frames[-1].read_bytes():
+        raise RuntimeError("Expected distinct decoded frames of the moving chart")
+    print(f"{exe.name}: video to GIF and frame extraction passed")
     format_checks(run, root)
     print(f"{exe.name}: JPEG modes, SVG images and renamed TIFF passed")
     if exe.name.lower() == "seamaestrocut.exe":

@@ -25,7 +25,7 @@ Drop a folder onto it to get WebP copies 800 pixels wide.
 
 > Relax, SeaMaestro is doing the heavy lifting...
 
-**[What's new in 2.5.11](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+**[What's new in 2.6.0](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
 
 <details>
 <summary><b><ins>Open the full guide · Examples, formats, commands and system requirements</ins></b></summary>
@@ -57,7 +57,89 @@ Drop a folder onto it to get WebP copies 800 pixels wide.
 
 ## How it works
 
-SeaMaestro needs no configuration file. There are three ways to use it.
+SeaMaestro needs no configuration file. Only an explicit language choice is saved.
+
+**Interactive start.** Open Light or Cut from Start or double-click
+the portable EXE. Paste a path, drag files into the window or use the Windows
+pickers for files (`1`) and folders (`2`). Some consoles accept only one
+path per drop or paste. To import a whole selection, press Ctrl+C in Explorer,
+then type `3` and press Enter at the source prompt. This imports the selected
+files and folders together. If Ctrl+V or a drop passed only one path, use
+`-` to return to the source prompt and choose `3`. Check the displayed groups
+before choosing an action. A path alone never triggers a clipboard read.
+
+An empty Enter at the source prompt exits. If the selection includes several
+kinds of media, choose a group first. Files selected both directly and through
+a folder count once in this menu. After conversion you can return to the same
+selection with `4` without including newly saved files. Each action menu shows
+what Enter will produce. The full settings banner appears when the job starts.
+In a color terminal, the green `[?] Help` link matches the word “Help” in
+the settings hint. Press `?` and Enter for short codes you can type in that menu.
+Use `--help` in a terminal for command-line options. The Store package omits
+portable filename and shortcut instructions.
+
+For several presets of one portable EXE, create Windows shortcuts to the same
+program. Append options after the closing quote in each shortcut’s Target
+field, for example `--size 1280 --format webp`. Drop files on the shortcut.
+The options come from the Target field, independently of the shortcut name.
+
+**Language.** At the source prompt, type `L` and press Enter. Select a number
+or type a language code. A blank Enter here returns without changing anything.
+The menu and Help switch immediately. The next launch remembers your choice.
+See [Languages](#languages) for overrides.
+
+**Where files go.** The first menu after selecting inputs shows the source
+above the choices and the save folder below them. Choose an action to use
+that folder, or enter `8` to select another folder. Cancel keeps the previous
+choice. Enter `9` to restore automatic
+placement. A chosen folder stays with this selection across groups and
+slideshows, including when you return with `4`. New inputs start on automatic.
+The chosen folder is a base. A batch may create a subfolder such as
+`SeaMaestroResized`, `SeaMaestroCut` or `SeaMaestroMerged`. The final summary shows the
+output location, including any suffix needed to avoid a collision. For video
+jobs the summary counts separate animations and frames. For PDF Merge it
+counts saved documents and pages. Use `--output PATH` on the command
+line for an explicit file name.
+
+- **Photos.** Enter saves an original-size JPEG at quality 85 in Light.
+  In Cut it removes the background and saves a PNG. Use `nocut webp` in
+  Cut to keep the background. For a slideshow, choose `5` to review the
+  frame count, timing, loop and canvas before starting. Each folder produces
+  its own GIF. The first frame determines its dimensions. For an animated
+  WebP or APNG, type `animate webp` or `animate png` directly in the photo
+  menu. The slideshow preview under `5` only makes GIFs.
+- **Existing animations.** Enter keeps each animation together in a separate
+  animated WebP. Choose GIF or APNG to keep motion, or explicitly extract
+  PNG or JPEG frames. In a mixed selection, choose `5` on the group screen
+  to combine photos and animations. You can omit animations in the preview.
+- **Videos.** Enter saves one full-length GIF per video at the original size
+  and 10 fps. Choose `1` for a 1280 px long edge, `2` for WebP or `3` for
+  APNG. Choose `4` to set a time range before choosing the output format.
+  In a photo and video selection, `6` also switches between these groups.
+
+Double-clicking a renamed portable EXE picks up its language. Choose `7`
+to apply the settings from its name. This choice appears only for a matching
+preset outside the Store package. For example, in `SeaMaestro_2000.exe`,
+`7` applies 2000 px, `1` keeps each photo's size and saves WebP, and
+`2000 webp` does both. Dropping files directly onto that EXE still applies
+its preset immediately.
+
+Codes ignore case and accept spaces, hyphens and underscores. Use `?` for
+help or `-` alone to go back. Unknown codes leave your selection in place
+for correction. After each job, press Enter to exit or select another
+source. Settings reset for each job. Cut reuses a compatible warm session.
+
+**If an input cannot be read.** Check any path you entered and reselect an
+inaccessible source. If an image fails the initial check within a folder,
+the menu reports its name and counts only the files it could inspect.
+You can still convert the other files. An unrelated image error does not
+affect a video job. Merge marks a PDF with missing pages, and GIF slideshows
+skip the affected folder. If an entire subfolder cannot be listed, select
+a readable folder for a combined document or slideshow. Individual conversions
+remain available. Select the source again after correcting a problem to refresh
+the list.
+
+You can also start a job directly in any of these three ways.
 
 **1. Drag and drop.** Drop a photo onto the exe — it is resized in the same
 folder. Drop several photos — they land in a `SeaMaestroResized` folder next to
@@ -115,11 +197,13 @@ SeaMaestro runs on Windows x64. Use drag and drop, a renamed EXE or the
 command line. There is no graphical editor. The Cut download includes the
 model and inference libraries. Both downloads are unsigned.
 
-## Preview · video to GIF, WebP or animated PNG
+## Changes in 2.6.0
 
-The **2.6.0-dev.6** working builds of Light and Cut can turn a screen recording
-into a GIF, animated WebP or animated PNG (APNG). Published 2.5.11 downloads still have the photo and
-animation commands only. [Video instructions](#video)
+Open Light or Cut to choose files, set the output folder and run another
+batch in the same window. Press L at the first prompt to save your language.
+Turn each [video](#video) into a GIF, animated WebP or animated PNG (APNG).
+Large batches of photos and documents now share memory more reliably during
+cropping, scanning, sharpening and SVG conversion.
 
 ## Changes in 2.5.11
 
@@ -172,8 +256,11 @@ inference engine. Renaming Light cannot add background removal.
   one PDF per folder and rebuilds the tree with **Path Compression**. Pages are
   sorted, processed in parallel in bounded groups, then written in order.
 - **Multi-drive & USB routing** — inputs are grouped by drive/network prefix,
-  each disk keeps its own output; removable USB drives are never written back
-  (output lands next to the program).
+  each disk keeps its own output. For USB sticks and memory cards reported
+  as removable by Windows, automatic output goes under `Downloads\SeaMaestro`
+  in your Windows Downloads folder. This also applies to animations and video.
+  External HDDs and SSDs reported as fixed disks keep the usual layout near
+  the source, as do network drives. Explicit `--output` takes priority.
 - **Size limit (`--max`)**: fit a single file, batch (including multi-drive runs),
   or `--merge` PDF set under a decimal KB/MB cap by stepping down lossy quality
   first and capping the long edge second.
@@ -186,6 +273,11 @@ inference engine. Renaming Light cannot add background removal.
   (`--scan`) improves readability. Use either on its own or combine them.
   An uncertain outline keeps the full image. If memory prevents straightening,
   the program keeps the frame, names the affected file and returns exit code 1.
+  SeaMaestro plans memory for perspective correction, Scan colour noise
+  reduction and sharpening. It can run fewer files at once when memory is tight.
+  If Scan cannot fit its noise filter, the result is saved without that step.
+  The summary names the file and skipped step. Exit code 1 signals a partial
+  result. Free some memory and retry the affected file.
 - **Grayscale** (`--bw`) and **sharpen** (`--sharpen`).
 - **Background cut** (`SeaMaestroCut.exe`, `--cut`) uses BEN2 on the GPU
   via DirectML or on the CPU. The inference runtime (~38 MiB) is embedded and
@@ -276,7 +368,7 @@ file, use `SeaMaestro_baseline.exe` or `--baseline`. For Cut, select JPEG too
 
 <a id="video"></a>
 <details>
-<summary><b>Video • make one animation per recording (development builds)</b></summary>
+<summary><b>Video • make one animation per recording</b></summary>
 
 Rename a copy to `SeaMaestro_video.exe` and drop a short MP4 onto it.
 `demo.mp4` makes `demo.gif` next to it. If the name is taken, the next
@@ -308,9 +400,10 @@ select the format in the EXE name or with `--format` even when using `--output`.
   dimensions, including rotation and pixel aspect ratio. An explicit size can
   enlarge the image. Use a long edge, width, height, percentage or cover size
   as for photos. `--size 0` clears a size in the EXE name.
-- **Pick a time range.** Files up to 30 seconds run immediately at 10 fps.
-  When you open one longer video, the banner shows the mode, frame rate,
-  loop count and size. The next line shows the source file size and length.
+- **Full length by default.** The menu, CLI, preset EXEs and batch jobs
+  take the entire recording, including when its duration is unknown.
+  To choose a clip, use option `4` in the video menu. The same interval
+  applies to each selected video. Use `-` to cancel editing the interval.
   At **Start**, type `all` for the whole recording. For a clip from 0:10 to
   0:16, enter `10`, press Enter, then enter `6` at **Duration** and press
   Enter again. The equivalent command-line options are `--start 10 --duration 6`.
@@ -320,12 +413,13 @@ select the format in the EXE name or with `--format` even when using `--output`.
   Times accept seconds, `m:ss` or
   `h:mm:ss` with an optional decimal point or comma. A duration extending
   past the end stops there. A start beyond the end is an error.
-- **Automate safely.** A batch, redirected console or `--nopause` never asks
-  for the interval. Use `--duration 10` for up to 10 seconds per file or
-  `--duration all` for full length. Without a duration, long or unknown-length
-  inputs are skipped and the command reports failure after processing the rest.
-  Large dimensions or long clips can use gigabytes of disk. Watch the size
-  counter and press Ctrl+C to cancel. Completed files stay in place.
+- **Automating video jobs.** Omit the duration or use `--duration all` to
+  run to the end. With `--start 10` alone, conversion begins at ten seconds.
+  Use `--duration 10` for up to ten seconds per input. Large animations can
+  use gigabytes of disk. The console tracks processed time and current output
+  size. When duration is unknown the spinner omits the percentage and ETA.
+  A low disk space warning does not interrupt the job. Press Ctrl+C to stop.
+  Completed files stay in place.
 - **Folders keep the usual output layout.** Only explicit video mode looks
   for movies in folders. It ignores photos there and rejects an explicit mix
   of images and movies. A batch takes an output directory. A single explicit
@@ -461,7 +555,8 @@ means a directory.
   Use `--bg` for a JPEG background other than white. To keep a single
   animated PNG, select `apng` (saved as `.png` by default).
   A single clip converted to APNG or animated WebP without an output path
-  is saved beside its source with an `_animated` suffix.
+  uses the usual output location with an `_animated` suffix. On a fixed disk
+  or network drive the file appears beside the source.
 - **Cut.** For animation, explicitly add `--cut` or a separate `_cut` token
   in the Cut edition. Each frame runs through the model independently. Try a
   short clip first. Edges can flicker. Prefer APNG or lossless WebP for soft
@@ -594,6 +689,12 @@ before sharing. To keep the entire photo, omit `--crop`.
 
 Fit an entire run under a target total size — handy for email attachments, upload
 portals, and merged document packs.
+
+When you specify both `--max` and `--quality`, SeaMaestro can keep the decoded
+photo in memory while it tries smaller dimensions. This is especially useful
+for RAW files. Each attempt starts from the original pixels. If memory is
+tight or the processing steps depend on the requested size, SeaMaestro
+reads the file again.
 
 - **Syntax & units**: pass `--max 17MB`, `--max 500kb`, `--max 1.5` (bare number
   = MB), or the one-word form `--max17mb`. Limits use **decimal** units
@@ -775,8 +876,10 @@ opaque RGB copy for raster rendering. Compatible vector PDF pages keep
 the original JPEG compression and matching CMYK profile.
 
 SVGZ decompression uses the shared memory budget and has a 256 MiB limit
-per document. A malformed or excessively deep SVG is rejected. If a batch
-runs out of memory during SVG parsing, try fewer workers.
+per document. A malformed or excessively deep SVG is rejected. When an
+image inside a document needs memory in use by another worker, SeaMaestro
+can release the document, wait for space and reopen it. Keep linked files
+available until the conversion finishes.
 
 If an SVG contains anything the vector writer cannot map to PDF (masks, filters,
 non-normal blend modes, transparent gradient stops, isolated groups or
@@ -812,7 +915,20 @@ tags survive and the resolution/dimensions are updated.
 
 ## Languages
 
-`en` (default), `ru`, `uk`, `de`, `es`, `fr`, `el`, `fil`.
+English (`en`), Русский (`ru`), Українська (`uk`), Deutsch (`de`), Español
+(`es`), Français (`fr`), Ελληνικά (`el`) and Filipino (`fil`).
+
+Both editions offer `[L] Language` on the first screen and after a job.
+Only this choice saves a two- or three-letter language code in the user's
+local application data (`%LOCALAPPDATA%\SeaMaestro\language.txt` for a
+portable copy). No preference is written next to the executable. If saving
+fails, the change lasts until you close the program. A Store package may
+have its own local data.
+
+At launch, `--lang` takes priority, then the language in the portable EXE
+name (including `_en`), then the saved preference. The fallback is English.
+Neither a launch override nor a code such as `ru` in a job changes the saved
+choice.
 
 ## Diagnostics
 

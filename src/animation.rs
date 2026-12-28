@@ -13,6 +13,9 @@ use writer::Writer;
 pub(super) struct Options {
     pub video: video::Settings,
     pub animate: bool,
+    // The interactive animation menu promises one output per existing clip.
+    // GIF presets elsewhere still assemble an album per parent folder.
+    pub per_clip: bool,
     pub frames: bool,
     pub delay: Option<u32>,
     pub plays: Option<u16>,
@@ -24,84 +27,6 @@ pub(super) struct Options {
     pub provider_named: bool,
     // Preserve the supplied batch layout even if only one file survives preflight.
     pub batch: bool,
-}
-
-pub(super) fn help(lang: lang::Lang) -> [&'static str; 7] {
-    use lang::Lang::*;
-    match lang {
-        En => [
-            "Make a slideshow or keep one animated WebP",
-            "Frame time in ms. Photos default to 1000 ms (1 s). GIF step 10 ms",
-            "Total plays. 0 = forever, 1 = once",
-            "Optional shortcut for separate PNG frames",
-            "One GIF per folder. APNG uses .png",
-            "Frames. Size alone also gives JPEG Q85 · Progressive.",
-            "Only explicit Cut removes the background on every frame",
-        ],
-        Ru => [
-            "Собрать слайд-шоу или сохранить анимированный WebP",
-            "Время кадра в мс. Для фото по умолчанию 1000 мс (1 с). Шаг GIF 10 мс",
-            "Число показов. 0 = бесконечно, 1 = один раз",
-            "Необязательная команда для извлечения кадров в PNG",
-            "Один GIF на папку. APNG сохраняется как .png",
-            "Кадры. Если задан только размер, тоже JPEG Q85 · Progressive.",
-            "Удаление фона каждого кадра только по явной команде Cut",
-        ],
-        Uk => [
-            "Зібрати слайд-шоу або зберегти анімований WebP",
-            "Тривалість кадру в мс. Для фото типово 1000 мс (1 с). Крок GIF 10 мс",
-            "Кількість показів. 0 = без кінця, 1 = один раз",
-            "Необов’язкова команда для видобування кадрів у PNG",
-            "Один GIF на папку. APNG зберігається як .png",
-            "Кадри. Якщо задано лише розмір, теж JPEG Q85 · Progressive.",
-            "Видалення тла кожного кадру лише за явною командою Cut",
-        ],
-        De => [
-            "Diashow erstellen oder animiertes WebP erhalten",
-            "Bilddauer in ms. Fotos standardmäßig 1000 ms (1 s). GIF in 10-ms-Schritten",
-            "Durchläufe. 0 = endlos, 1 = einmal",
-            "Optionaler Kurzbefehl für einzelne PNG-Bilder",
-            "Eine GIF-Datei pro Ordner. APNG nutzt .png",
-            "Einzelbilder. Nur Größe ergibt ebenfalls JPEG Q85 · Progressive.",
-            "Nur mit explizitem Cut den Hintergrund jedes Bildes entfernen",
-        ],
-        Es => [
-            "Crear una presentación o conservar un WebP animado",
-            "Duración en ms. Fotos por defecto 1000 ms (1 s). GIF en pasos de 10 ms",
-            "Reproducciones. 0 = sin fin, 1 = una vez",
-            "Atajo opcional para extraer cuadros PNG",
-            "Un GIF por carpeta. APNG usa .png",
-            "Fotogramas. Solo tamaño también da JPEG Q85 · Progressive.",
-            "Solo con Cut explícito se quita el fondo de cada cuadro",
-        ],
-        Fr => [
-            "Créer un diaporama ou conserver un WebP animé",
-            "Durée en ms. Photos par défaut 1000 ms (1 s). GIF par pas de 10 ms",
-            "Lectures. 0 = sans fin, 1 = une fois",
-            "Raccourci facultatif pour extraire les images en PNG",
-            "Un GIF par dossier. APNG utilise .png",
-            "Images séparées. Taille seule → JPEG Q85 · Progressive.",
-            "Seul Cut explicite retire le fond de chaque image",
-        ],
-        El => [
-            "Δημιουργία παρουσίασης ή διατήρηση κινούμενου WebP",
-            "Διάρκεια σε ms. Φωτογραφίες 1000 ms (1 s) από προεπιλογή. Βήμα GIF 10 ms",
-            "Προβολές. 0 = συνεχώς, 1 = μία φορά",
-            "Προαιρετική συντόμευση για καρέ PNG",
-            "Ένα GIF ανά φάκελο. APNG με κατάληξη .png",
-            "Χωριστά καρέ. Μόνο μέγεθος → JPEG Q85 · Progressive.",
-            "Αφαίρεση φόντου κάθε καρέ μόνο με ρητή επιλογή Cut",
-        ],
-        Fil => [
-            "Gumawa ng slideshow o panatilihin ang animated WebP",
-            "Tagal sa ms. Default sa larawan ang 1000 ms (1 s). Tig-10 ms para sa GIF",
-            "Mga pag-play. 0 = walang hanggan, 1 = isang beses",
-            "Opsyonal na utos para sa hiwalay na PNG",
-            "Isang GIF bawat folder. .png ang gamit ng APNG",
-            "Mga hiwalay na frame. Kapag laki lang, JPEG Q85 · Progressive din.",
-            "Gamitin ang Cut para alisin ang likuran sa bawat frame",
-        ],
-    }
 }
 
 pub(super) fn label(lang: lang::Lang) -> &'static str {
@@ -156,6 +81,7 @@ fn inspect<R: BufRead + Seek>(mut r: R) -> Result<Option<Info>> {
         while decoder.read_next_frame()?.is_some() {
             count = count.checked_add(1).context("GIF frame count")?;
         }
+        ensure!(count > 0, "GIF · 0");
         let plays = match decoder.repeat() {
             gif::Repeat::Infinite => 0,
             gif::Repeat::Finite(n) => u32::from(n) + 1,
@@ -389,13 +315,38 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
+pub(super) fn clip_summary(path: &Path) -> Result<Option<(&'static str, u32)>> {
+    Ok(file_info(path)?.map(|i| (i.name(), i.count)))
+}
+
+impl Info {
+    fn name(self) -> &'static str {
+        match self.format { Gif => "GIF", Png => "APNG", _ => "WebP" }
+    }
+}
+
 fn file_info(path: &Path) -> Result<Option<Info>> {
     // A drag-and-drop input can have any extension. Read a short signature
     // before allocating a buffered reader for an animation container.
     let mut file = fs::File::open(fs_path(path))?;
     let mut head = [0; 12];
-    if file.read_exact(&mut head).is_err()
-        || !(head.starts_with(b"GIF8") || head.starts_with(b"\x89PNG\r\n\x1a\n")
+    if let Err(err) = file.read_exact(&mut head) {
+        // A tiny PNM or SVG can be valid. A partial container header is not a
+        // still image. Read again only on this short path (read_exact leaves
+        // the buffer unspecified after an error).
+        if err.kind() != std::io::ErrorKind::UnexpectedEof {
+            return Err(err.into());
+        }
+        file.rewind()?;
+        let n = file.read(&mut head)?;
+        let prefix = &head[..n];
+        if prefix.is_empty() || prefix.starts_with(b"GIF8") || prefix.starts_with(b"\x89PNG")
+            || prefix.starts_with(b"RIFF") {
+            return Err(err.into());
+        }
+        return Ok(None);
+    }
+    if !(head.starts_with(b"GIF8") || head.starts_with(b"\x89PNG\r\n\x1a\n")
             || (head.starts_with(b"RIFF") && &head[8..] == b"WEBP"))
     {
         return Ok(None);
@@ -471,9 +422,8 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
             eprintln!("  {} {} — {err:#}", msg().mayday_captain, entry.file.display());
             HAD_ERRORS.store(true, Ordering::Relaxed);
             if base.merge {
-                let parent = entry.file.parent().unwrap_or(Path::new("."));
                 *std::sync::Arc::make_mut(&mut base.missing_pages)
-                    .entry(normalized_path_key(parent)).or_default() += 1;
+                    .entry(entry.album_key()).or_default() += 1;
             }
             inputs.failed_files.push(entry.clone());
             inputs.error_count += 1;
@@ -515,14 +465,14 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
     if single_photo {
         return Ok(false);
     }
-    let folder_key = |entry: &InputEntry| {
-        normalized_path_key(entry.file.parent().unwrap_or_else(|| Path::new(".")))
-    };
-    let failed_folders: HashSet<_> = inputs.failed_files.iter().map(folder_key).collect();
+    let failed_folders: HashSet<_> = inputs.failed_files.iter().map(InputEntry::album_key).collect();
     let single_failed_album = failed_folders.len() == 1 && inputs.error_count == inputs.failed_files.len()
-        && inputs.entries.iter().all(|e| failed_folders.contains(&folder_key(e)));
+        && inputs.entries.iter().all(|e| failed_folders.contains(&e.album_key()));
     let recover_loose_clips = !inputs.any_dir_supplied && !photos_present && single_failed_album;
-    let assemble = (gif && !recover_loose_clips) || (photos_present && (base.motion.animate || apng));
+    if base.motion.per_clip && photos_present {
+        return Err(conflict(base, "GIF / APNG / WebP"));
+    }
+    let assemble = (gif && !base.motion.per_clip && !recover_loose_clips) || (photos_present && (base.motion.animate || apng));
     let incomplete_albums = assemble && inputs.error_count > 0;
     if assemble && gif && single_failed_album {
         return Ok(true);
@@ -547,7 +497,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
         resolved.motion.named = true;
     }
     resolved.motion.frames |= animated > 0 && resolved.motion.named && !apng
-        && !base.motion.animate && matches!(resolved.format, Png | Jpeg | WebP);
+        && !base.motion.animate && !base.motion.per_clip && matches!(resolved.format, Png | Jpeg | WebP);
     resolved.motion.animate = assemble;
     if resolved.baseline {
         if !resolved.motion.named {
@@ -570,7 +520,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
     let mut skipped = 0;
     for (entry, &info) in inputs.entries.iter().zip(&infos) {
         if assemble {
-            let index = *folders.entry(folder_key(entry)).or_insert_with(|| {
+            let index = *folders.entry(entry.album_key()).or_insert_with(|| {
                 jobs.push(Vec::new());
                 jobs.len() - 1
             });
@@ -581,7 +531,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
     }
     if incomplete_albums {
         for entry in &inputs.failed_files {
-            folders.entry(folder_key(entry)).or_insert_with(|| {
+            folders.entry(entry.album_key()).or_insert_with(|| {
                 jobs.push(vec![(entry, None)]);
                 jobs.len() - 1
             });
@@ -650,12 +600,13 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
     let mut roots = Vec::new();
     // Use the ordinary directory planner for the complete batch, before
     // removing any clips. A single explicit frame directory is used as given.
-    let plan = !assemble && (has_stills || (many && resolved.motion.frames)
-        || (out.is_none() && (resolved.motion.frames || many)));
+    // A lone transcode also needs the ordinary source-volume routing. Only
+    // frame extraction and batches ask the planner for a separate folder.
+    let plan = !assemble && (has_stills || (many && resolved.motion.frames) || out.is_none());
     if plan {
         let mut layout = base.clone();
         layout.output_is_dir = out.is_some();
-        layout.motion.batch = true;
+        layout.motion.batch = has_stills || many || resolved.motion.frames;
         if !has_stills {
             layout.cut = planned[0].1.cut;
         }
@@ -690,7 +641,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
         album_entries.extend_from_slice(&inputs.failed_files);
         for pool in partition_into_pools(album_entries) {
             let anchor = if pool.entries.iter().any(|e| is_on_removable_drive(&e.root)) {
-                exe_dir()
+                desktop::removable_dir()?
             } else {
                 find_common_parent(pool.entries.iter().map(|e| {
                     let root = normalize_path(&e.root);
@@ -727,7 +678,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
         } else {
             let suffix = if c.keep_names { "" } else { "_animated" };
             let name = format!("{stem}{suffix}.{}", c.format.extension());
-            parent.map_or_else(|| entry.file.with_file_name(&name), |dir| dir.join(&name))
+            parent.context("animation output directory")?.join(name)
         };
         targets.push(target);
     }
@@ -762,7 +713,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
     }
     if incomplete_albums {
         (planned, targets) = planned.into_iter().zip(targets)
-            .filter(|((group, _), _)| !failed_folders.contains(&folder_key(group[0].0)))
+            .filter(|((group, _), _)| !failed_folders.contains(&group[0].0.album_key()))
             .unzip();
         if planned.is_empty() {
             return Ok(true);
@@ -782,7 +733,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
         } else { m.keep_animation };
     let mut formats = Vec::new();
     for info in parts().flatten() {
-        let name = match info.format { Gif => "GIF", Png => "APNG", _ => "WebP" };
+        let name = info.name();
         if !formats.contains(&name) { formats.push(name); }
     }
     let heading = format!("{}:", label(cfg.lang));
@@ -810,6 +761,7 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
         rows.push((m.label_plays, plays));
     }
     banner_with(cfg, &rows);
+    let mut saved = 0usize;
     captain_log(total);
     #[cfg(feature = "bg")]
     if cfg.cut { cut::init_ort()?; }
@@ -892,12 +844,28 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
             }
             Err(err) => return Err(err),
         };
+        saved += 1;
         frame_count += u64::from(count);
         before += input_size;
         after += len;
         let counter = if total == 1 { format!("[{count}/{count}]") } else { format!("[{current}/{total}]") };
-        log(format!("  {counter} {input} · {} {count} | {} → {}", m.label_frames, human_size(input_size), human_size(len)));
-        let dest = if total == 1 { path.as_path() } else { path.parent().unwrap_or(&path) };
+        if base.menu_job {
+            let published = path.file_name().unwrap_or_default().to_string_lossy();
+            let names = if c.motion.frames {
+                format!("{input} → {count} {}", c.format.extension().to_uppercase())
+            } else if assemble {
+                published.into_owned()
+            } else {
+                format!("{input} → {published}")
+            };
+            let sizes = if total > 1 { format!(" · {} → {}", human_size(input_size), human_size(len)) }
+                else { String::new() };
+            log(format!("  [{current}/{total}] {names}{sizes}"));
+        } else {
+            log(format!("  {counter} {input} · {} {count} | {} → {}", m.label_frames, human_size(input_size), human_size(len)));
+        }
+        let dest = if (total == 1 && !base.menu_job) || c.motion.frames { path.as_path() }
+            else { path.parent().unwrap_or(&path) };
         if !roots.iter().any(|root| dest.starts_with(root)) {
             roots.push(dest.to_owned());
         }
@@ -933,12 +901,30 @@ pub(super) fn dispatch(inputs: &mut CollectedInputs, base: &mut Config) -> Resul
         after += out_bytes;
     }
     if errors > 0 { HAD_ERRORS.store(true, Ordering::Relaxed); }
-    voyage_summary(total, start.elapsed(), errors, before, after, cut);
-    eprintln!("  {} {frame_count}", m.label_frames);
-    for root in roots {
-        eprintln!("  {}", m.output_label.replacen("{}", &root.display().to_string(), 1));
+    let uniform = stills.is_empty() && planned.iter().all(|(_, c)| c.format == cfg.format);
+    let result = if uniform {
+        let format = match cfg.format {
+            ImageFormat::Png if cfg.motion.apng && !cfg.motion.frames => "APNG".to_string(),
+            ImageFormat::WebP => "WebP".to_string(),
+            ImageFormat::Jpeg => "JPEG".to_string(),
+            _ => cfg.format.extension().to_uppercase(),
+        };
+        if cfg.motion.frames {
+            Voyage::Saved(format!("{} {frame_count} → {format}", m.label_frames))
+        } else {
+            Voyage::Saved(format!("{saved} {format} · {} {frame_count}", m.label_frames))
+        }
+    } else {
+        Voyage::Files(total)
+    };
+    voyage_summary(result, start.elapsed(), errors, Some((before, after)));
+    if !uniform {
+        eprintln!("  {} {frame_count}", m.label_frames);
     }
-    finish_voyage(cut, errors == 0);
+    for root in roots {
+        eprintln!("  {}", m.output_label.replacen("{}", &output_location(&root), 1));
+    }
+    finish_voyage(cut, errors == 0, after < before);
     Ok(true)
 }
 
@@ -1073,9 +1059,11 @@ fn process(
             let c = frame.as_ref().unwrap_or(c);
             let (mut d, _) = run_pipeline_owned_with_evict(raw, c, path, svg, render, permit, None)?;
             let mut budget = StageBudget {
+                retain: None,
                 input: Some(path),
                 permit: d.permit.as_mut().context("missing slideshow memory permit")?,
                 held_already: 0,
+                input_bytes: 0,
                 evictor: None,
             };
             accept(i, d.img, Delay::from_numer_denom_ms(1000, 1), &mut budget)?;
@@ -1100,9 +1088,11 @@ fn process(
         need: 0,
     };
     let mut budget = StageBudget {
+        retain: None,
         input: Some(paths[0]),
         permit: &mut permit,
         held_already: 0,
+        input_bytes: 0,
         evictor: None,
     };
     // Decoder canvas, prior/disposed frame, RGBA working copy, resize + encoder.

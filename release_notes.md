@@ -1,6 +1,48 @@
 <!-- Only the first block before the divider is published. Keep the general Discussions link here. The release workflow creates a discussion and inserts its URL on GitHub. -->
 
-## SeaMaestro v2.6.0-dev.6
+## SeaMaestro v2.6.0
+
+### Start from the console
+
+Open either edition with no files to pick files or folders, paste a path or
+drop items into the window. Choose a format or type short settings. Enter
+`?` to see the reference without losing your selection. Process another
+batch in the same window with fresh defaults and a compatible warm Cut engine.
+At the source prompt, choose `L` to switch languages and remember your choice
+on this PC. Choose `?` for menu codes or run `--help` for CLI options.
+Dragging files onto a preset EXE still runs that preset immediately.
+At the source prompt, an empty Enter exits. After selecting files, Enter
+runs the action shown beside it. On a double-click, a renamed portable EXE
+uses its language and offers its preset separately under `7`. The job banner
+shows the chosen settings. A mixed selection separates photos, animations and videos.
+Copy files and folders in Explorer with Ctrl+C, then type 3 and press Enter
+at the source prompt. If the terminal pasted only one path, use - to return
+to that prompt. Review the groups before converting. The menu counts
+overlapping paths once and previews GIF slideshows. Existing animations
+default to separate animated WebP files. Short codes
+accept spaces, hyphens and underscores regardless of case.
+
+- Choose the destination once on the first menu after selecting inputs. Use `8` to
+  choose a different folder in Windows or `9` to restore automatic placement.
+  Switching groups keeps the folder. Selecting new inputs resets it.
+  The closing summary includes the output location, elapsed time and sizes.
+  For a clip, it lists the sizes of the source and result without a savings
+  percentage against the entire movie.
+- The menu lists readable items even if another image cannot be opened.
+  An unreadable image does not block conversion of the videos. Merge marks a
+  PDF with missing pages. GIF slideshows skip affected folders. If a subfolder
+  cannot be scanned, choose a readable folder for Merge or slideshow creation.
+- The Help shortcut and its matching hint use the same green as the reference
+  headings. File paste retries briefly if another program holds the clipboard.
+- For removable media, SeaMaestro places results in the `SeaMaestro` folder
+  inside your Windows Downloads folder. An explicit destination takes priority.
+- Redirected images work without flags. Unsupported short options are rejected
+  before conversion. An omitted final Cut edge touch-up now reports partial output.
+- DirectML startup explains the possible first-use delay. Video output checks
+  long directory paths consistently. SVGZ releases its decompression reservation
+  on success and error.
+- Fixed a crash that could occur after writing a video clip when Windows
+  was still cleaning up the decoder.
 
 ### Turn local videos into GIFs, animated WebP or animated PNG
 
@@ -9,7 +51,7 @@ By default each video produces one GIF at the original display size and 10 fps.
 Rename a copy to `SeaMaestro_video_webp.exe` for animated WebP or
 `SeaMaestro_video_png.exe` for a single full-colour animated PNG.
 Use `speed2x` for double speed or `speed0.5x` for slow motion.
-Try `SeaMaestro_video_1280_fps15.exe` for a smaller frame with smoother motion.
+Try `SeaMaestro_video_1280_fps15.exe` for a 1280 px long edge at 15 fps.
 
 ```powershell
 .\SeaMaestro.exe --video demo.mp4 --start 12.5 --duration 6 --output excerpt.gif
@@ -17,15 +59,11 @@ Try `SeaMaestro_video_1280_fps15.exe` for a smaller frame with smoother motion.
 .\SeaMaestro.exe --video demo.mp4 --format png --duration 5 --size 1280
 ```
 
-The banner shows the active video settings. The console shows the original
-file size and video length, gives an example at the prompts and compares
-the source and output sizes after saving. For a long recording, type
-`all` at the start prompt for the entire video, or enter a start time
-and duration. Press Enter twice for the first 15 seconds. You can correct
-a mistyped time in the same window. For batch jobs, specify a duration or
-`--duration all` to include videos longer than 30 seconds. A folder in
-ordinary photo mode continues to ignore movies.
-Open a video preset without a file for help. Recordings with audio extending
+Every video runs to the end by default, including in folders and unattended
+jobs. Choose `4` in the video menu to set an optional start and duration.
+The console shows progress and the growing output size. Press Ctrl+C to stop.
+Ordinary photo presets continue to ignore videos in folders.
+Recordings with audio extending
 past the video keep the final picture until the end of the clip.
 
 Video decoding uses Windows Media Foundation and the codecs on your PC.
@@ -35,6 +73,27 @@ For screen recordings, the GIF encoder reuses unchanged areas and can
 compress several frames in parallel within its memory budget.
 GIF has limited colour. APNG can get large and some viewers show only the
 first picture. Try a browser for playback. Use Ctrl+C to cancel during conversion.
+
+### Faster photo processing
+
+- With a fixed quality and `--max`, SeaMaestro can reuse the original decoded
+  image for each smaller size. This saves repeated RAW development. If the
+  image does not fit the cache, conversion continues from the source file.
+- Fujifilm X-Trans processing can use more CPU cores as other RAW files finish.
+- Quarter turns of large photos and video frames run in parallel.
+
+### More predictable batch processing
+
+- Scan reserves memory for colour noise reduction before workers start processing
+  photos. Large batches may run fewer files at once to preserve image quality.
+- Crop and Sharpen share that budget. Completing a scan now leaves room for
+  sharpening at the final size. Incomplete operations appear beside the file
+  and in the summary.
+- SVG files with large linked images can retry after another worker frees
+  memory. Invalid resources and images above safety limits are still rejected.
+- If memory is still insufficient, SeaMaestro names the affected files and
+  the skipped step in the summary and returns exit code 1.
+- Parallel workers now report completed photos in ascending order.
 
 SHA-256 (light build, SeaMaestro.exe): TO_BE_FILLED
 

@@ -1,8 +1,9 @@
+mod common;
+
 use image::{AnimationDecoder, ImageReader, Rgba, RgbaImage};
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[test]
 fn subrectangles_restore_previous_and_keep_variable_delays() {
@@ -68,7 +69,7 @@ impl Sandbox {
         Self(path)
     }
     fn run(&self, args: &[&str], ok: bool) -> String {
-        let res = Command::new(env!("CARGO_BIN_EXE_SeaMaestro"))
+        let res = common::command(env!("CARGO_BIN_EXE_SeaMaestro"))
             .current_dir(&self.0)
             .args(args)
             .args(["--nopause", "--lang", "en"])
@@ -312,7 +313,7 @@ fn renamed_executable_presets_do_not_require_cli() {
     fs::hard_link(env!("CARGO_BIN_EXE_SeaMaestro"), &exe)
         .or_else(|_| fs::copy(env!("CARGO_BIN_EXE_SeaMaestro"), &exe).map(|_| ()))
         .unwrap();
-    let result = Command::new(exe)
+    let result = common::command(exe)
         .current_dir(&s.0)
         .arg("photos")
         .output()
@@ -381,7 +382,7 @@ fn drop_on_gif_then_png_needs_no_animation_flags() {
         fs::hard_link(original, &exe)
             .or_else(|_| fs::copy(original, &exe).map(|_| ()))
             .unwrap();
-        let result = Command::new(exe)
+        let result = common::command(exe)
             .current_dir(&s.0)
             .arg(input)
             .output()
@@ -508,7 +509,7 @@ fn nocut_overrides_renamed_cut_for_animation() {
     fs::hard_link(env!("CARGO_BIN_EXE_SeaMaestro"), &exe)
         .or_else(|_| fs::copy(env!("CARGO_BIN_EXE_SeaMaestro"), &exe).map(|_| ()))
         .unwrap();
-    let out = Command::new(exe).current_dir(&s.0).args(["--nocut", "clip.gif"]).output().unwrap();
+    let out = common::command(exe).current_dir(&s.0).args(["--nocut", "clip.gif"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(s.0.join("SeaMaestroResized/000003.jpg").exists());
     assert!(!s.0.join("clip_animated.gif").exists());
@@ -574,7 +575,7 @@ fn slideshow_and_icon_respect_the_resize_budget_before_replacement() {
     ] {
         let target = s.0.join(file);
         fs::write(&target, b"keep").unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_SeaMaestro"))
+        let out = common::command(env!("CARGO_BIN_EXE_SeaMaestro"))
             .current_dir(&s.0)
             .env("SEAMAESTRO_RAM_MB", "400")
             .args(args)
@@ -600,7 +601,7 @@ fn size_preset_and_cli_export_identical_jpegs_without_overwrite() {
         let wd = s.0.join(n.to_string());
         fs::create_dir(&wd).unwrap();
         fs::write(wd.join("dance.gif"), &gif).unwrap();
-        let output = Command::new(exe).current_dir(&wd).arg("dance.gif").output().unwrap();
+        let output = common::command(exe).current_dir(&wd).arg("dance.gif").output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let folder = wd.join("SeaMaestroResized");
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);

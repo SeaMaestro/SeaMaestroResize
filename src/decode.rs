@@ -1396,11 +1396,78 @@ fn svg_fonts() -> &'static std::sync::Arc<usvg::fontdb::Database> {
     })
 }
 
+// A document can reference multiple images. Their encoded bytes survive
+// validation, whereas successive decoder workspaces can reuse the same peak.
+// Never sleep inside a resolver. Remember a denied peak for a clean retry.
+pub(crate) struct SvgSpace<'a>(Mutex<SvgCharge<'a>>);
+
+struct SvgCharge<'a> {
+    permit: MemPermit<'a>,
+    live: u64,
+    denied: u64,
+}
+
+impl Default for SvgSpace<'static> {
+    fn default() -> Self {
+        Self::new(MemPermit { budget: mem_budget(), need: 0 }, 0)
+    }
+}
+
+impl<'a> SvgSpace<'a> {
+    pub(crate) fn new(permit: MemPermit<'a>, live: u64) -> Self {
+        Self(Mutex::new(SvgCharge { permit, live, denied: 0 }))
+    }
+
+    pub(crate) fn claim(&self, bytes: u64, retain: bool) -> Option<()> {
+        let mut state = self.0.lock().ok()?;
+        let peak = state.live.checked_add(bytes)?;
+        if !state.permit.try_grow_to_with_evict(peak, || false) {
+            state.denied = state.denied.max(peak);
+            return None;
+        }
+        if retain { state.live = peak; }
+        Some(())
+    }
+
+    pub(crate) fn finish(self) -> Result<(MemPermit<'a>, u64)> {
+        let state = self.0.into_inner().map_err(|_| anyhow::anyhow!("SVG memory accounting failed"))?;
+        if state.denied != 0 { return Err(SvgPressure(state.denied).into()); }
+        Ok((state.permit, state.live))
+    }
+}
+
+// A nested SVGZ shares its parent's accounting. Return only the bytes we
+// claimed, even if allocation, decompression or XML validation fails.
+struct SvgBufferCharge<'s, 'a> {
+    space: &'s SvgSpace<'a>,
+    bytes: usize,
+}
+
+impl Drop for SvgBufferCharge<'_, '_> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            let mut state = self.space.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.live -= self.bytes as u64;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SvgPressure(pub u64);
+
+impl std::fmt::Display for SvgPressure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SVG — {}", msg().err_memory_pressure)
+    }
+}
+impl std::error::Error for SvgPressure {}
+
 // Neither resvg nor every PDF reader can decode arithmetic or lossless
 // JPEGs. Normalize these once for both rendering paths. A failed conversion
 // must fail the document rather than silently remove an <image> node.
 #[derive(Default)]
 struct SvgImages {
+    space: SvgSpace<'static>,
     failed: std::sync::atomic::AtomicBool,
     reserved: Mutex<u64>,
     cmyk: Mutex<CmykSources>,
@@ -1460,9 +1527,8 @@ impl SvgImages {
             if w == 0 || h == 0 { return None; }
             if format != image::ImageFormat::Jpeg {
                 let peak = estimate_image_peak(w, h, raw.len())?;
-                let budget = mem_budget();
-                if peak > vector_peak_cap() || !budget.try_acquire(peak) { return None; }
-                let _permit = MemPermit { budget, need: peak };
+                if peak > vector_peak_cap() { return None; }
+                self.space.claim(peak, false)?;
                 if format == image::ImageFormat::Png {
                     resvg::tiny_skia::Pixmap::decode_png(raw).ok()?;
                 } else {
@@ -1502,7 +1568,7 @@ impl SvgImages {
             self.nesting.fetch_sub(1, Relaxed);
             return None;
         }
-        let tree = with_svg_xml(data, mem_budget(), |xml| {
+        let tree = with_svg_space(data, &self.space, |xml| {
             validate_svg_uris(&svg_xml_document(xml)?, true)?;
             // Retain usvg's prohibition on external references in a subimage.
             usvg::Tree::from_data_nested(xml.as_bytes(), opt, res).context("Invalid nested SVG")
@@ -1534,9 +1600,7 @@ impl SvgImages {
         }
         // Parsing can already hold the input permit. Never wait for another
         // worker here, as it could be holding its own document while parsing.
-        let budget = mem_budget();
-        if !budget.try_acquire(peak) { return None; }
-        let _permit = MemPermit { budget, need: peak };
+        self.space.claim(peak, !standard || cmyk)?;
         let normalized = crate::metadata::jpeg_for_svg(raw)?;
         let raw = &normalized;
         if (standard || matches!(marker, 0xC9 | 0xCA)) && !crate::jpeg_dct::complete_coefficients(raw) {
@@ -1645,10 +1709,8 @@ fn svg_resolvers(images: &SvgImages) -> usvg::Resolvers<'_> {
                     let file = svg_file::open(opt.resources_dir.as_deref()?, href)?;
                     let meta = file.metadata().ok()?;
                     let len = meta.len();
-                    let budget = mem_budget();
-                    if !meta.is_file() || len > max_alloc().min(crate::MAX_INPUT_SIZE)
-                        || !budget.try_acquire(len) { return None; }
-                    let _permit = MemPermit { budget, need: len };
+                    if !meta.is_file() || len > max_alloc().min(crate::MAX_INPUT_SIZE) { return None; }
+                    images.space.claim(len, true)?;
                     let buf = read_svg_resource(file, len)?;
                     let image = images.resolve_bytes(std::sync::Arc::new(buf), opt, res)?;
                     // The parsed tree can retain many different external files.
@@ -1832,11 +1894,19 @@ pub(crate) fn max_raster_image_peak(tree: &usvg::Tree) -> Option<u64> {
 }
 
 pub(crate) struct ParsedSvg {
+    pub retained: u64,
     pub images_valid: bool,
     pub cmyk: CmykSources,
     pub tree: usvg::Tree,
     pub width: u32,
     pub height: u32,
+}
+
+impl ParsedSvg {
+    pub(crate) fn validate_images(&self) -> Result<()> {
+        anyhow::ensure!(self.images_valid, "Missing, invalid, unsupported or oversized SVG image resource");
+        Ok(())
+    }
 }
 
 fn find_subslice(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
@@ -1926,10 +1996,17 @@ const MAX_SVG_DECOMPRESSED: u64 = 256 * 1024 * 1024;
 
 // Parsing already holds the input. Do not wait on another worker with a
 // partly decompressed document. Charge both buffers during a reallocation.
+#[cfg(test)]
 fn with_svg_xml<T>(
     raw: &[u8], budget: &MemBudget, parse: impl FnOnce(&str) -> Result<T>,
 ) -> Result<T> {
-    let mut permit = MemPermit { budget, need: 0 };
+    with_svg_space(raw, &SvgSpace::new(MemPermit { budget, need: 0 }, 0), parse)
+}
+
+fn with_svg_space<T>(
+    raw: &[u8], space: &SvgSpace<'_>, parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    let mut charge = SvgBufferCharge { space, bytes: 0 };
     let mut buf = Vec::new();
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = GzDecoder::new(raw);
@@ -1939,13 +2016,13 @@ fn with_svg_xml<T>(
             if n == 0 { break; }
             let next = buf.len() + n;
             anyhow::ensure!(next as u64 <= MAX_SVG_DECOMPRESSED, "SVG decompression limit exceeded");
-            if next > buf.capacity() {
+            if next > charge.bytes {
                 let cap = next.next_power_of_two();
-                let peak = permit.need + cap as u64;
-                anyhow::ensure!(permit.try_grow_to_with_evict(peak, || false),
+                anyhow::ensure!(space.claim(cap as u64, true).is_some(),
                     "SVG decompression exceeds available memory limit");
+                let replacement = SvgBufferCharge { space, bytes: cap };
                 buf.try_reserve_exact(cap - buf.len()).context("SVG decompression allocation failed")?;
-                permit.shrink_to(buf.capacity() as u64);
+                charge = replacement; // Release the old charge only after the buffer grew.
             }
             buf.extend_from_slice(&chunk[..n]);
         }
@@ -1981,13 +2058,22 @@ fn validate_svg_uris(doc: &usvg::roxmltree::Document<'_>, nested: bool) -> anyho
 }
 
 fn parse_svg_structure(raw: &[u8], path: Option<&Path>) -> anyhow::Result<ParsedSvg> {
-    let images = SvgImages::default();
-    let tree = with_svg_xml(raw, mem_budget(), |xml| {
+    let permit = MemPermit { budget: mem_budget(), need: 0 };
+    parse_svg_charged(raw, path, permit, 0).map(|(svg, _)| svg)
+}
+
+pub(crate) fn parse_svg_charged(
+    raw: &[u8], path: Option<&Path>, permit: MemPermit<'static>, input: u64,
+) -> Result<(ParsedSvg, MemPermit<'static>)> {
+    let images = SvgImages { space: SvgSpace::new(permit, input), ..Default::default() };
+    let tree = with_svg_space(raw, &images.space, |xml| {
         let doc = svg_xml_document(xml)?;
         validate_svg_uris(&doc, false)?;
         usvg::Tree::from_xmltree(&doc, &svg_options(path), &svg_resolvers(&images))
             .map_err(|_| anyhow::anyhow!("SVG parse failed"))
-    })?;
+    });
+    let (permit, live) = images.space.finish()?;
+    let tree = tree?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         anyhow::bail!("SVG has invalid size");
@@ -1997,13 +2083,14 @@ fn parse_svg_structure(raw: &[u8], path: Option<&Path>) -> anyhow::Result<Parsed
             eprintln!("  {} — {}", name.to_string_lossy(), crate::msg().note_svg_font);
         }
     }
-    Ok(ParsedSvg {
+    Ok((ParsedSvg {
+        retained: live.saturating_sub(input),
         images_valid: !images.failed.load(std::sync::atomic::Ordering::Relaxed),
         cmyk: images.cmyk.into_inner().map_err(|_| anyhow::anyhow!("SVG image mapping failed"))?,
         tree,
         width: size.width().ceil() as u32,
         height: size.height().ceil() as u32,
-    })
+    }, permit))
 }
 
 /// Tests inspect the intermediate syntax tree even for rejected documents.
@@ -2016,7 +2103,7 @@ pub(crate) fn parse_svg(raw: &[u8], path: Option<&Path>) -> anyhow::Result<Parse
 /// Apply the same image validation to probing, single files, batches and animations.
 pub(crate) fn parse_svg_for_render(raw: &[u8], path: Option<&Path>) -> anyhow::Result<ParsedSvg> {
     let svg = parse_svg_structure(raw, path)?;
-    anyhow::ensure!(svg.images_valid, "Missing, invalid, unsupported or oversized SVG image resource");
+    svg.validate_images()?;
     Ok(svg)
 }
 
@@ -2704,6 +2791,33 @@ fn raw_workers(cpus: usize, active: usize) -> usize {
     (cpus / active.max(1)).clamp(1, 8)
 }
 
+// X-Trans stripes read a separate source. Revisit their share of the same
+// pool between waves, after other files may have finished developing.
+fn raw_wave_width(cpus: usize, active: usize, remaining: usize) -> usize {
+    raw_workers(cpus, active).min(remaining)
+}
+
+fn reserve_raw_buffers(
+    buffers: &mut Vec<Vec<u64>>,
+    lanes: usize,
+    stride: usize,
+    permit: &mut MemPermit<'_>,
+) {
+    let cost = (stride * 8) as u64;
+    while buffers.len() < lanes {
+        // Never wait while holding the image or other scratch buffers.
+        if !permit.budget.try_acquire(cost) { break; }
+        let mut buf = Vec::<u64>::new();
+        if buf.try_reserve_exact(stride).is_err() {
+            permit.budget.release(cost);
+            break;
+        }
+        permit.need += cost;
+        buf.resize(stride, 0);
+        buffers.push(buf);
+    }
+}
+
 // All buffers belong to this invocation. Stages run synchronously. AHD
 // alternates even/odd rows and columns to keep read halos disjoint.
 // X-Trans reads a separate source, so adjacent stripes can run together.
@@ -2720,24 +2834,18 @@ extern "C" fn sm_raw_parallel(
         || !(1..=i32::MAX as usize).contains(&nx) || !(1..=i32::MAX as usize).contains(&ny)
         || nx.checked_mul(ny).is_none() { return 0; }
     let budget = mem_budget();
-    let active = ACTIVE_LIBRAW.load(std::sync::atomic::Ordering::Relaxed);
-    let lanes = raw_workers(rayon::current_num_threads(), active)
-        .min(nx.div_ceil(step).saturating_mul(ny.div_ceil(step)));
-    if lanes < 2 { return 0; }
+    let cpus = rayon::current_num_threads();
+    let tiles = nx.div_ceil(step).saturating_mul(ny.div_ceil(step));
+    let active = || ACTIVE_LIBRAW.load(std::sync::atomic::Ordering::Relaxed);
+    let lanes = raw_wave_width(cpus, active(), tiles);
+    // With a busy pool, a single X-Trans stripe can start now and grow later.
+    if lanes < 2 && (step != 1 || cpus < 2 || tiles < 2) { return 0; }
     let stride = bytes.div_ceil(8);
     let cost = (stride * 8) as u64;
     let mut permit = MemPermit { budget, need: 0 };
     let mut buffers = Vec::with_capacity(lanes);
-    for _ in 0..lanes {
-        // Never block on another reservation while holding the image.
-        let mut buf = Vec::<u64>::new();
-        if !budget.try_acquire(cost) { break; }
-        permit.need += cost;
-        if buf.try_reserve_exact(stride).is_err() { break; }
-        buf.resize(stride, 0);
-        buffers.push(buf);
-    }
-    if buffers.len() < 2 { return 0; }
+    reserve_raw_buffers(&mut buffers, lanes, stride, &mut permit);
+    if buffers.len() < lanes.min(2) { return 0; }
     let addr = ctx as usize;
     for dy in 0..step.min(ny) {
         for dx in 0..step.min(nx) {
@@ -2749,6 +2857,14 @@ extern "C" fn sm_raw_parallel(
                 if buffers.len() > 1 && !budget.room_for(cost) {
                     buffers.truncate(1);
                     permit.shrink_to(cost);
+                } else if step == 1 && first > 0 {
+                    let wanted = raw_wave_width(cpus, active(), count - first);
+                    if wanted < buffers.len() {
+                        buffers.truncate(wanted);
+                        permit.shrink_to(cost * wanted as u64);
+                    } else {
+                        reserve_raw_buffers(&mut buffers, wanted, stride, &mut permit);
+                    }
                 }
                 let n = buffers.len().min(count - first);
                 buffers[..n].par_iter_mut().enumerate().for_each(|(i, buf)| {
@@ -2861,6 +2977,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dev9_svg_scratch_reuses_a_peak_and_releases_before_retry() {
+        let budget = MemBudget::new_for_test(1000);
+        assert!(budget.try_acquire(500));
+        let other = MemPermit { budget: &budget, need: 500 };
+        let input = || {
+            assert!(budget.try_acquire(100));
+            SvgSpace::new(MemPermit { budget: &budget, need: 100 }, 100)
+        };
+        let first = input();
+        first.claim(50, true).unwrap();
+        first.claim(200, false).unwrap();
+        first.claim(250, false).unwrap();
+        assert_eq!(budget.used(), 900);
+        assert!(first.claim(450, false).is_none());
+        let err = first.finish().err().unwrap();
+        assert_eq!(err.downcast_ref::<SvgPressure>().unwrap().0, 600);
+        assert_eq!(budget.used(), 500);
+        drop(other);
+        assert!(budget.try_acquire(600));
+        let retry = SvgSpace::new(MemPermit { budget: &budget, need: 600 }, 100);
+        retry.claim(50, true).unwrap();
+        retry.claim(450, false).unwrap();
+        let (permit, live) = retry.finish().unwrap();
+        assert_eq!((live, permit.need), (150, 600));
+        drop(permit);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn audit4_icc_checks_both_limits_before_allocating() {
         let cap = crate::svg_pdf::ICC_LIMIT;
         assert_eq!(jxl_icc_buffer(cap, cap as u64).unwrap().len(), cap);
@@ -2903,6 +3048,24 @@ mod tests {
             assert!(!budget.try_acquire(261*M));
             budget.release(764*M);
         });
+    }
+
+    #[test]
+    fn dev7_raw_wave_rebalances_with_memory_and_tail_limits() {
+        assert_eq!(raw_wave_width(12, 5, 9), 2);
+        assert_eq!(raw_wave_width(12, 1, 7), 7);
+        assert_eq!(raw_wave_width(12, 8, 7), 1);
+        let budget = MemBudget::new_for_test(3072);
+        let mut permit = MemPermit { budget: &budget, need: 0 };
+        let mut buffers = Vec::new();
+        reserve_raw_buffers(&mut buffers, 2, 128, &mut permit);
+        assert_eq!(buffers.len(), 2);
+        reserve_raw_buffers(&mut buffers, 7, 128, &mut permit);
+        assert_eq!(buffers.len(), 3);
+        assert_eq!(permit.need, 3072);
+        drop(buffers);
+        drop(permit);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
@@ -3631,6 +3794,28 @@ mod tests {
                              (4, usize::MAX, 1), (1, 1, 0), (1, 1, 5)] {
             assert!(rawler_dims(w, h, cpp, u64::MAX).is_none());
         }
+    }
+
+    #[test]
+    fn svgz_releases_only_its_buffer_in_shared_space() {
+        let budget = MemBudget::new_for_test(512 * 1024);
+        let space = SvgSpace::new(MemPermit { budget: &budget, need: 0 }, 0);
+        space.claim(123, true).unwrap(); // The parent already owns some bytes.
+        let xml = format!("<svg><!--{}--></svg>", "x".repeat(90_000));
+        let gz = gzip_bytes(xml.as_bytes());
+        with_svg_space(&gz, &space, |text| {
+            assert_eq!(text, xml);
+            space.claim(456, true).unwrap(); // A resource survives the callback.
+            Ok(())
+        }).unwrap();
+        let live = || space.0.lock().unwrap().live;
+        assert_eq!(live(), 123 + 456);
+        let truncated = &gz[..gz.len() - 4];
+        assert!(with_svg_space::<()>(truncated, &space, |_| panic!("bad gzip trailer")).is_err());
+        assert_eq!(live(), 123 + 456);
+        assert!(with_svg_space::<()>(&gzip_bytes(b"<svg>"), &space, |_| panic!("bad XML")).is_err());
+        assert_eq!(space.finish().unwrap().1, 123 + 456);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

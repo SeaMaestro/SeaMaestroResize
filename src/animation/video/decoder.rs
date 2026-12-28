@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 // of mdat. The Windows splitter still signals ENDOFSTREAM with S_OK. Inspect
 // only top-level box headers on an early end, never the media payload.
 pub(super) fn check_tail(path: &Path) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -26,24 +25,71 @@ pub(super) fn check_tail(path: &Path) -> Result<()> {
     let mut offset = 0;
     while len - offset >= 8 {
         check_cancel()?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut header = [0; 8];
-        file.read_exact(&mut header)?;
-        let (size, min) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
-            0 => break, // extends to EOF
-            1 => {
-                file.read_exact(&mut header)?;
-                (u64::from_be_bytes(header), 16)
-            }
-            size => (u64::from(size), 8),
-        };
-        ensure!(
-            (min..=len - offset).contains(&size),
-            "video · MP4 box at {offset} · EOF"
-        );
-        offset += size;
+        offset = box_header(&mut file, offset, len)?.2;
     }
     Ok(())
+}
+
+// Skip payloads, including large mdat boxes. A child must fit inside its parent.
+fn box_header(file: &mut fs::File, offset: u64, end: u64) -> Result<([u8; 4], u64, u64)> {
+    use std::io::Read;
+    ensure!(end.saturating_sub(offset) >= 8, "video · MP4 header");
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = [0; 8];
+    file.read_exact(&mut header)?;
+    let kind = header[4..].try_into().unwrap();
+    let (size, min) = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+        0 => (end - offset, 8),
+        1 => {
+            file.read_exact(&mut header)?;
+            (u64::from_be_bytes(header), 16)
+        }
+        size => (u64::from(size), 8),
+    };
+    ensure!((min..=end-offset).contains(&size), "video · MP4 box at {offset} · EOF");
+    Ok((kind, offset + min, offset + size))
+}
+
+// Optional menu hint only. Avoid opening a second decoder, scanning the media
+// stream or trusting container metadata to decide when to stop conversion.
+pub(crate) fn preview_duration(path: &Path) -> Option<i64> {
+    use std::io::Read;
+    let ext = path.extension()?.to_str()?;
+    if !["mp4", "m4v", "mov", "3gp", "3g2"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return None;
+    }
+    local(path).ok()?;
+    let mut file = fs::File::open(fs_path(path)).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    let mut pos = 0;
+    let mut movie = false;
+    for _ in 0..128 {
+        let (kind, payload, next) = box_header(&mut file, pos, end).ok()?;
+        if !movie && &kind == b"moov" {
+            movie = true;
+            pos = payload;
+            end = next;
+            continue;
+        }
+        if movie && &kind == b"mvhd" {
+            let mut buf = [0u8; 32];
+            let n = (next - payload).min(32) as usize;
+            file.read_exact(&mut buf[..n]).ok()?;
+            let (i, length) = match buf[0] {
+                0 if n >= 20 => (12, u64::from(u32::from_be_bytes(buf[16..20].try_into().ok()?))),
+                1 if n >= 32 => (20, u64::from_be_bytes(buf[24..32].try_into().ok()?)),
+                _ => return None,
+            };
+            if length == 0 || length == u64::MAX || (i == 12 && length == u64::from(u32::MAX)) {
+                return None;
+            }
+            let scale = u32::from_be_bytes(buf[i..i+4].try_into().ok()?);
+            let ticks = (u128::from(length) * SEC as u128).checked_div(u128::from(scale))?;
+            return i64::try_from(ticks).ok().filter(|&t| t > 0);
+        }
+        pos = next;
+    }
+    None
 }
 
 #[derive(Default, Clone, Copy)]

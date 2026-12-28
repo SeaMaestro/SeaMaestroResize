@@ -7,6 +7,73 @@ the property is comparative, such as preserving opacity or JPEG modes.
 Check pixels, geometry, metadata or the relevant failure and output safety.
 An exit code alone cannot establish image quality.
 
+## Interactive start on Windows
+
+Use a new directory for each run. Python with Pillow drives only the child
+process in its own hidden console. Run `menu` on both editions, then `engine`
+on Cut. Run `preset` on a Light copy named `SeaMaestro_90_webp_ru.exe`.
+Run `summary` on the two Russian copies below. It checks the short startup,
+batch labels, the size of each conversion choice, output dimensions and separators.
+Check that `2000 webp` gives a resized WebP, `7` applies the named JPEG
+preset and an empty Enter on the next photo gives an original-size JPEG.
+Language-only names must not offer option 7.
+
+Run `media` on both Russian copies. It exercises a folder plus overlapping
+paths, adjacent quoted paths, all three media groups, explicit clip selection
+and back, preserving a real animation, a mixed GIF slideshow and the 1280 px
+long edge on a smaller input. It decodes the outputs. Console input injection
+cannot demonstrate what a particular terminal forwards from Explorer.
+Separately try a multiple-file drop, then copy a mixed selection in Explorer
+and choose 3 in the source menu. Confirm the displayed inventory in both cases.
+Copy three files and two folders in Explorer. Paste just one path, first a
+file, then a folder. Check that only this source appears and no [+] is offered.
+Entering + must not read the clipboard, change the destination, or start a job.
+Use - to return to the source prompt and enter 3. Check the whole selection
+and the group choice before converting. With a mixed photo and movie dropped
+directly on the EXE, check rejection before any output. Verify the source appears
+above the choices, the destination and option 8 below, then Back and Help.
+
+Run the folder and color cases on both Russian builds. They exercise a corrupt
+GIF alongside healthy albums, incomplete PDF naming, a locked file and child
+directory, an inaccessible root, a mistyped path, and a separate movie job.
+They use temporary handles to deny sharing on their own fixtures. No changes
+to access permissions are needed. The color cases read console cell attributes
+and verify restoration of the output mode. Test real removable media separately.
+
+```powershell
+# Isolated LOCALAPPDATA. Check menu language, CLI override, write failure,
+# two photo animations and the GIF-only preview on the unrenamed binaries.
+python -I -B -X utf8 bench/console_gate.py SeaMaestro.exe language bench/out/language-light
+python -I -B -X utf8 bench/console_gate.py SeaMaestroCut.exe language bench/out/language-cut
+python -I -B -X utf8 bench/console_gate.py SeaMaestro.exe menu bench/out/menu-light
+python -I -B -X utf8 bench/console_gate.py SeaMaestroCut.exe menu bench/out/menu-cut
+python -I -B -X utf8 bench/console_gate.py SeaMaestroCut.exe engine bench/out/menu-engine
+python -I -B -X utf8 bench/console_gate.py SeaMaestro_90_webp_ru.exe preset bench/out/menu-preset
+python -I -B -X utf8 bench/console_gate.py SeaMaestro_2000_ru.exe summary bench/out/menu-summary
+python -I -B -X utf8 bench/console_gate.py SeaMaestroCut_ru.exe summary bench/out/menu-summary-cut
+python -I -B -X utf8 bench/console_gate.py SeaMaestro_ru.exe media bench/out/media-light
+python -I -B -X utf8 bench/console_gate.py SeaMaestroCut_ru.exe media bench/out/media-cut
+foreach ($exe in 'SeaMaestro_ru.exe', 'SeaMaestroCut_ru.exe') {
+    foreach ($case in 'folders', 'independent', 'blocked', 'albums', 'color', 'plain', 'dumb', 'location') {
+        python -I -B -X utf8 bench/console_gate.py $exe $case "bench/out/$exe-$case"
+        if ($LASTEXITCODE) { throw "Failed $exe $case" }
+    }
+}
+```
+
+Check the transcript, the decoded files and the exit code. The engine case uses
+real CPU inference twice in the same process. Separately check file and folder
+pickers, cancel, a Start menu launch of the installed package and a removable
+drive with and without an explicit destination. The location case checks the
+blank line after the frame, the automatic preview, overlapping inputs, Help,
+the absence of repeated destination controls and the actual collision suffix.
+Check that a whole video batch gets one final summary and that an excerpt
+does not claim a percentage saving against a complete movie.
+On a desktop use 8 from a mixed group, cancel, then choose a path with spaces.
+Check switching groups, slideshow settings, a new job via 4, restoring auto
+via 9 and a fresh source. Compare the final output path to the saved files. Keep stdin, direct Explorer
+drop, unknown short options and `--nopause` covered outside the menu.
+
 From the repository root on Windows, point `$bin` at the candidate release
 directory and `$data` at the owner's benchmark directory. Use a new report
 filename each time. The local runner uses Python 3.11+ and Pillow.
@@ -32,8 +99,11 @@ screen recordings separately, including small text, a window change, pauses
 and a non-keyframe seek. Compare original size with 1280 and 960 when the
 source allows it. Check readability, timing, file sizes and the last-to-first
 transition. In a console, verify the video banner precedes the first path and
-shows the effective format, frame rate, loop count and size. On a long recording
-check that the choices appear before input. Enter twice selects 15 seconds,
+shows the effective format, frame rate, loop count and size. Verify a complete long recording
+without prompts in a single job, a folder and a preset. Compare full output
+bytes with explicit `--duration all`. For an unknown length, check progress
+and output size without percentage or ETA. In the interactive video menu
+choose 4 to request an interval. Only then does Enter twice select 15 seconds,
 `all` at Start selects the whole video and `all` at Duration keeps the chosen
 start. Mistyped times must prompt again at the same field. Check that size
 warnings explain the suggested options and Ctrl+C during writing preserves
@@ -44,8 +114,9 @@ working set. Test both static screen content and continuous motion. Vary the
 process's `SEAMAESTRO_RAM_MB` setting to exercise GIF queue depths 1, 2 and 3
 on a multicore host. Check identical files at every depth and verify that
 insufficient memory for a single frame preserves an existing output.
-With terminal input, launch the renamed video preset with no arguments and
-the regular EXE with just `--video`. Both should show help and exit successfully.
+With terminal input, launch a renamed video preset with no arguments.
+Check the source menu, help via `?` and the explicit preset in the video group.
+The regular EXE with just `--video` should show help and exit successfully.
 Redirected stdin with no file is an error. Verify that a junction is rejected
 and, where available, try a local clip in a synced Cloud Files directory.
 
@@ -603,3 +674,33 @@ Record the reference executable's digest with the result. Select new
 control documents before testing the final build. If the detector is
 changed after inspection, retain that first result and treat those
 documents as regression cases in future runs.
+
+## Batch memory regression
+
+Run `cargo test --bin SeaMaestro -- svgz` and repeat with `--features bg`
+before the test separator. The shared SVG budget must retain parent and
+image bytes while releasing each decompression buffer on success, truncated
+gzip and malformed XML. Checking the final process budget alone misses
+charges left behind while a parent document is still being parsed.
+
+Run from the repository root on Windows with Python 3.11+ and Pillow. Use a
+new private output directory per command and ten distinct RGB JPEGs of
+25–27 MP with real documents, including at least one full page. Use a
+known-good full-memory reference EXE. The outputs contain the original
+photographs and should stay local. Both builds use the photo path with
+background removal disabled.
+
+```powershell
+python -I -B -X utf8 bench/memory_gate.py "$bin/SeaMaestro.exe" --reference "$ref/SeaMaestro.exe" --photos "$photos" --output bench/out/memory-light
+python -I -B -X utf8 bench/memory_gate.py "$bin/SeaMaestroCut.exe" --reference "$ref/SeaMaestroCut.exe" --photos "$photos" --output bench/out/memory-cut
+```
+
+For Scan, Crop, Sharpen, their combinations and SVG to PDF, compare
+every output against the reference at automatic, 1024, 1060, 1280 and
+2048 MiB settings. Repeat 1024 and 2048. PDF comparison checks both trailer
+IDs and excludes only their values. At 400 MiB the internal budget floor
+is 256 MiB. Compare each affected scan against its own isolated run. Verify
+exit status, file-level warnings and summary. The large embedded JPEG must
+exceed the per-image SVG limit in this last case. Check the recorded process
+working set independently. SEAMAESTRO_RAM_MB does not impose a Windows RAM
+limit. Exercise an actual low-memory machine or Windows Sandbox separately.

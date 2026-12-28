@@ -59,7 +59,8 @@ def copy_input(source, work, expected):
 def invoke(exe, work, args, expected=0, **options):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("SEAMAESTRO_", "ORT_", "ONNXRUNTIME_", "OMP_", "RAYON_"))}
-    env.update(TEMP=str(work), TMP=str(work), SEAMAESTRO_RUNTIME_DIR=str(work / "runtime"), **options)
+    env.update(TEMP=str(work), TMP=str(work), LOCALAPPDATA=str(work.resolve() / "profile"),
+               SEAMAESTRO_RUNTIME_DIR=str(work / "runtime"), **options)
     result = subprocess.run([exe, *args], cwd=work, env=env,
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=240)
     require(result.returncode == expected, f"Conversion exited {result.returncode}, expected {expected}")

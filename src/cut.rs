@@ -30,7 +30,13 @@ pub(crate) const EP_AUTO: u8 = 0;
 pub(crate) const EP_CPU: u8 = 1;
 pub(crate) const EP_DML: u8 = 2;
 
-static SESSION: Mutex<Option<(Session, bool)>> = Mutex::new(None);
+struct Engine {
+    session: Session,
+    dml: bool,
+    requested: (u8, usize),
+}
+
+static SESSION: Mutex<Option<Engine>> = Mutex::new(None);
 static CPU_REFINE_NOTE_SHOWN: AtomicBool = AtomicBool::new(false);
 
 fn cpu_refine_note_once(is_dml: bool) -> bool {
@@ -132,6 +138,11 @@ fn wait_session_memory(use_dml: bool) -> Result<()> {
     #[cfg(windows)]
     crate::wait_for_memory(|| {
         session_commit_ready(use_dml, crate::windows_memory().map(|m| m.ull_avail_page_file))
+    }).with_context(|| {
+        let device = if use_dml { "DirectML" } else { "CPU" };
+        let available = crate::windows_memory().map(|m| (m.ull_avail_page_file >> 20).to_string())
+            .unwrap_or_else(|| "?".into());
+        format!("BEN2 · {device} · Windows commit {available} MiB < {} MiB", (session_bytes(use_dml) >> 20) + 128)
     })?;
     #[cfg(not(windows))]
     let _ = use_dml;
@@ -1835,6 +1846,18 @@ fn init_from(path: &Path, bundled: bool) -> Result<()> {
 }
 
 pub(crate) fn init_ort() -> Result<()> {
+    // Only remember our own successful configuration. An unrelated environment
+    // remains an error, and an unsuccessful attempt can be retried.
+    static OUR_RUNTIME: Mutex<bool> = Mutex::new(false);
+    let mut initialized = OUR_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if !*initialized {
+        configure_runtime()?;
+        *initialized = true;
+    }
+    Ok(())
+}
+
+fn configure_runtime() -> Result<()> {
     let mut failures: Vec<String> = Vec::new();
     if let Some(path) = env_runtime() {
         match init_from(&path, false) {
@@ -1875,7 +1898,7 @@ fn finish_frame(
     img: &DynamicImage,
     de_fringe: bool,
     raw_alpha: bool,
-) -> RgbaImage {
+) -> (RgbaImage, Option<String>) {
     let (width, height) = (img.width(), img.height());
     let mut alpha = post_alpha(logits);
     if let Some(cmax) = coarse_max {
@@ -1924,6 +1947,7 @@ fn finish_frame(
                 }
             });
     }
+    let mut skipped = None;
     if de_fringe {
         let max_side = width.max(height);
         let radius = de_fringe_radius(max_side);
@@ -1932,7 +1956,7 @@ fn finish_frame(
         if let Some(plan) = live_fringe_plan(width, height, budget, room) {
             apply_de_fringe_blocks(&mut rgba, radius, plan);
         } else {
-            eprintln!("{}", crate::msg().note_de_fringe_skipped
+            skipped = Some(crate::msg().note_de_fringe_skipped
                 .replacen("{}", &width.to_string(), 1)
                 .replacen("{}", &height.to_string(), 1)
                 .replacen("{}", &(budget.min(room) >> 20).to_string(), 1));
@@ -1955,10 +1979,10 @@ fn finish_frame(
                 });
         }
     }
-    rgba
+    (rgba, skipped)
 }
 
-pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicImage> {
+pub(crate) fn apply_cut(img: &DynamicImage, config: &Config, input: Option<&Path>) -> Result<DynamicImage> {
     let (logits, coarse_max) = {
         let mut guard = match SESSION.lock() {
             Ok(guard) => guard,
@@ -1968,6 +1992,12 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 guard
             }
         };
+        // Reuse a warm session across console jobs, never across incompatible requests.
+        let requested = (config.ep, crate::effective_threads(config.threads));
+        if guard.as_ref().is_some_and(|engine| engine.requested != requested) {
+            *guard = None;
+            CPU_REFINE_NOTE_SHOWN.store(false, Ordering::Relaxed);
+        }
         if guard.is_none() {
             let mut ep = config.ep;
             if ep == EP_AUTO && crate::usable_ram() < CUT_MIN_FREE_RAM {
@@ -1975,7 +2005,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 ep = EP_CPU;
             }
             let started = Instant::now();
-            let eff_cfg_threads = crate::effective_threads(config.threads);
+            let eff_cfg_threads = requested.1;
             let (session, backend) = build_session(ep, eff_cfg_threads, config)?;
             session_ready(config, backend, started);
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -1983,9 +2013,9 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
             if backend.starts_with("CPU") && effective_threads <= 2 {
                 note(config, crate::msg().note_cut_cpu_slow);
             }
-            *guard = Some((session, !backend.starts_with("CPU")));
+            *guard = Some(Engine { session, dml: !backend.starts_with("CPU"), requested });
         }
-        let is_dml = matches!(guard.as_ref(), Some((_, true)));
+        let is_dml = guard.as_ref().is_some_and(|engine| engine.dml);
         let cap = if is_dml {
             EDGE_REFINE_MAX_TILES
         } else {
@@ -1993,7 +2023,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
         };
         let t_model = std::time::Instant::now();
         let first = {
-            let (session, _) = guard.as_mut().expect("session is initialized above");
+            let session = &mut guard.as_mut().expect("session is initialized above").session;
             frame_logits(session, img, cap, is_dml, config, false)
         };
         let FrameLogits {
@@ -2004,7 +2034,7 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
             overlap_px,
         } = match first {
             Ok(result) => result,
-            Err(err) if err.is::<DmlFatal>() && matches!(guard.as_ref(), Some((_, true))) => {
+            Err(err) if err.is::<DmlFatal>() && guard.as_ref().is_some_and(|engine| engine.dml) => {
                 let oom = matches!(
                     err.downcast_ref::<DmlFatal>().map(|fatal| fatal.kind),
                     Some(DmlFailure::Oom)
@@ -2020,16 +2050,16 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
                 }
                 *guard = None;
                 let started = Instant::now();
-                let eff_cfg_threads = crate::effective_threads(config.threads);
+                let eff_cfg_threads = requested.1;
                 let (session, backend) = build_session(EP_CPU, eff_cfg_threads, config)?;
                 session_ready(config, backend, started);
-                *guard = Some((session, false));
+                *guard = Some(Engine { session, dml: false, requested });
                 let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
                 let effective_threads = if eff_cfg_threads == 0 { cores } else { eff_cfg_threads };
                 if effective_threads <= 2 {
                     note(config, crate::msg().note_cut_cpu_slow);
                 }
-                let (session, _) = guard.as_mut().expect("session is initialized above");
+                let session = &mut guard.as_mut().expect("session is initialized above").session;
                 frame_logits(session, img, EDGE_REFINE_MAX_TILES_CPU, false, config, true)?
             }
             Err(err) if err.downcast_ref::<DmlFatal>().is_some_and(|e| e.kind == DmlFailure::Oom) => {
@@ -2058,7 +2088,10 @@ pub(crate) fn apply_cut(img: &DynamicImage, config: &Config) -> Result<DynamicIm
         (logits, coarse_max)
     };
     let t_de_fringe = std::time::Instant::now();
-    let rgba = finish_frame(logits, coarse_max.as_deref(), img, config.de_fringe, config.raw_alpha);
+    let (rgba, skipped) = finish_frame(logits, coarse_max.as_deref(), img, config.de_fringe, config.raw_alpha);
+    if let Some(reason) = skipped {
+        crate::note_skipped_stage(input, &reason);
+    }
     if config.profile {
         eprintln!("  ⏱ cut de-fringe {:.2} s", t_de_fringe.elapsed().as_secs_f64());
     }
@@ -2615,6 +2648,20 @@ mod tests {
     }
 
     #[test]
+    fn dev11_fringe_shortage_surfaces_only_when_requested() {
+        let img = image::DynamicImage::new_rgb8(32, 32);
+        crate::TEST_HEADROOM.with(|room| {
+            let before = room.replace(Some(0));
+            let (actual, reason) = finish_frame(vec![1.0; 1024], None, &img, true, true);
+            let (plain, disabled) = finish_frame(vec![1.0; 1024], None, &img, false, true);
+            room.set(before);
+            assert_eq!(actual, plain);
+            assert!(reason.unwrap().contains("32"));
+            assert!(disabled.is_none());
+        });
+    }
+
+    #[test]
     fn cut_never_increases_opacity_even_after_levels_or_a_second_pass() {
         let source = image::RgbaImage::from_fn(32, 32, |x, _| {
             image::Rgba([214, 52, 33, [0, 64, 128, 255][x as usize % 4]])
@@ -2622,7 +2669,7 @@ mod tests {
         for raw in [false, true] {
             let mut input = image::DynamicImage::ImageRgba8(source.clone());
             for _ in 0..2 {
-                let result = finish_frame(vec![1.0; 1024], None, &input, true, raw);
+                let result = finish_frame(vec![1.0; 1024], None, &input, true, raw).0;
                 for (p, original) in result.pixels().zip(source.pixels()) {
                     assert_eq!(p[3], original[3]);
                 }
@@ -2652,7 +2699,7 @@ mod tests {
         }
 
         let dyn_img = image::DynamicImage::ImageRgb8(rgb);
-        let rgba = finish_frame(logits, None, &dyn_img, true, true);
+        let rgba = finish_frame(logits, None, &dyn_img, true, true).0;
 
         for y in 10..22 {
             for x in 15..24 {

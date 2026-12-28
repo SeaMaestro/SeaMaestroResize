@@ -8,6 +8,16 @@ pub fn exe() -> &'static str {
     env!("CARGO_BIN_EXE_SeaMaestro")
 }
 
+// These non-interactive cases expect a fresh profile. Change only the
+// child environment, so parallel tests cannot change one another's language.
+// A separate runtime directory (when configured for Cut) remains intact.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    let profile = std::env::temp_dir().join(format!("sm_profile_{:016x}", fastrand::u64(..)));
+    cmd.env("LOCALAPPDATA", profile);
+    cmd
+}
+
 pub struct Run {
     pub code: Option<i32>,
     pub stdout: String,
@@ -15,7 +25,7 @@ pub struct Run {
 }
 
 pub fn run_cli(args: &[&str], threads: Option<&str>, crop_debug: bool) -> Run {
-    let mut cmd = Command::new(exe());
+    let mut cmd = command(exe());
     for a in args {
         cmd.arg(a);
     }

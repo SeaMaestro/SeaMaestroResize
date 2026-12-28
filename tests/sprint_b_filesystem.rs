@@ -1,12 +1,12 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-fn exe() -> &'static str {
-    env!("CARGO_BIN_EXE_SeaMaestro")
-}
+use common::exe;
 
 struct TempDir {
     path: PathBuf,
@@ -47,7 +47,7 @@ fn write_png(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
 }
 
 fn run_in(cwd: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(exe())
+    let out = common::command(exe())
         .current_dir(cwd)
         .stdin(Stdio::null())
         .args(args)
@@ -265,7 +265,7 @@ fn f06_missing_input_continues_valid_files_and_exits_nonzero() {
 }
 
 fn run_in_with_stdin(cwd: &Path, args: &[&str], stdin_bytes: &[u8]) -> (i32, Vec<u8>, String) {
-    let mut child = Command::new(exe())
+    let mut child = common::command(exe())
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -428,8 +428,23 @@ fn f05_f11_help_version_lang_fallback_and_separator() {
     // Localized help with --lang ru -h
     let (c_ru, out_ru, _) = run_in(dir.path(), &["--lang", "ru", "-h"]);
     assert_eq!(c_ru, 0);
-    assert!(
-        out_ru.contains("папка назначения") && out_ru.contains("переносит дерево"),
+    // Only include continuations of this option. Never match a description
+    // belonging to another row, even if the same words occur elsewhere.
+    let mut lines = out_ru.lines();
+    let description = lines
+        .find_map(|line| {
+            let (option, value) = line.split_once('│')?;
+            (option.trim() == "--output PATH").then_some(value.trim())
+        })
+        .expect("missing --output PATH in Russian help");
+    let continuations = lines.map_while(|line| {
+        let (option, value) = line.split_once('│')?;
+        option.trim().is_empty().then_some(value.trim())
+    });
+    let output = std::iter::once(description).chain(continuations).collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        output,
+        "Путь выходного файла (один файл) или папка назначения (переносит дерево вывода)",
         "expected Russian help: {out_ru}"
     );
 

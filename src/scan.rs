@@ -18,6 +18,34 @@ fn scan_preserves_sixteen_bit_alpha_and_intermediate_color_values() {
 }
 
 #[test]
+fn dev8_scan_checks_the_actual_depth_and_alpha_once_before_filtering() {
+    use image::{ColorType::*, DynamicImage};
+    for (color, opaque, scratch) in [
+        (L8, false, 0), (La16, false, 0), (Rgb8, false, 8), (Rgb16, false, 16),
+        (Rgba8, false, 3), (Rgba8, true, 8), (Rgba16, false, 6), (Rgba16, true, 16),
+    ] {
+        let mut img = DynamicImage::new(21, 13, color);
+        if opaque {
+            match &mut img {
+                DynamicImage::ImageRgba8(b) => b.as_mut().fill(u8::MAX),
+                DynamicImage::ImageRgba16(b) => b.as_mut().fill(u16::MAX),
+                _ => unreachable!(),
+            }
+        }
+        let mut calls = 0;
+        let out = scan_with_budget(img, |resident, extra| {
+            calls += 1;
+            assert_eq!(resident, 21 * 13 * u64::from(color.bytes_per_pixel()));
+            assert_eq!(extra, 21 * 13 * scratch);
+            false
+        });
+        assert_eq!(calls, i32::from(scratch != 0));
+        assert_eq!(out.color(), color);
+    }
+    assert_eq!(scratch_bytes(1, 1000, 2, false), 0);
+}
+
+#[test]
 fn invisible_rgb_cannot_change_visible_scan_pixels() {
     for colors in [1, 3] {
         let run = |hidden: u16| {
@@ -30,7 +58,7 @@ fn invisible_rgb_cannot_change_visible_scan_pixels() {
                     pixels.push(if x < 64 { 65535 } else { 0 });
                 }
             }
-            scan_planes(&mut pixels, 128, 128, colors + 1, colors);
+            scan_planes(&mut pixels, 128, 128, colors + 1, colors, |_, _| true);
             pixels
         };
         let (a, b) = (run(0), run(65535));
@@ -110,26 +138,44 @@ impl ScanSample for u16 {
     fn sample(value: u32) -> Self { value as u16 }
 }
 
-pub(crate) fn smart_scan(mut img: image::DynamicImage) -> image::DynamicImage {
+// Opaque RGB uses luma, two blurred planes and scratch for the widest pass.
+// With transparency the alpha-weighted filter only needs a colour triplet.
+pub(crate) fn scratch_bytes(w: u32, h: u32, sample_bytes: u64, transparent: bool) -> u64 {
+    if w < 2 || h < 2 { return 0; }
+    let planes = if transparent { 3 } else { 8 };
+    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(sample_bytes).saturating_mul(planes)
+}
+
+#[cfg(test)]
+fn smart_scan(img: image::DynamicImage) -> image::DynamicImage {
+    scan_with_budget(img, |_, _| true)
+}
+
+pub(crate) fn scan_with_budget(
+    mut img: image::DynamicImage, reserve: impl FnOnce(u64, u64) -> bool,
+) -> image::DynamicImage {
     use image::DynamicImage::*;
     let (w, h) = (img.width() as usize, img.height() as usize);
     let alpha = img.color().has_alpha();
     match &mut img {
-        ImageLuma8(b) => scan_planes(b.as_mut(), w, h, 1, 1),
-        ImageLumaA8(b) => scan_planes(b.as_mut(), w, h, 2, 1),
-        ImageRgb8(b) => scan_planes(b.as_mut(), w, h, 3, 3),
-        ImageRgba8(b) => scan_planes(b.as_mut(), w, h, 4, 3),
-        ImageLuma16(b) => scan_planes(b.as_mut(), w, h, 1, 1),
-        ImageLumaA16(b) => scan_planes(b.as_mut(), w, h, 2, 1),
-        ImageRgb16(b) => scan_planes(b.as_mut(), w, h, 3, 3),
-        ImageRgba16(b) => scan_planes(b.as_mut(), w, h, 4, 3),
-        _ if alpha => return smart_scan(ImageRgba16(img.into_rgba16())),
-        _ => return smart_scan(ImageRgb16(img.into_rgb16())),
+        ImageLuma8(b) => scan_planes(b.as_mut(), w, h, 1, 1, reserve),
+        ImageLumaA8(b) => scan_planes(b.as_mut(), w, h, 2, 1, reserve),
+        ImageRgb8(b) => scan_planes(b.as_mut(), w, h, 3, 3, reserve),
+        ImageRgba8(b) => scan_planes(b.as_mut(), w, h, 4, 3, reserve),
+        ImageLuma16(b) => scan_planes(b.as_mut(), w, h, 1, 1, reserve),
+        ImageLumaA16(b) => scan_planes(b.as_mut(), w, h, 2, 1, reserve),
+        ImageRgb16(b) => scan_planes(b.as_mut(), w, h, 3, 3, reserve),
+        ImageRgba16(b) => scan_planes(b.as_mut(), w, h, 4, 3, reserve),
+        _ if alpha => return scan_with_budget(ImageRgba16(img.into_rgba16()), reserve),
+        _ => return scan_with_budget(ImageRgb16(img.into_rgb16()), reserve),
     }
     img
 }
 
-fn scan_planes<T: ScanSample>(buf: &mut [T], w: usize, h: usize, ch: usize, ncolor: usize) {
+fn scan_planes<T: ScanSample>(
+    buf: &mut [T], w: usize, h: usize, ch: usize, ncolor: usize,
+    reserve: impl FnOnce(u64, u64) -> bool,
+) {
     if w == 0 || h == 0 || buf.len() < w * h * ch {
         return;
     }
@@ -137,7 +183,10 @@ fn scan_planes<T: ScanSample>(buf: &mut [T], w: usize, h: usize, ch: usize, ncol
 
     let transparent = ch > ncolor && buf.chunks_exact(ch).any(|p| p[ncolor].value() < T::MAX);
     if ncolor == 3 {
-        chroma_denoise(buf, w, h, ch, CHROMA_RADIUS, transparent);
+        let scratch = scratch_bytes(w as u32, h as u32, size_of::<T>() as u64, transparent);
+        if scratch != 0 && reserve(size_of_val(buf) as u64, scratch) {
+            chroma_denoise(buf, w, h, ch, CHROMA_RADIUS, transparent);
+        }
     }
 
     let bg_w = (w / DOWNSAMPLE).max(1);
@@ -360,22 +409,7 @@ fn box_blur_chan<T: ScanSample>(src: &[T], w: usize, h: usize, stride: usize, nc
 }
 
 fn chroma_denoise<T: ScanSample>(buf: &mut [T], w: usize, h: usize, ch: usize, r: usize, transparent: bool) {
-    if w < 2 || h < 2 {
-        return;
-    }
     let stride = w * ch;
-
-    // luma_map + the two blurred planes + one scratch plane sized for the widest call (3 channels):
-    // the blur helper used to allocate its own pair per call, and that was not covered by this budget.
-    let planes = if transparent { 3 } else { 8 };
-    let need = (w as u64).saturating_mul(h as u64).saturating_mul(planes * size_of::<T>() as u64);
-    let budget = crate::decode::mem_budget();
-    if !budget.try_acquire(need) {
-        eprintln!("  {}", crate::msg().note_mem_skip);
-        return;
-    }
-    let _permit = crate::decode::MemPermit { budget, need };
-
     if transparent {
         let mut color = vec![[T::default(); 3]; w * h];
         color.par_chunks_mut(w).enumerate().for_each(|(y, row)| {

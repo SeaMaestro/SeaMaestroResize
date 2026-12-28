@@ -159,7 +159,7 @@ pub(crate) fn extension(p: &Path) -> bool {
 
 // Do not give MF a user-supplied URL. Reject network paths, including mapped
 // drives and link redirection, before file discovery or opening a video.
-fn local(path: &Path) -> Result<()> {
+pub(crate) fn local(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -247,7 +247,6 @@ struct Strings {
     video: &'static str,
     drop: &'static str,
     length: &'static str,
-    long: &'static str,
     all: &'static str,
     clip: &'static str,
     units: &'static str,
@@ -262,7 +261,6 @@ struct Strings {
     large: &'static str,
     smaller: &'static str,
     shorter: &'static str,
-    help: &'static str,
 }
 
 fn strings(l: lang::Lang) -> Strings {
@@ -273,7 +271,6 @@ fn strings(l: lang::Lang) -> Strings {
             video: "Video",
             drop: "Drop a video or folder onto",
             length: "Video length",
-            long: "Choose a clip for videos over 30 s or of unknown length",
             all: "Type all for the whole video.",
             clip: "For a clip, enter the start, then the duration in the next field.",
             units: "Seconds or time",
@@ -288,14 +285,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "The GIF may be large.",
             smaller: "For a smaller GIF, use --size 1280 (long edge in pixels).",
             shorter: "To keep only 15 seconds, use --duration 15.",
-            help: "Video to GIF / WebP / APNG at original size, 10 fps. Use video for files and folders.",
         },
         Ru => Strings {
             mode: "Режим:",
             video: "Видео",
             drop: "Перетащите видео или папку на",
             length: "Длина видео",
-            long: "Для видео длиннее 30 с или неизвестной длины выберите фрагмент",
             all: "Введите all, чтобы взять весь ролик.",
             clip: "Для фрагмента введите начало, затем в следующем поле — длительность.",
             units: "Секунды или время",
@@ -310,14 +305,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "GIF может занять много места.",
             smaller: "Чтобы уменьшить файл, используйте --size 1280 (пикселей по длинной стороне).",
             shorter: "Чтобы оставить только 15 секунд, используйте --duration 15.",
-            help: "Видео в GIF / WebP / APNG в исходном размере, 10 кадров/с. Для файлов и папок нужен video.",
         },
         Uk => Strings {
             mode: "Режим:",
             video: "Відео",
             drop: "Перетягніть відео або папку на",
             length: "Тривалість відео",
-            long: "Для відео понад 30 с або невідомої тривалості виберіть фрагмент",
             all: "Введіть all, щоб узяти все відео.",
             clip: "Для фрагмента введіть початок, потім у наступному полі — тривалість.",
             units: "Секунди або час",
@@ -332,14 +325,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "GIF може зайняти багато місця.",
             smaller: "Щоб зменшити файл, використайте --size 1280 (пікселів по довгій стороні).",
             shorter: "Щоб залишити лише 15 секунд, використайте --duration 15.",
-            help: "Відео у GIF / WebP / APNG у початковому розмірі, 10 кадрів/с. Для файлів і папок потрібен video.",
         },
         De => Strings {
             mode: "Modus:",
             video: "Video",
             drop: "Video oder Ordner hier ablegen",
             length: "Videolänge",
-            long: "Bei mehr als 30 s oder unbekannter Länge einen Ausschnitt wählen",
             all: "Für das ganze Video all eingeben.",
             clip: "Für einen Ausschnitt zuerst den Start eingeben, im nächsten Feld die Dauer.",
             units: "Sekunden oder Zeit",
@@ -354,14 +345,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "Die GIF-Datei kann groß werden.",
             smaller: "Für eine kleinere Datei --size 1280 verwenden (lange Seite in Pixeln).",
             shorter: "Für nur 15 Sekunden --duration 15 verwenden.",
-            help: "Video als GIF / WebP / APNG in Originalgröße, 10 Bilder/s. Für Dateien und Ordner video angeben.",
         },
         Es => Strings {
             mode: "Modo:",
             video: "Vídeo",
             drop: "Arrastra un vídeo o una carpeta a",
             length: "Duración del vídeo",
-            long: "Elige un fragmento si el vídeo supera 30 s o su duración es desconocida",
             all: "Escribe all para convertir todo el vídeo.",
             clip: "Para un fragmento, indica el inicio y en el siguiente campo la duración.",
             units: "Segundos o tiempo",
@@ -376,14 +365,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "El GIF puede ocupar mucho espacio.",
             smaller: "Para reducir el tamaño, usa --size 1280 (lado largo en píxeles).",
             shorter: "Para guardar solo 15 segundos, usa --duration 15.",
-            help: "Vídeo a GIF / WebP / APNG en tamaño original, 10 fps. Usa video para archivos y carpetas.",
         },
         Fr => Strings {
             mode: "Mode :",
             video: "Vidéo",
             drop: "Déposez une vidéo ou un dossier sur",
             length: "Durée de la vidéo",
-            long: "Choisissez un extrait si la durée dépasse 30 s ou reste inconnue",
             all: "Tapez all pour convertir toute la vidéo.",
             clip: "Pour un extrait, indiquez le début puis la durée dans le champ suivant.",
             units: "Secondes ou temps",
@@ -398,14 +385,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "Le GIF risque d’être volumineux.",
             smaller: "Pour un fichier plus petit, utilisez --size 1280 (grand côté en pixels).",
             shorter: "Pour limiter la durée à 15 secondes, utilisez --duration 15.",
-            help: "Vidéo en GIF / WebP / APNG à la taille d’origine, 10 i/s. Utilisez video pour les fichiers et dossiers.",
         },
         El => Strings {
             mode: "Λειτουργία:",
             video: "Βίντεο",
             drop: "Σύρετε ένα βίντεο ή φάκελο στο",
             length: "Διάρκεια βίντεο",
-            long: "Επιλέξτε τμήμα για βίντεο πάνω από 30 δευτ. ή άγνωστης διάρκειας",
             all: "Γράψτε all για όλο το βίντεο.",
             clip: "Για απόσπασμα δώστε την αρχή και στο επόμενο πεδίο τη διάρκεια.",
             units: "Δευτερόλεπτα ή χρόνος",
@@ -420,14 +405,12 @@ fn strings(l: lang::Lang) -> Strings {
             large: "Το GIF μπορεί να είναι μεγάλο.",
             smaller: "Για μικρότερο αρχείο, βάλτε --size 1280 (μεγάλη πλευρά σε pixel).",
             shorter: "Για μόνο 15 δευτερόλεπτα, βάλτε --duration 15.",
-            help: "Βίντεο σε GIF / WebP / APNG στο αρχικό μέγεθος, 10 καρέ/δ. Χρησιμοποιήστε video για αρχεία και φακέλους.",
         },
         Fil => Strings {
             mode: "Mode:",
             video: "Video",
             drop: "I-drop ang video o folder sa",
             length: "Haba ng video",
-            long: "Pumili ng bahagi kung lampas 30 s o di-tiyak ang haba ng video",
             all: "I-type ang all para sa buong video.",
             clip: "Para sa bahagi, ilagay ang simula, saka ang tagal sa susunod na patlang.",
             units: "Segundo o oras",
@@ -442,18 +425,30 @@ fn strings(l: lang::Lang) -> Strings {
             large: "Maaaring malaki ang GIF.",
             smaller: "Para sa mas maliit na file, gamitin ang --size 1280 (mahabang gilid sa pixel).",
             shorter: "Para sa 15 segundo lang, gamitin ang --duration 15.",
-            help: "Video sa GIF / WebP / APNG sa orihinal na laki, 10 fps. Gamitin ang video para sa mga file at folder.",
         },
     }
 }
 
-pub(crate) fn help(l: lang::Lang) -> &'static str {
-    strings(l).help
+pub(crate) use timing::clock;
+#[cfg(windows)]
+pub(crate) use decoder::preview_duration;
+#[cfg(not(windows))]
+pub(crate) fn preview_duration(_: &Path) -> Option<i64> { None }
+
+pub(crate) fn select_clip(lang: lang::Lang, total: i64) -> Result<Option<(i64, Option<i64>)>> {
+    match timing::choose(
+        150_000, None, total, &strings(lang),
+        std::io::stdin().lock(), std::io::stderr().lock(),
+    ) {
+        Ok(range) => Ok(Some(range)),
+        Err(e) if e.is::<timing::Back>() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 // Only after validation, so an explicit incompatible format or Cut option
 // is still reported. Use the same settings for a preset opened without input.
-fn prepare(c: &mut Config) {
+pub(crate) fn prepare(c: &mut Config) {
     if !c.motion.named {
         c.format = Gif;
     }
@@ -469,6 +464,12 @@ fn prepare(c: &mut Config) {
         ("FPS:", c.motion.video.frame_rate().to_string()),
         (msg().label_plays, plays),
     ];
+    if let Some(start) = c.motion.video.start {
+        labels.push((text.begin, clock(start)));
+    }
+    if let Some(duration) = c.motion.video.duration {
+        labels.push((text.duration, clock(duration)));
+    }
     if let Some(speed) = c.motion.video.speed {
         use lang::Lang::*;
         let label = match c.lang {
@@ -490,6 +491,9 @@ pub(crate) fn show_help(c: &mut Config, preset: Option<&Path>) {
     prepare(c);
     print_help_table();
     eprintln!();
+    if crate::desktop::packaged() {
+        return;
+    }
     if let Some(name) = preset.and_then(Path::file_name) {
         eprintln!("  {} {}", strings(c.lang).drop, name.to_string_lossy());
     } else {
@@ -521,39 +525,60 @@ pub(super) fn process(inputs: &CollectedInputs, c: &mut Config) -> Result<()> {
                 ["gif", "png", "apng", "webp"]
                     .iter()
                     .any(|e| s.eq_ignore_ascii_case(e))
-            }) && !p.is_dir()
+            }) && !fs_path(p).is_dir()
         })
         && !c.output.as_deref().is_some_and(has_trailing_dir_sep)
     {
         return Err(conflict(c, "--output <DIR>"));
     }
     let explicit = c.allows_explicit_replace();
-    let (jobs, _) = plan_multi_pool_tasks(&partition_into_pools(inputs.entries.clone()), c)?;
+    let (jobs, bases) = plan_multi_pool_tasks(&partition_into_pools(inputs.entries.clone()), c)?;
     let total = jobs.len();
     captain_log(total);
-    let ask = !c.motion.batch
+    let show_preset_hint = !c.motion.batch
         && !c.no_pause
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal();
+    let voyage = Instant::now();
+    let mut errors = inputs.error_count;
+    let (mut written, mut frames, mut before, mut after) = (0usize, 0u64, 0u64, 0u64);
+    let settings = &c.motion.video;
+    let clip = settings.start.unwrap_or(0) != 0 || settings.duration.is_some();
+    let format = format_name(c);
+    let text = strings(c.lang);
+    if c.menu_job && std::io::stderr().is_terminal() {
+        eprintln!("  Ctrl+C · {}", crate::console_text::labels(c.lang).cancel);
+    }
     for (n, (input, out)) in jobs.into_iter().enumerate() {
         check_cancel()?;
-        eprintln!("  [{}/{}] {}", n + 1, total, input.display());
-        let started = std::time::Instant::now();
-        match run_safely(|| convert(&input, &out, c, ask, explicit)) {
-            Ok((path, count, source_bytes, bytes)) => eprintln!(
-                "  {} {count} · {} {} → {} {} · {}",
-                msg().label_frames,
-                strings(c.lang).source,
-                human_size(source_bytes),
-                format_name(c),
-                human_size(bytes),
-                path.display()
-            ),
+        let index = n + 1;
+        if !c.menu_job {
+            eprintln!("  [{index}/{total}] {}", input.display());
+        }
+        let started = Instant::now();
+        match run_safely(|| convert(&input, &out, c, show_preset_hint, explicit, index, total)) {
+            Ok((path, count, source_bytes, bytes)) => {
+                written += 1;
+                frames += count;
+                before = before.saturating_add(source_bytes);
+                after = after.saturating_add(bytes);
+                if c.menu_job {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let detail = if total > 1 {
+                        format!(" · {} {count} · {} → {}", msg().label_frames, human_size(source_bytes), human_size(bytes))
+                    } else { String::new() };
+                    eprintln!("  ✓ {name}{detail}");
+                } else {
+                    eprintln!("  {} {count} · {} {} → {format} {} · {}", msg().label_frames,
+                              text.source, human_size(source_bytes), human_size(bytes), path.display());
+                }
+            }
             Err(e) => {
                 HAD_ERRORS.store(true, Ordering::Relaxed);
                 if total == 1 || cancelled() {
                     return Err(e);
                 }
+                errors += 1;
                 eprintln!("  {} {} · {e:#}", msg().mayday_captain, input.display());
             }
         }
@@ -561,11 +586,22 @@ pub(super) fn process(inputs: &CollectedInputs, c: &mut Config) -> Result<()> {
             eprintln!("  --video · {:.3} s", started.elapsed().as_secs_f64());
         }
     }
+    let result = format!("{written} {format} · {} {frames}", msg().label_frames);
+    voyage_summary(Voyage::Saved(result), voyage.elapsed(), errors, (!clip).then_some((before, after)));
+    if written > 0 {
+        if clip {
+            eprintln!("  {} {} · {format} {}", text.source, human_size(before), human_size(after));
+        }
+        for base in bases {
+            eprintln!("  {}", msg().output_label.replacen("{}", &output_location(&base), 1));
+        }
+    }
+    finish_voyage(false, errors == 0, !clip && after < before);
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn convert(_: &Path, _: &Path, _: &Config, _: bool, _: bool) -> Result<(PathBuf, u64, u64, u64)> {
+fn convert(_: &Path, _: &Path, _: &Config, _: bool, _: bool, _: usize, _: usize) -> Result<(PathBuf, u64, u64, u64)> {
     bail!("--video · Windows Media Foundation")
 }
 
@@ -588,12 +624,58 @@ fn measured<T>(enabled: bool, total: &mut Duration, work: impl FnOnce() -> T) ->
 }
 
 #[cfg(windows)]
+fn progress(total: Option<u64>, ui: &crate::console_text::Labels) -> Option<ProgressBar> {
+    if !std::io::stderr().is_terminal() {
+        return None;
+    }
+    let pb = total.map_or_else(ProgressBar::new_spinner, ProgressBar::new);
+    if pb.is_hidden() {
+        return None;
+    }
+    let mut template = "{spinner:.green} [{elapsed}] {msg}".to_owned();
+    if total.is_some() {
+        template.push_str(" {wide_bar:.cyan/blue} {percent}% · ");
+        template.push_str(ui.eta);
+        template.push_str(" ≈ {eta}");
+    }
+    pb.set_style(ProgressStyle::with_template(&template).unwrap().progress_chars("█▓▒░ "));
+    pb.enable_steady_tick(Duration::from_millis(100));
+    Some(pb)
+}
+
+// Legacy terminals can redraw the current line with CR but have no
+// indicatif bar. Remember its width so a warning, completion or error
+// never leaves an old percentage behind. Never touch redirected output.
+#[cfg(windows)]
+#[derive(Default)]
+struct PlainProgress(usize);
+
+#[cfg(windows)]
+impl PlainProgress {
+    fn show(&mut self, line: &str) {
+        let width = unicode_width::UnicodeWidthStr::width(line);
+        let pad = self.0.saturating_sub(width);
+        eprint!("\r{line}{:pad$}", "");
+        self.0 = width;
+    }
+
+    fn clear(&mut self) {
+        let width = std::mem::take(&mut self.0);
+        if width > 0 {
+            eprint!("\r{:width$}\r", "");
+        }
+    }
+}
+
+#[cfg(windows)]
 fn convert(
     input: &Path,
     target: &Path,
     c: &Config,
-    ask: bool,
+    show_preset_hint: bool,
     explicit: bool,
+    index: usize,
+    total: usize,
 ) -> Result<(PathBuf, u64, u64, u64)> {
     local(input)?;
     let mut read = Duration::ZERO;
@@ -613,13 +695,10 @@ fn convert(
     } else {
         "?".into()
     };
-    eprintln!(
-        "  {} · {}    {} · {length}",
-        text.source,
-        human_size(source_bytes),
-        text.length
-    );
-    let (start, end, limit) = timing::interval(settings, src.info.duration, ask, &text, gif)?;
+    if !c.menu_job {
+        eprintln!("  {} · {}    {} · {length}", text.source, human_size(source_bytes), text.length);
+    }
+    let (start, end, limit) = timing::interval(settings, src.info.duration)?;
     let fps = settings.frame_rate();
     let speed = settings.speed.unwrap_or(1000);
     let mut grid = timing::Grid::scaled(fps, limit - start, speed, gif);
@@ -687,12 +766,17 @@ fn convert(
             }
         }
     }
-    eprintln!(
-        "  {}×{} → {format} {}×{} · {fps} fps",
-        source.0, source.1, dims.0, dims.1
-    );
+    if c.menu_job {
+        let name = input.file_name().unwrap_or_default().to_string_lossy();
+        eprintln!("  [{index}/{total}] {} · {}×{} → {format} {}×{}",
+                  short_name(&name, 34), source.0, source.1, dims.0, dims.1);
+    } else {
+        eprintln!("  {}×{} → {format} {}×{} · {fps} fps", source.0, source.1, dims.0, dims.1);
+    }
     if end < i64::MAX {
-        eprintln!("  {} → {}", timing::clock(start), timing::clock(end));
+        if !c.menu_job || start != 0 || settings.duration.is_some() {
+            eprintln!("  {} → {}", timing::clock(start), timing::clock(end));
+        }
         if speed != 1000 {
             eprintln!(
                 "  {format} · {:.3} s",
@@ -705,7 +789,7 @@ fn convert(
         eprintln!("  ⚠ {}", text.large.replace("GIF", format));
         if edge > 1280 {
             eprintln!("    {}", text.smaller.replace("GIF", format));
-            if ask && c.target_size.is_none() && fps == 10 && gif && settings.speed.is_none() {
+            if !c.menu_job && show_preset_hint && c.target_size.is_none() && fps == 10 && gif && settings.speed.is_none() && !desktop::packaged() {
                 eprintln!("    {} SeaMaestro_video_1280.exe", text.drop);
             }
         }
@@ -733,17 +817,41 @@ fn convert(
     ensure_dir(target)?;
     let (mut guard, file) = create_exclusive_temp_near(target)?;
     let meter = file.try_clone()?;
+    let ui = crate::console_text::labels(c.lang);
+    let total = (end < i64::MAX).then(|| grid.ticks(end - start));
+    let terminal = std::io::stderr().is_terminal();
+    if terminal && !c.menu_job {
+        eprintln!("  Ctrl+C · {}", ui.cancel);
+    }
+    let pb = progress(total, ui);
+    // Check the destination, including an explicit output on another volume.
+    // Inform only. No duration limit, size prediction or automatic truncation.
+    let mut disk_warned = false;
+    let mut last_check = None::<Instant>;
+    let mut plain = PlainProgress::default();
+    let mut check_disk = |plain: &mut PlainProgress| {
+        if disk_warned || last_check.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        last_check = Some(Instant::now());
+        if let Some(free) = target.parent().and_then(desktop::disk_space).filter(|&b| b < 512 * 1024 * 1024) {
+            let line = format!("  ⚠ {} · {}", ui.disk, human_size(free));
+            if let Some(bar) = &pb {
+                bar.println(line);
+            } else {
+                plain.clear();
+                eprintln!("{line}");
+            }
+            disk_warned = true;
+        }
+    };
+    check_disk(&mut plain);
     let mut out = BufWriter::new(file);
     let count = std::thread::scope(|scope| -> Result<u64> {
         let mut stream = delivery::Delivery::new(&mut out, scope, dims, c, depth)?;
         let mut tail = None;
         let mut short_penultimate = None;
-        let pb = if end < i64::MAX {
-            make_progress_bar(grid.ticks(end - start) as usize, false)
-        } else {
-            None
-        };
-        let mut update = std::time::Instant::now();
+        let mut update = Instant::now();
         let mut repeats = 0u32;
         let elapsed = loop {
             let next = read_sample(&mut src)?;
@@ -775,15 +883,6 @@ fn convert(
             repeats = if until == at { repeats + 1 } else { 0 };
             ensure!(repeats < 1024, "video · PTS {at}");
             let bound = until.min(limit);
-            if !settings.all
-                && settings.duration.is_none()
-                && i.duration > 0
-                && i.duration - start <= timing::AUTO
-                && bound > start
-                && ticks(bound - start) > ticks(timing::AUTO)
-            {
-                bail!("{} · --duration all", text.long);
-            }
             if bound > start && until > at {
                 let dt = grid.until(bound - start);
                 if dt > 0 {
@@ -794,9 +893,9 @@ fn convert(
                         image = resize_for_canvas(&image, wide as u32, i.height)?;
                     }
                     image = match i.rotation {
-                        90 => image.rotate90(),
+                        90 => crate::quarter_turn::rotate(&image, true),
                         180 => image.rotate180(),
-                        270 => image.rotate270(),
+                        270 => crate::quarter_turn::rotate(&image, false),
                         _ => image,
                     };
                     if let Some(size) = &c.target_size {
@@ -833,15 +932,29 @@ fn convert(
                 }
             }
             if update.elapsed().as_millis() >= 150 {
-                if let Some(bar) = &pb {
-                    bar.set_position(grid.elapsed);
-                    bar.set_message(format!(
-                        "{:.1} s · {:.2} MB",
-                        grid.elapsed as f64 / grid.units as f64,
-                        meter.metadata()?.len() as f64 / 1e6
-                    ));
+                check_disk(&mut plain);
+                if terminal {
+                    let current = grid.elapsed as f64 / grid.units as f64;
+                    let timing = match total {
+                        Some(n) => format!("{current:.1}/{:.1} s", n as f64 / grid.units as f64),
+                        None => format!("{current:.1} s · {} {samples}", msg().label_frames),
+                    };
+                    let line = format!("{timing} · {format} {:.2} MB", meter.metadata()?.len() as f64 / 1e6);
+                    if let Some(bar) = &pb {
+                        bar.set_message(line);
+                        bar.set_position(grid.elapsed);
+                    } else {
+                        // Some terminal hosts suppress indicatif drawing. Keep
+                        // duration and byte count visible without ANSI escapes.
+                        if let Some(n) = total {
+                            let percent = (grid.elapsed.saturating_mul(100) / n).min(100);
+                            plain.show(&format!("  {percent:3}% · {line}"));
+                        } else {
+                            plain.show(&format!("  {line}"));
+                        }
+                    }
                 }
-                update = std::time::Instant::now();
+                update = Instant::now();
             }
             if bound >= limit || next.is_none() {
                 ensure!(bound > start, "--start · EOF");
@@ -860,11 +973,13 @@ fn convert(
         let count = measured(c.profile, &mut output, || {
             stream.finish(short_penultimate, last, remaining, elapsed)
         })?;
-        if let Some(bar) = pb {
+        if let Some(bar) = &pb {
             bar.finish_and_clear();
         }
         Ok(count)
-    })?;
+    });
+    plain.clear();
+    let count = count?;
     let finalize = c.profile.then(Instant::now);
     out.flush()?;
     if c.format == Png {
@@ -1048,28 +1163,25 @@ mod tests {
     }
 
     #[test]
-    fn video_headless_long_batches_are_opt_in() {
-        use timing::{interval, AUTO};
+    fn video_entire_input_by_default_even_without_duration_metadata() {
+        use timing::interval;
         let mut s = Settings::default();
-        let l = strings(lang::Lang::En);
-        assert_eq!(
-            interval(&s, AUTO, false, &l, true).unwrap(),
-            (0, AUTO, i64::MAX)
-        );
-        assert!(interval(&s, AUTO + 1, false, &l, true).is_err());
-        assert!(interval(&s, 0, false, &l, true).is_err());
-        s.all = true;
-        assert_eq!(
-            interval(&s, 7200 * SEC, false, &l, true).unwrap(),
-            (0, 7200 * SEC, i64::MAX)
-        );
+        for total in [0, 30 * SEC, 30 * SEC + 1, 7200 * SEC] {
+            let end = if total > 0 { total } else { i64::MAX };
+            for all in [false, true] {
+                s.all = all;
+                assert_eq!(interval(&s, total).unwrap(), (0, end, i64::MAX));
+            }
+        }
         s.all = false;
+        s.start = Some(4 * SEC);
+        assert_eq!(interval(&s, 0).unwrap(), (4 * SEC, i64::MAX, i64::MAX));
         s.duration = Some(20 * SEC);
         s.start = Some(27 * SEC);
         assert_eq!(
-            interval(&s, 31 * SEC, false, &l, true).unwrap(),
+            interval(&s, 31 * SEC).unwrap(),
             (27 * SEC, 31 * SEC, 47 * SEC)
         );
-        assert!(interval(&s, 27 * SEC, false, &l, true).is_err());
+        assert!(interval(&s, 27 * SEC).is_err());
     }
 }

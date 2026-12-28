@@ -372,12 +372,13 @@ fn fs_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn exe_dir() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+fn output_location(path: &Path) -> String {
+    normalize_path(path).display().to_string()
 }
+
+mod desktop;
+mod console;
+mod console_text;
 
 mod lang;
 mod animation;
@@ -385,6 +386,7 @@ mod metadata;
 mod encode;
 mod decode;
 mod jpeg_dct;
+mod quarter_turn;
 mod rename;
 mod max_size;
 mod help;
@@ -468,6 +470,28 @@ fn should_use_cli(args: &[String]) -> bool {
     false
 }
 
+// Bare paths still use Explorer/preset handling. Reject unsupported switches
+// before an adjacent value can become an input file. Respect the -- boundary.
+fn check_short_options(args: &[String]) -> Result<()> {
+    for a in args.iter().skip(1).take_while(|s| *s != "--") {
+        if !a.starts_with('-') || a.starts_with("--") || matches!(a.as_str(), "-h" | "-V" | "-") {
+            continue;
+        }
+        if !matches!(a.as_str(), "-q" | "-s" | "-f" | "-o") && fs_path(Path::new(a)).exists() {
+            continue;
+        }
+        let option = match a.as_bytes().get(1) {
+            Some(b'q') => "--quality",
+            Some(b'o') => "--output",
+            Some(b's') => "--size",
+            Some(b'f') => "--format",
+            _ => "--help",
+        };
+        anyhow::bail!("⚠ {a} → {option}");
+    }
+    Ok(())
+}
+
 fn cli_command() -> clap::Command {
     let lang = *LANG.read().unwrap();
     let cmd = Cli::command().override_help(help::manual(lang, cfg!(feature = "bg"), false));
@@ -493,11 +517,35 @@ fn next_shanty() -> &'static str {
 }
 
 static HAD_ERRORS: AtomicBool = AtomicBool::new(false);
-static PARTIAL_OUTPUTS: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+static PARTIAL_OUTPUTS: Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<String>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
-fn note_partial_output(warning: String) {
+fn note_partial_output(path: &Path, warning: String) {
     HAD_ERRORS.store(true, Ordering::Relaxed);
-    PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).insert(warning);
+    PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_owned()).or_default().insert(warning);
+}
+
+fn note_skipped_stage(path: Option<&Path>, reason: &str) {
+    let path = path.unwrap_or(Path::new("-"));
+    note_partial_output(path, format!("{} — {reason}\n    {}", path.display(), msg().note_mem_skip));
+}
+
+// Keep the reason in the same progress message, including the final --max pass.
+fn file_remark(path: &Path, pct: f64, config: &Config) -> String {
+    if (config.crop || config.scan || config.cut || config.format == ImageFormat::Pdf) && HAD_ERRORS.load(Ordering::Relaxed) {
+        let partial = PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(warnings) = partial.get(path) {
+            return warnings.iter().map(|w| format!("\n  ⚠ {w}")).collect();
+        }
+    }
+    let m = msg();
+    let remark = if pct < 20.0 { m.remark_great }
+        else if pct < 50.0 { m.remark_good }
+        else if pct < 80.0 { m.remark_ok }
+        else if pct < 100.0 { m.remark_bail }
+        else { m.remark_gain };
+    remark.to_string()
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -654,6 +702,7 @@ pub(crate) struct Config {
     merge: bool,
     missing_pages: std::sync::Arc<HashMap<String, usize>>,
     output_is_dir: bool,
+    menu_job: bool,
     pub(crate) cut: bool,
     #[cfg(feature = "bg")]
     cut_progress: Option<(ProgressBar, usize)>,
@@ -674,7 +723,7 @@ pub(crate) struct Config {
 
 impl Config {
     fn allows_explicit_replace(&self) -> bool {
-        self.output.is_some() && !self.output_is_dir
+        !self.menu_job && self.output.is_some() && !self.output_is_dir
     }
 
     fn explicit_output_file(&self) -> Option<&Path> {
@@ -898,6 +947,13 @@ struct InputEntry {
     direct_file: bool,
 }
 
+impl InputEntry {
+    // Merge and animation group by immediate parent, not the selected tree root.
+    fn album_key(&self) -> String {
+        normalized_path_key(self.file.parent().unwrap_or(Path::new(".")))
+    }
+}
+
 // ── main / run ────────────────────────────────────────────────
 
 fn main() -> std::process::ExitCode {
@@ -921,9 +977,7 @@ fn main() -> std::process::ExitCode {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(cpus).build_global();
     match run() {
         Ok(config) => {
-            for warning in PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                eprintln!("  ⚠ {warning}");
-            }
+            report_partial_outputs();
             if !config.no_pause && !animation::video::cancelled() && std::io::stdin().is_terminal() {
                 pause();
             }
@@ -941,6 +995,17 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn report_partial_outputs() {
+    let mut partial = PARTIAL_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !partial.is_empty() {
+        eprintln!("  ⚠ {} · {}", msg().partial_operations, partial.values().map(|set| set.len()).sum::<usize>());
+        for warning in partial.values().flatten() {
+            eprintln!("  ⚠ {warning}");
+        }
+    }
+    partial.clear();
 }
 
 fn pause_is_disabled() -> bool {
@@ -1048,6 +1113,7 @@ pub(crate) fn config_default() -> Config {
         merge: false,
         missing_pages: Default::default(),
         output_is_dir: false,
+        menu_job: false,
         cut: false,
         #[cfg(feature = "bg")]
         cut_progress: None,
@@ -1236,8 +1302,10 @@ fn apply_cli_flags(config: &mut Config, cli: &Cli, matches: &clap::ArgMatches) -
 }
 
 fn print_drop_help(exe_path: &Path) {
-    let exe_name = exe_path.file_name().unwrap_or_default().to_string_lossy();
-    eprintln!("  {}", msg().drop_onto.replacen("{}", &exe_name, 1));
+    if !desktop::packaged() {
+        let exe_name = exe_path.file_name().unwrap_or_default().to_string_lossy();
+        eprintln!("  {}", msg().drop_onto.replacen("{}", &exe_name, 1));
+    }
     print_help_table();
     eprintln!();
 }
@@ -1251,20 +1319,20 @@ fn run() -> Result<Config> {
             .ok()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_default();
+        let preferred = lang::preference().unwrap_or_default();
         let by_stem = lang::Lang::detect(&stem);
         if matches!(by_stem, lang::Lang::En) {
-            Config::from_exe_name()
+            Config::from_stem_with_language(&stem, preferred)
                 .map(|c| c.lang)
-                .unwrap_or_else(|_| {
-                    rename::lang_from_glued_stem(&stem).unwrap_or(lang::Lang::En)
-                })
+                .unwrap_or_else(|_| rename::lang_from_glued_stem(&stem).unwrap_or(preferred))
         } else {
             by_stem
         }
     });
     set_lang(detected);
 
-    let use_cli = should_use_cli(&args);
+    check_short_options(&args)?;
+    let use_cli = should_use_cli(&args) || (args.len() == 1 && desktop::redirected_input());
 
     if use_cli {
         let matches = cli_command().get_matches_from(&args);
@@ -1450,13 +1518,23 @@ fn run() -> Result<Config> {
         return Ok(config_default());
     }
 
-    let mut config = Config::from_exe_name()?;
+    let parsed = Config::from_stem_with_language(&stem, detected);
+    if args.len() == 1 && !parsed.as_ref().is_ok_and(|c| c.no_pause)
+        && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && std::io::stderr().is_terminal()
+    {
+        return console::start(detected, &stem, parsed.ok());
+    }
+    let mut config = parsed?;
     rename::apply_cut_format_default(&mut config);
     set_lang(config.lang);
     validate_cut_provider(&config)?;
     animation::resolve_merge(&mut config)?;
     validate_max_config(&config)?;
-    let mut collected = collect_input_files(&args[1..], &mut config)?;
+    let collected = collect_input_files(&args[1..], &mut config)?;
+    run_files(config, collected, (args.len() == 1).then_some(exe_path.as_path()))
+}
+
+fn run_files(mut config: Config, mut collected: CollectedInputs, help: Option<&Path>) -> Result<Config> {
     if collected.error_count != 0 {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -1464,8 +1542,8 @@ fn run() -> Result<Config> {
     if !unknown.is_empty() {
         eprintln!("  {}", msg().note_unknown_tokens.replacen("{}", &unknown.join(", "), 1));
     }
-    if config.motion.video.enabled && args.len() < 2 {
-        animation::video::show_help(&mut config, Some(&exe_path));
+    if config.motion.video.enabled && help.is_some() {
+        animation::video::show_help(&mut config, help);
         return Ok(config);
     }
     if (config.motion.video.enabled || !collected.entries.is_empty()) && animation::dispatch(&mut collected, &mut config)? {
@@ -1492,8 +1570,8 @@ fn run() -> Result<Config> {
     }
     banner(&config);
 
-    if args.len() < 2 {
-        print_drop_help(&exe_path);
+    if let Some(path) = help {
+        print_drop_help(path);
         return Ok(config);
     }
 
@@ -1758,9 +1836,11 @@ fn collect_jwalk_entries<I>(
     exts: &[&str],
     result: &mut Vec<InputEntry>,
     error_count: &mut usize,
-) where
+) -> Option<String>
+where
     I: IntoIterator<Item = jwalk::Result<jwalk::DirEntry<((), ())>>>,
 {
+    let mut root_error = None;
     let rebased = meta_path != root;
     let rebase = |raw_sub: PathBuf| -> PathBuf {
         if rebased {
@@ -1772,20 +1852,22 @@ fn collect_jwalk_entries<I>(
             raw_sub
         }
     };
+    let mut report = |err: &jwalk::Error, depth: usize, fallback: Option<PathBuf>| {
+        *error_count += 1;
+        let path = err.path().map(Path::to_path_buf).or(fallback)
+            .map(|p| rebase(p).display().to_string()).unwrap_or_else(|| raw.to_owned());
+        let message = format!("{} — {err}", msg().err_input_access.replacen("{}", &path, 1));
+        if depth == 0 {
+            root_error = Some(message);
+        } else {
+            eprintln!("  {message}");
+        }
+    };
     for item in items {
         match item {
             Ok(entry) => {
                 if let Some(err) = entry.read_children_error.as_ref() {
-                    *error_count += 1;
-                    let err_path = err
-                        .path()
-                        .map(|p| rebase(p.to_path_buf()).display().to_string())
-                        .unwrap_or_else(|| rebase(entry.path()).display().to_string());
-                    eprintln!(
-                        "  {} — {}",
-                        msg().err_input_access.replacen("{}", &err_path, 1),
-                        err
-                    );
+                    report(err, entry.depth(), Some(entry.path()));
                 }
                 if entry.file_type().is_file() {
                     let sub = rebase(entry.path());
@@ -1800,26 +1882,32 @@ fn collect_jwalk_entries<I>(
                     }
                 }
             }
-            Err(err) => {
-                *error_count += 1;
-                let err_path = err
-                    .path()
-                    .map(|p| rebase(p.to_path_buf()).display().to_string())
-                    .unwrap_or_else(|| raw.to_string());
-                eprintln!(
-                    "  {} — {}",
-                    msg().err_input_access.replacen("{}", &err_path, 1),
-                    err
-                );
-            }
+            Err(err) => report(&err, err.depth(), None),
         }
     }
+    root_error
+}
+
+enum Discovery<'a> {
+    Menu,
+    Photos(&'a Config),
+    Videos,
 }
 
 fn collect_input_files(paths: &[String], config: &mut Config) -> Result<CollectedInputs> {
     let video = &config.motion.video;
     video.validate(config, paths)?;
     let extensions = if video.enabled { animation::video::EXTENSIONS } else { SUPPORTED_INPUT_EXTS };
+    let mode = if video.enabled { Discovery::Videos } else { Discovery::Photos(config) };
+    let inputs = discover(paths, extensions, mode)?;
+    account_missing(&inputs, config)?;
+    Ok(inputs)
+}
+
+fn discover(paths: &[String], extensions: &[&str], mode: Discovery<'_>) -> Result<CollectedInputs> {
+    // In the menu a mistyped or inaccessible root must be corrected. A failure
+    // below the root still leaves the other discovered files available.
+    let interactive = matches!(mode, Discovery::Menu);
     let mut failed_files = Vec::new();
     let mut result = Vec::new();
     let mut any_dir_supplied = false;
@@ -1829,8 +1917,10 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
         let meta_path = fs_path(path);
         match fs::metadata(&meta_path) {
             Ok(meta) if meta.is_file() => {
-                if !video.enabled && animation::video::extension(path) {
-                    return Err(animation::conflict(config, "--video / SeaMaestro_video.exe"));
+                if let Discovery::Photos(c) = mode {
+                    if animation::video::extension(path) {
+                        return Err(animation::conflict(c, "--video / SeaMaestro_video.exe"));
+                    }
                 }
                 let root = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
                 result.push(InputEntry { file: path.to_path_buf(), root, direct_file: true });
@@ -1838,7 +1928,7 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
             Ok(meta) if meta.is_dir() => {
                 any_dir_supplied = true;
                 let root = path.to_path_buf();
-                collect_jwalk_entries(
+                let root_error = collect_jwalk_entries(
                     &root,
                     &meta_path,
                     raw,
@@ -1847,8 +1937,17 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
                     &mut result,
                     &mut error_count,
                 );
+                if let Some(message) = root_error {
+                    if interactive {
+                        anyhow::bail!("{message}");
+                    }
+                    eprintln!("  {message}");
+                }
             }
             Ok(_) => {
+                if interactive {
+                    anyhow::bail!("{}", msg().err_input_access.replacen("{}", raw, 1));
+                }
                 error_count += 1;
                 eprintln!(
                     "  {}",
@@ -1856,6 +1955,9 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
                 );
             }
             Err(err) => {
+                if interactive {
+                    return Err(err).with_context(|| msg().err_input_access.replacen("{}", raw, 1));
+                }
                 error_count += 1;
                 if !has_trailing_dir_sep(raw)
                     && path.extension().and_then(|s| s.to_str())
@@ -1873,14 +1975,6 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
             }
         }
     }
-    if config.merge && error_count > 0 {
-        anyhow::ensure!(failed_files.len() == error_count, "{}", msg().incomplete_pdf);
-        let mut missing = HashMap::new();
-        for entry in &failed_files {
-            *missing.entry(normalized_path_key(&entry.root)).or_insert(0usize) += 1;
-        }
-        config.missing_pages = missing.into();
-    }
     Ok(CollectedInputs {
         entries: result,
         supplied_count: paths.len(),
@@ -1888,6 +1982,20 @@ fn collect_input_files(paths: &[String], config: &mut Config) -> Result<Collecte
         error_count,
         failed_files,
     })
+}
+
+fn account_missing(inputs: &CollectedInputs, config: &mut Config) -> Result<()> {
+    let error_count = inputs.error_count;
+    let failed_files = &inputs.failed_files;
+    if config.merge && error_count > 0 {
+        anyhow::ensure!(failed_files.len() == error_count, "{}", msg().incomplete_pdf);
+        let mut missing = HashMap::new();
+        for entry in failed_files {
+            *missing.entry(entry.album_key()).or_insert(0usize) += 1;
+        }
+        config.missing_pages = missing.into();
+    }
+    Ok(())
 }
 
 // ── group_by_root ─────────────────────────────────────────────
@@ -2529,15 +2637,26 @@ fn cut_frame_config(config: &Config, pb: &Option<ProgressBar>, index: usize) -> 
     Some(frame)
 }
 
-fn voyage_summary(total: usize, elapsed: std::time::Duration, errors: usize,
-                  in_total: u64, out_total: u64, _cut: bool) {
+enum Voyage {
+    Files(usize),
+    Saved(String),
+}
+
+// Only compare complete sources and their successfully written results.
+fn voyage_summary(result: Voyage, elapsed: std::time::Duration, errors: usize, cargo: Option<(u64, u64)>) {
     let m = msg();
+    let time = format_elapsed(elapsed);
+    let heading = match result {
+        Voyage::Files(total) => m.voyage_complete.replacen("{}", &total.to_string(), 1).replacen("{}", &time, 1),
+        Voyage::Saved(result) => console_text::voyage_result(*LANG.read().unwrap(), &result, &time),
+    };
     eprintln!("\n  ═══════════════════════════════════════════════");
-    eprintln!("  {}", m.voyage_complete.replacen("{}", &total.to_string(), 1).replacen("{}", &format_elapsed(elapsed), 1));
+    eprintln!("  {heading}");
     if errors > 0 {
         eprintln!("  {}", m.voyage_errors.replacen("{}", &errors.to_string(), 1));
     }
-
+    let Some((in_total, out_total)) = cargo else { return };
+    if in_total == 0 && out_total == 0 { return; }
     let (diff_str, pct_total, arrow) = if in_total > out_total {
         let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
         (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "-")
@@ -2562,12 +2681,12 @@ fn voyage_summary(total: usize, elapsed: std::time::Duration, errors: usize,
     }
 }
 
-fn finish_voyage(is_cut: bool, success: bool) {
+fn finish_voyage(is_cut: bool, success: bool, smaller: bool) {
     if !success || HAD_ERRORS.load(Ordering::Relaxed) { return; }
     if is_cut {
         eprintln!("  {}", msg().cut_done);
     } else {
-        eprintln!("  {}", random_funny_message());
+        eprintln!("  {}", random_funny_message(smaller));
     }
 }
 
@@ -2576,11 +2695,11 @@ fn make_progress_bar(total: usize, is_cut: bool) -> Option<ProgressBar> {
         return None;
     }
     let pb = ProgressBar::new(total as u64);
+    // Some consoles expose a TTY but suppress progress drawing (TERM=dumb).
+    // A hidden bar discards println too, so use the normal stderr path.
+    if pb.is_hidden() { return None; }
     // A file count cannot predict model startup or how many regions need refinement.
     let template = if is_cut {
-        if pb.is_hidden() {
-            return None;
-        }
         if total > 1 {
             pb.set_prefix(msg().cut_processed);
             "{spinner:.green} [{elapsed}] {msg} · {prefix} {pos}/{len}"
@@ -2699,7 +2818,7 @@ fn plan_pool_tasks_with_dirs(
         used_paths,
         used_out_dirs,
         is_on_removable_drive,
-        exe_dir,
+        desktop::removable_dir,
     )
 }
 
@@ -2713,7 +2832,7 @@ fn plan_pool_tasks_inner<F, A>(
 ) -> Result<PlannedTasks>
 where
     F: Fn(&Path) -> bool,
-    A: FnOnce() -> PathBuf,
+    A: FnOnce() -> Result<PathBuf>,
 {
     let total = entries.len();
     let grouped = group_by_root(entries);
@@ -2722,11 +2841,12 @@ where
     let relocate_anchor: Option<&Path> = config.output_dir();
 
     let any_removable = grouped.keys().any(|r| is_removable(r));
-    let removable_anchor: Option<PathBuf> = any_removable.then(|| {
-        relocate_anchor
-            .map(Path::to_path_buf)
-            .unwrap_or_else(default_removable_anchor)
-    });
+    let removable_anchor = if any_removable {
+        Some(match relocate_anchor.or_else(|| config.explicit_output_file().and_then(Path::parent)) {
+            Some(p) => p.to_owned(),
+            None => default_removable_anchor()?,
+        })
+    } else { None };
     let mut removable_loose_dir: Option<PathBuf> = None;
     let mut removable_parent_base: Option<PathBuf> = None;
     if any_removable && !single_file_mode {
@@ -3021,9 +3141,9 @@ fn process_files_with_shared(
 
     let (failed, in_total, out_total) = run_planned_files(&final_tasks, config, max_workers, pb, 0);
     let errors = input_errors + failed;
-    voyage_summary(total, start.elapsed(), errors, in_total, out_total, config.cut);
-    eprintln!("  {}", m.output_label.replacen("{}", &output_base.display().to_string(), 1));
-    finish_voyage(config.cut, errors == 0);
+    voyage_summary(Voyage::Files(total), start.elapsed(), errors, Some((in_total, out_total)));
+    eprintln!("  {}", m.output_label.replacen("{}", &output_location(&output_base), 1));
+    finish_voyage(config.cut, errors == 0, out_total < in_total);
     if errors > 0 {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -3039,7 +3159,7 @@ fn run_planned_files(
 ) -> (usize, u64, u64) {
     let m = msg();
     let total = completed + final_tasks.len();
-    let progress = Arc::new(AtomicUsize::new(completed));
+    let progress = Mutex::new(completed);
     let stat_in = Arc::new(AtomicU64::new(0));
     let stat_out = Arc::new(AtomicU64::new(0));
     let preview_avoid: Option<HashSet<String>> = config
@@ -3079,11 +3199,6 @@ fn run_planned_files(
                     let config = frame.as_ref().unwrap_or(config);
                     let result = run_safely(|| process_image(input, config, final_path, preview_avoid));
 
-                    let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(ref pb) = pb {
-                        pb.inc(1);
-                    }
-
                     let (in_meta, out_meta) = match &result {
                         Ok((out_path, _)) => (
                             fs::metadata(fs_path(input)).ok(),
@@ -3094,14 +3209,15 @@ fn run_planned_files(
                     let in_size = in_meta.as_ref().map(|m| m.len()).unwrap_or(1);
                     let out_size = out_meta.as_ref().map(|m| m.len()).unwrap_or(1);
 
+                    // Assign the number and print all lines for one file together.
+                    // File work, metadata reads and the result channel stay outside this lock.
+                    let mut printed = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    *printed += 1;
+                    let current = *printed;
+                    if let Some(pb) = pb { pb.inc(1); }
                     let formatted = match &result {
                         Ok((out_path, _)) => {
                             let pct = (out_size as f64 / in_size as f64) * 100.0;
-                            let remark = if pct < 20.0 { m.remark_great }
-                            else if pct < 50.0 { m.remark_good }
-                            else if pct < 80.0 { m.remark_ok }
-                            else if pct < 100.0 { m.remark_bail }
-                            else { m.remark_gain };
                             let change_pct = ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
                             let diff_str = if out_size < in_size {
                                 (if config.cut { "-{}, -{:.0}%" } else { m.diff_down })
@@ -3122,7 +3238,7 @@ fn run_planned_files(
                                     human_size(in_size).to_string(),
                                     human_size(out_size).to_string(),
                                     diff_str.to_string(),
-                                    remark.to_string(),
+                                    file_remark(input, pct, config),
                                 ],
                             )
                         }
@@ -3169,6 +3285,8 @@ fn run_planned_files(
                             None => eprintln!("{}", shanty),
                         }
                     }
+
+                    drop(printed);
 
                     if let (Some(in_meta), Some(out_meta)) = (&in_meta, &out_meta) {
                         stat_in.fetch_add(in_meta.len(), Ordering::Relaxed);
@@ -3311,6 +3429,27 @@ fn stage4_cache_enabled(config: &Config) -> bool {
         && max_size::quality_floor(config.format).is_some_and(|floor| config.quality > floor)
 }
 
+// ImageBuffer may retain spare capacity. Include it in the cache reservation.
+fn raster_storage(img: &image::DynamicImage) -> u64 {
+    use image::DynamicImage::*;
+    fn bytes<T>(v: &Vec<T>) -> u64 {
+        v.capacity().saturating_mul(std::mem::size_of::<T>()) as u64
+    }
+    match img {
+        ImageLuma8(b) => bytes(b.as_raw()),
+        ImageLumaA8(b) => bytes(b.as_raw()),
+        ImageRgb8(b) => bytes(b.as_raw()),
+        ImageRgba8(b) => bytes(b.as_raw()),
+        ImageLuma16(b) => bytes(b.as_raw()),
+        ImageLumaA16(b) => bytes(b.as_raw()),
+        ImageRgb16(b) => bytes(b.as_raw()),
+        ImageRgba16(b) => bytes(b.as_raw()),
+        ImageRgb32F(b) => bytes(b.as_raw()),
+        ImageRgba32F(b) => bytes(b.as_raw()),
+        _ => u64::MAX,
+    }
+}
+
 fn cached_decoded_weight(
     img: &image::DynamicImage,
     icc: Option<&[u8]>,
@@ -3335,7 +3474,16 @@ struct Stage4CacheInner<'a, K> {
     used_bytes: u64,
 }
 
+// The two Max stages never own separate quotas. A run caches either the
+// encoder input for quality search, or the unscaled raster for size search.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachePoint {
+    Encoder,
+    BeforeResize,
+}
+
 struct Stage4Cache<'a, K> {
+    point: CachePoint,
     budget: &'a MemBudget,
     quota: u64,
     inner: Mutex<Stage4CacheInner<'a, K>>,
@@ -3371,6 +3519,7 @@ impl<'a, K: Eq + std::hash::Hash + Clone> Stage4Cache<'a, K> {
     fn new_with_quota(budget: &'a MemBudget, quota: u64) -> Self {
         Self {
             budget,
+            point: CachePoint::Encoder,
             quota: quota.min(budget.total()),
             inner: Mutex::new(Stage4CacheInner {
                 entries: HashMap::new(),
@@ -3389,7 +3538,13 @@ impl<'a, K: Eq + std::hash::Hash + Clone> Stage4Cache<'a, K> {
         exif: Option<Vec<u8>>,
         existing_permit: Option<MemPermit<'a>>,
     ) -> bool {
-        let weight = cached_decoded_weight(&img, icc.as_deref(), exif.as_deref());
+        let storage = raster_storage(&img)
+            .saturating_add(icc.as_ref().map_or(0, |b| b.capacity() as u64))
+            .saturating_add(exif.as_ref().map_or(0, |b| b.capacity() as u64));
+        let weight = match self.point {
+            CachePoint::Encoder => storage.max(cached_decoded_weight(&img, icc.as_deref(), exif.as_deref())),
+            CachePoint::BeforeResize => storage,
+        };
         if weight == 0 || weight > self.quota {
             drop(existing_permit);
             return false;
@@ -3778,66 +3933,56 @@ fn process_image_staged_with_cache(
     let in_bytes = fs::metadata(fs_path(input)).map(|m| m.len()).unwrap_or(0);
     let (raw, file_permit) = read_input_with_evict(input, evictor)?;
 
-    let svg = if looks_like_svg(&raw) {
-        Some(parse_svg_for_render(&raw, Some(input))?)
-    } else {
-        None
-    };
-    let svg_render = svg
-        .as_ref()
-        .map(|s| parsed_svg_dims(s, config));
-
-    if !config.sharpen
-        && !config.scan
-        && !config.crop
-        && !config.cut
-        && config.trim.is_none()
-        && matches!(config.format, ImageFormat::Pdf)
-    {
-        if let (Some(s), Some(((tw, th), true))) = (&svg, svg_render) {
-            if let Some(mut vp) = crate::svg_pdf::build_svg_page(s, tw, th, config.grayscale) {
-                apply_vector_bg(&mut vp, config);
-                ensure_dir(staged_path)?;
-                let mut page = crate::pdf::PdfPage::Vector(vp);
-                page.apply_print_page(config);
-                let bytes = crate::pdf::page_pdf(page)?;
-                let out_bytes = bytes.len() as u64;
-                write_exclusive_file(&fs_path(staged_path), &bytes)?;
-                return Ok(StagedEntry {
-                    input_path: input.to_path_buf(),
-                    final_path: final_path.to_path_buf(),
-                    staged_path: staged_path.to_path_buf(),
-                    in_bytes,
-                    out_bytes,
-                    out_w: tw,
-                    out_h: th,
-                    current_quality: config.quality,
-                    can_adjust_quality: false,
-                    can_resize: false,
-                    is_vector_pdf: true,
-                    upscale_note: None,
-                    applied_cap: None,
-                    trim_pad_scale: None,
-                });
-            }
-        }
+    let vector = (config.format == ImageFormat::Pdf).then_some(config);
+    let PreparedInput { raw, permit: file_permit, svg, page } =
+        prepare_input(input, raw, file_permit, vector, evictor)?;
+    let svg_render = svg.as_ref().map(|s| parsed_svg_dims(s, config));
+    if let (Some(page), Some(((tw, th), true))) = (page, svg_render) {
+        ensure_dir(staged_path)?;
+        let bytes = crate::pdf::page_pdf(page)?;
+        let out_bytes = bytes.len() as u64;
+        write_exclusive_file(&fs_path(staged_path), &bytes)?;
+        return Ok(StagedEntry {
+            input_path: input.to_path_buf(),
+            final_path: final_path.to_path_buf(),
+            staged_path: staged_path.to_path_buf(),
+            in_bytes,
+            out_bytes,
+            out_w: tw,
+            out_h: th,
+            current_quality: config.quality,
+            can_adjust_quality: false,
+            can_resize: false,
+            is_vector_pdf: true,
+            upscale_note: None,
+            applied_cap: None,
+            trim_pad_scale: None,
+        });
     }
 
-    let (mut decoded, upscale) = run_pipeline_owned_with_evict(
-        raw,
-        config,
-        input,
-        svg,
-        svg_render,
-        file_permit,
-        evictor,
+    // SVG raster dimensions and JPEG scaled IDCT depend on the requested cap.
+    let cache_insert = cache_insert.filter(|(c, _)| {
+        c.point == CachePoint::Encoder || (svg.is_none() && !can_scale_jpeg(&raw))
+    });
+    let mut source = None;
+    let retain = cache_insert.is_some_and(|(c, _)| c.point == CachePoint::BeforeResize);
+    let (mut decoded, upscale) = run_pipeline_retaining_source(
+        raw, config, input, svg, svg_render, file_permit, evictor,
+        retain.then_some(&mut source),
     )?;
     let out_w = decoded.img.width();
     let out_h = decoded.img.height();
     let exif = if config.keep_exif { decoded.exif.as_deref() } else { None };
     let bytes = encode_to_vec(&decoded.img, config, decoded.icc.as_deref(), exif)?;
     if let Some((cache, key)) = cache_insert {
-        cache.try_insert_decoded(key, decoded);
+        if let Some((img, permit)) = source {
+            cache.try_insert_parts(key, img, decoded.icc.take(), decoded.exif.take(), Some(permit));
+            drop(decoded);
+        } else if !retain || config.target_size.is_none() {
+            cache.try_insert_decoded(key, decoded);
+        } else {
+            drop(decoded);
+        }
     } else {
         decoded.release_permit();
         drop(decoded);
@@ -3870,21 +4015,31 @@ fn encode_staged_from_cache(
     file_cfg: &Config,
     cache: &Stage4Cache<'static, usize>,
     task_idx: usize,
+    applied_cap: Option<u32>,
 ) -> Result<Option<StagedEntry>> {
+    if (cache.point == CachePoint::BeforeResize) != applied_cap.is_some() {
+        return Ok(None);
+    }
     let Some((w, h)) = cache.dims(&task_idx) else {
         return Ok(None);
     };
-    let encode_need = encode_need_for(w, h, file_cfg.format);
+    let target = if applied_cap.is_some() {
+        let Some(size @ (Size::LongEdge(_) | Size::MaxLongEdge(_))) = &file_cfg.target_size else {
+            return Ok(None);
+        };
+        planned_dims(size, w, h)
+    } else {
+        (w, h)
+    };
+    let encode_need = encode_need_for(target.0, target.1, file_cfg.format);
     let budget = mem_budget();
-    if !budget.acquire_with_evict(encode_need, || cache.cache_gen(), || cache.evict_one()) {
-        anyhow::bail!(
-            "{}",
-            msg().err_mem_too_large
-                .replacen("{}", &(encode_need / (1024 * 1024)).to_string(), 1)
-                .replacen("{}", &(crate::decode::budget_total() / (1024 * 1024)).to_string(), 1)
-        );
+    if applied_cap.is_some() {
+        // A cache miss, including memory pressure, must be safe to retry from disk.
+        if !budget.try_acquire(encode_need) { return Ok(None); }
+    } else if !budget.acquire_with_evict(encode_need, || cache.cache_gen(), || cache.evict_one()) {
+        return Err(mem_too_large_err(encode_need, budget.total()));
     }
-    let encode_permit = MemPermit {
+    let mut encode_permit = MemPermit {
         budget,
         need: encode_need,
     };
@@ -3893,14 +4048,45 @@ fn encode_staged_from_cache(
         return Ok(None);
     };
     let cached = borrow.decoded();
-    let out_w = cached.img.width();
-    let out_h = cached.img.height();
+    let (out_w, out_h) = target;
+    let resized = if target != (w, h) {
+        if check_running_memory().is_err() {
+            return Ok(None);
+        }
+        let mut guard = StageBudget {
+            input: Some(&prev.input_path), retain: None, permit: &mut encode_permit, input_bytes: 0,
+            // The resize estimate includes only live pixels, not spare capacity or metadata.
+            held_already: cached.img.as_bytes().len() as u64, evictor: Some(cache),
+        };
+        let bpp = u64::from(cached.img.color().bytes_per_pixel());
+        let mut sb = Some(&mut guard);
+        if check_resize_target(w, h, out_w, out_h, bpp, cached.img.color().has_alpha(), &mut sb).is_err() {
+            return Ok(None);
+        }
+        let Ok(result) = resize_borrowed(&cached.img, out_w, out_h, ResizeOptions::new(), &mut sb) else {
+            return Ok(None);
+        };
+        Some(result)
+    } else {
+        None
+    };
+    let img = resized.as_ref().unwrap_or(&cached.img);
+    if applied_cap.is_some() {
+        let need = output_encode_need(img, file_cfg.format);
+        if adjust_permit_for_encode(&mut encode_permit, need, 0, Some(cache)).is_err() {
+            return Ok(None);
+        }
+    }
+    if file_cfg.profile && applied_cap.is_some() {
+        eprintln!("  max_source_reuse={w}x{h} output={out_w}x{out_h}");
+    }
     let exif = if file_cfg.keep_exif {
         cached.exif.as_deref()
     } else {
         None
     };
-    let bytes = encode_to_vec(&cached.img, file_cfg, cached.icc.as_deref(), exif)?;
+    let bytes = encode_to_vec(img, file_cfg, cached.icc.as_deref(), exif)?;
+    drop(resized);
     drop(borrow);
     drop(encode_permit);
     let out_bytes = bytes.len() as u64;
@@ -3919,8 +4105,12 @@ fn encode_staged_from_cache(
         can_adjust_quality: max_size::quality_adjustment_allowed(file_cfg, false),
         can_resize: true,
         is_vector_pdf: false,
-        upscale_note: prev.upscale_note,
-        applied_cap: None,
+        upscale_note: if applied_cap.is_none() {
+            prev.upscale_note
+        } else {
+            (out_w > w || out_h > h).then_some(UpscaleNote { w0: w, h0: h, tw: out_w, th: out_h })
+        },
+        applied_cap,
         trim_pad_scale: file_cfg.trim_pad_scale,
     }))
 }
@@ -3988,13 +4178,14 @@ fn reencode_subset(
                 if let TaskOutcome::Ok(ref prev) = base.entries[task_idx] {
                     let staged_path = staged_file_path(staging_dir, pass_id, task_idx, ext);
                     let res = run_safely(|| {
-                        if let (Some(cache), None) = (stage4_cache, applied_cap) {
+                        if let Some(cache) = stage4_cache {
                             if let Some(entry) = encode_staged_from_cache(
                                 prev,
                                 &staged_path,
                                 file_cfg,
                                 cache,
                                 task_idx,
+                                applied_cap,
                             )? {
                                 return Ok(entry);
                             }
@@ -4164,6 +4355,13 @@ fn run_max_engine(
         None
     };
 
+    // A change of geometry must start before the first resize. Keep this
+    // limited to a final proportional resize independent of the earlier stages.
+    let source_cache = (stage4_cache.is_none() && !config.crop && !config.scan && !config.cut
+        && config.trim.is_none() && !config.sharpen
+        && !matches!(config.target_size, Some(Size::Dimensions(..))))
+        .then(|| Stage4Cache { point: CachePoint::BeforeResize, ..Stage4Cache::new(mem_budget()) });
+
     // ── Stage 1 (Pass 0): normal parallel pass into staging ────
     set_avif_threads(total, max_workers);
     if let Some(ref pb) = pb {
@@ -4173,7 +4371,7 @@ fn run_max_engine(
     let task_idx = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let task_idx = &task_idx;
-    let stage4_cache_ref = stage4_cache.as_ref();
+    let first_cache = stage4_cache.as_ref().or(source_cache.as_ref());
     let workers = max_workers.min(total).max(1);
 
     std::thread::scope(|s| {
@@ -4193,8 +4391,8 @@ fn run_max_engine(
                         &staged_path,
                         config,
                         None,
-                        stage4_cache_ref.map(|c| (c, idx)),
-                        stage4_cache_ref.map(|c| c as &dyn MemEvictor),
+                        first_cache.map(|c| (c, idx)),
+                        first_cache.map(|c| c as &dyn MemEvictor),
                     )
                 })
                 .map_err(|e| format!("{}", e));
@@ -4290,7 +4488,7 @@ fn run_max_engine(
             }).collect();
             if plan.is_empty() { return None; }
             let mut candidate = reencode_subset(
-                &full, passes, staging_dir, ext, &plan, max_workers, pb, None,
+                &full, passes, staging_dir, ext, &plan, max_workers, pb, source_cache.as_ref(),
             );
             passes += 1;
             candidate.applied_cap = Some(cap);
@@ -4303,6 +4501,7 @@ fn run_max_engine(
         });
     }
 
+    drop(source_cache);
     max_size::prune_unused_staged_files(staging_dir, &collect_staged_keep_paths(&[&best]));
     recompute_max_entry_paths(&mut best.entries, config);
     let reencode_errors = best.reencode_errors();
@@ -4382,11 +4581,8 @@ fn write_final_preview(
         }
         fc.trim_pad_scale = entry.trim_pad_scale;
         let (raw, file_permit) = read_input(&entry.input_path)?;
-        let svg = if looks_like_svg(&raw) {
-            Some(parse_svg_for_render(&raw, Some(&entry.input_path))?)
-        } else {
-            None
-        };
+        let PreparedInput { raw, permit: file_permit, svg, .. } =
+            prepare_input(&entry.input_path, raw, file_permit, None, None)?;
         let svg_render = svg
             .as_ref()
             .map(|s| parsed_svg_dims(s, &fc));
@@ -4611,17 +4807,6 @@ fn process_files_with_max(
                 let in_size = entry.in_bytes.max(1);
                 let out_size = entry.out_bytes;
                 let pct = (out_size as f64 / in_size as f64) * 100.0;
-                let remark = if pct < 20.0 {
-                    m.remark_great
-                } else if pct < 50.0 {
-                    m.remark_good
-                } else if pct < 80.0 {
-                    m.remark_ok
-                } else if pct < 100.0 {
-                    m.remark_bail
-                } else {
-                    m.remark_gain
-                };
                 let change_pct = ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
                 let diff_str = if out_size < in_size {
                     m.diff_down
@@ -4645,7 +4830,7 @@ fn process_files_with_max(
                         human_size(entry.in_bytes),
                         human_size(out_size),
                         diff_str,
-                        remark.to_string(),
+                        file_remark(input, pct, config),
                     ],
                 );
                 eprintln!("{}", formatted);
@@ -4712,56 +4897,8 @@ fn process_files_with_max(
     let in_total = outcome.in_total;
     let out_total = outcome.out_total;
 
-    eprintln!("\n  ═══════════════════════════════════════════════");
-    eprintln!(
-        "  {}",
-        m.voyage_complete
-            .replacen("{}", &total.to_string(), 1)
-            .replacen("{}", &format_elapsed(start.elapsed()), 1)
-    );
     let total_errors = errors.saturating_add(outcome.reencode_errors);
-    if total_errors > 0 {
-        eprintln!("  {}", m.voyage_errors.replacen("{}", &total_errors.to_string(), 1));
-    }
-
-    let (diff_str, pct_total, arrow) = if in_total > out_total {
-        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
-        (
-            m.cargo_discharged
-                .replacen("{}", &human_size(in_total - out_total), 1),
-            pct,
-            "-",
-        )
-    } else if out_total > in_total {
-        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
-        (
-            m.cargo_took_on
-                .replacen("{}", &human_size(out_total - in_total), 1),
-            pct,
-            "+",
-        )
-    } else {
-        (String::new(), 0.0, "=")
-    };
-
-    if in_total == out_total {
-        eprintln!(
-            "  {}",
-            m.cargo_line_nochange
-                .replacen("{}", &human_size(in_total), 1)
-                .replacen("{}", &human_size(out_total), 1)
-        );
-    } else {
-        eprintln!(
-            "  {}",
-            m.cargo_line
-                .replacen("{}", &human_size(in_total), 1)
-                .replacen("{}", &human_size(out_total), 1)
-                .replacen("{}", &diff_str, 1)
-                .replacen("{}", arrow, 1)
-                .replacen("{:.0}", &format!("{:.0}", pct_total), 1)
-        );
-    }
+    voyage_summary(Voyage::Files(total), start.elapsed(), total_errors, Some((in_total, out_total)));
 
     if outcome.ok_count > 0 {
         show_mixed_quality(outcome.entries.iter().filter_map(|item| match item {
@@ -4795,15 +4932,15 @@ fn process_files_with_max(
         if !base.as_os_str().is_empty() && printed_bases.insert(normalized_path_key(base)) {
             eprintln!(
                 "  {}",
-                m.output_label.replacen("{}", &base.display().to_string(), 1)
+                m.output_label.replacen("{}", &output_location(base), 1)
             );
         }
     }
     if printed_bases.is_empty() {
-        eprintln!("  {}", m.output_label.replacen("{}", "", 1));
+        eprintln!("  {}", m.output_label.replacen("{}", &output_location(Path::new(".")), 1));
     }
     let failed = errors > 0 || outcome.reencode_errors > 0 || !outcome.limit_met;
-    finish_voyage(config.cut, !failed);
+    finish_voyage(config.cut, !failed, out_total < in_total);
     if failed {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -5123,7 +5260,50 @@ fn contain_fit_dims(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32
     )
 }
 
+// The source, an optional RGB(A)8 conversion and the rectified page
+// coexist. deskew checks the exact dimensions once the corners are known.
+fn crop_reserve(dims: (u32, u32), bpp: u64, alpha: bool, config: &Config, limit: u64) -> u64 {
+    if !config.crop { return 0; }
+    let (w, h) = config.trim.map_or(dims, |m| trim::worst_case_dims(dims.0, dims.1, m, config.dpi));
+    let channels = if alpha || config.cut { 4 } else { 3 };
+    let converted = if bpp == channels { 0 } else { channels };
+    u64::from(w).saturating_mul(h.into())
+        .saturating_mul(bpp + converted + channels).min(limit)
+}
+
+fn sharpen_peak(w: u32, h: u32, bpp: u64, alpha: bool, config: &Config) -> u64 {
+    if !config.sharpen { return 0; }
+    if config.format.preserves_16bit() && !config.cut
+        && matches!((bpp, alpha), (2 | 6, false) | (4 | 8, true)) {
+        return planned_sharpen_peak(w, h, bpp / 2, config);
+    }
+    let keep_alpha = (alpha || config.cut) && !should_flatten(config);
+    let bytes = if config.grayscale { 1 + u64::from(keep_alpha) }
+        else if keep_alpha { 4 } else { bpp.min(3) };
+    let scratch = if keep_alpha { 8 } else { 4 };
+    u64::from(w).saturating_mul(h.into()).saturating_mul(bytes + scratch)
+}
+
 #[allow(clippy::too_many_arguments)]
+// Scan runs on the source raster, before --bw and --size. Even an RGBA
+// image may be fully opaque, in which case the larger filter is required.
+// Only this optional peak is capped. A file that fits without the filter
+// gets the budget to itself and is checked again on the actual cropped page.
+fn scan_reserve(
+    dims: (u32, u32), alpha: bool, wide: bool, config: &Config, limit: u64,
+) -> u64 {
+    if !config.scan { return 0; }
+    let (w, h) = match config.trim {
+        Some(margin) => trim::worst_case_dims(dims.0, dims.1, margin, config.dpi),
+        None => dims,
+    };
+    let bytes = if wide && !config.cut && config.format.preserves_16bit() { 2 } else { 1 };
+    let channels = if alpha || config.cut { 4 } else { 3 };
+    let resident = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bytes * channels);
+    let scratch = crate::scan::scratch_bytes(w, h, bytes, false);
+    resident.saturating_add(scratch).min(limit)
+}
+
 fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decode_h: u32, cut_dims: (u32, u32), is_svg: bool, config: &Config) -> u64 {
     let base_dims = (decode_w, decode_h);
     let (tw, th) = if is_svg && !config.crop && config.trim.is_none() {
@@ -5243,20 +5423,30 @@ fn compute_need_inner(raw: &[u8], orig_w: u32, orig_h: u32, decode_w: u32, decod
         (r_need, ew, eh)
     };
     let encode_need = encode_need_for(enc_w, enc_h, config.format);
-    let sharpen_reserve = if config.sharpen && config.format.preserves_16bit() && !config.cut {
-        crate::decode::high_depth_channels(raw).map_or(0, |channels| {
-            planned_sharpen_peak(enc_w, enc_h, channels, config)
-                .min(crate::decode::budget_total().saturating_sub(raw.len() as u64))
-        })
-    } else {
-        0
-    };
+    let limit = crate::decode::budget_total().saturating_sub(raw.len() as u64);
+    let wide = if (config.crop || config.sharpen) && !config.cut && config.format.preserves_16bit() {
+        crate::decode::high_depth_channels(raw)
+    } else { None };
+    let alpha = wide.map_or(may_have_alpha, |n| matches!(n, 2 | 4));
+    let bpp = wide.map_or(eff_bpp, |n| n * 2);
+    let sharpen_reserve = sharpen_peak(enc_w, enc_h, bpp, alpha, config).min(limit);
+    let crop = crop_reserve(base_dims, bpp, alpha, config, limit);
+    let scan = if config.scan {
+        // Palette PNGs and tRNS can expand to RGBA. Unknown decoders may
+        // produce 16-bit pixels even if their header probe only reports size.
+        let png = raw.starts_with(b"\x89PNG\r\n\x1a\n");
+        let wide = !is_svg && !is_jpeg_bytes(raw) && (!png || raw.get(24) == Some(&16));
+        scan_reserve(base_dims, may_have_alpha || png, wide, config,
+            crate::decode::budget_total().saturating_sub(raw.len() as u64))
+    } else { 0 };
     decode_need
         .max(downscale_need)
         .max(stage_need)
         .max(encode_need)
         .max(sharpen_reserve)
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
+        .max(scan)
+        .max(crop)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -5329,9 +5519,12 @@ fn try_grow_permit_with_evict(
 }
 
 struct StageBudget<'a> {
+    retain: Option<&'a mut Option<RetainedSource>>,
     input: Option<&'a Path>,
     permit: &'a mut MemPermit<'static>,
     held_already: u64,
+    // Only the borrowed input path keeps the compressed bytes during Scan.
+    input_bytes: u64,
     evictor: Option<&'a dyn MemEvictor>,
 }
 
@@ -5398,16 +5591,43 @@ fn apply_stages(
                 sharpen_par(img, 3, weighted)
             }
             Stage::Crop => crate::crop::deskew(img, camera.focal_35mm, |resident, additional| {
-                let peak = resident.saturating_add(additional).saturating_add(stage_budget.held_already);
+                let peak = resident.saturating_add(additional).saturating_add(stage_budget.input_bytes);
                 if additional <= live_headroom() && stage_budget.ensure_peak(peak).is_ok() {
                     return true;
                 }
-                let path = stage_budget.input.unwrap_or(Path::new("-"));
-                note_partial_output(format!("{} — {}", path.display(), msg().crop_low_memory));
+                note_skipped_stage(stage_budget.input, msg().crop_low_memory);
                 false
             }),
-            Stage::Scan => crate::scan::smart_scan(img),
+            Stage::Scan => {
+                crate::scan::scan_with_budget(img, |resident, scratch| {
+                    // Reuse this worker's permit. Never wait for another permit
+                    // while holding a decoded image or a cache reservation.
+                    let peak = resident.saturating_add(scratch).saturating_add(stage_budget.input_bytes);
+                    if scratch <= live_headroom() && stage_budget.ensure_peak(peak).is_ok() {
+                        return true;
+                    }
+                    note_skipped_stage(stage_budget.input, msg().scan_low_memory);
+                    false
+                })
+            }
         };
+        if matches!(stage, Stage::Crop | Stage::Scan) {
+            // Cut and trim have already run. Keep the peak of the remaining
+            // operations on the actual page, including a pending Sharpen.
+            let dims = (img.width(), img.height());
+            let target = config.target_size.as_ref().map_or(dims, |s| planned_dims(s, dims.0, dims.1));
+            let color = img.color();
+            let bpp = u64::from(color.bytes_per_pixel());
+            let mut rest = config.clone();
+            rest.trim = None;
+            rest.cut = false;
+            rest.crop = false;
+            rest.scan = matches!(stage, Stage::Crop) && config.scan;
+            let remaining = post_decode_stage_need(dims, target, bpp, color.has_alpha(), &rest)
+                .max(scan_reserve(dims, color.has_alpha(), bpp > 4, &rest, stage_budget.permit.need))
+                .max(raster_storage(&img)).saturating_add(stage_budget.input_bytes);
+            stage_budget.permit.shrink_to(remaining.saturating_sub(stage_budget.held_already));
+        }
     }
     Ok((img, upscale))
 }
@@ -5633,12 +5853,8 @@ fn post_decode_stage_need(
     encode_need
         .max(downscale_need)
         .max(stage_need)
-        .max(if config.sharpen && config.format.preserves_16bit() && !config.cut
-            && matches!((eff_bpp, eff_alpha), (2 | 6, false) | (4 | 8, true)) {
-            planned_sharpen_peak(enc_w, enc_h, eff_bpp / 2, config)
-        } else {
-            0
-        })
+        .max(sharpen_peak(enc_w, enc_h, eff_bpp, eff_alpha, config)
+            .min(crate::decode::budget_total()))
         .saturating_add(cut_stage_need(cut_dims.0, cut_dims.1, config))
 }
 
@@ -5664,7 +5880,7 @@ fn adjust_permit_for_encode(
 }
 
 fn mem_too_large_err(need: u64, total: u64) -> anyhow::Error {
-    if need <= total && need > live_headroom() {
+    if need <= total {
         return anyhow::anyhow!("{}", msg().err_memory_pressure);
     }
     anyhow::anyhow!(
@@ -5727,7 +5943,7 @@ fn finish_pipeline_stages(
     }
     #[cfg(feature = "bg")]
     if config.cut {
-        decoded.img = cut::apply_cut(&decoded.img, config)?;
+        decoded.img = cut::apply_cut(&decoded.img, config, stage_budget.input)?;
     }
     let mut trim_handled_resize = false;
     let mut trim_downscaled_depth = false;
@@ -5826,6 +6042,12 @@ fn finish_pipeline_stages(
     Ok((decoded, upscale))
 }
 
+fn svg_raster_peak(svg: Option<&decode::ParsedSvg>, dims: (u32, u32)) -> u64 {
+    let Some(svg) = svg else { return 0 };
+    let embedded = decode::max_raster_image_peak(&svg.tree).unwrap_or(u64::MAX);
+    svg.retained.saturating_add(embedded).saturating_add(raster_need(dims.0, dims.1))
+}
+
 fn run_pipeline(
     raw: &[u8],
     config: &Config,
@@ -5859,6 +6081,7 @@ fn run_pipeline(
         is_svg,
         config,
     )
+    .max(svg_raster_peak(svg, decode_dims))
     .saturating_add(raw.len() as u64);
     let budget = mem_budget();
     let mut permit = if dims_known {
@@ -5891,9 +6114,11 @@ fn run_pipeline(
     };
     if !dims_known {
         pf = preflight_with_orient(can_scale_jpeg(raw), config, is_svg, actual, raw_orient);
-        let stage_need =
-            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
-        let post_full = stage_need.saturating_add(raw.len() as u64);
+        let stage_need = post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config)
+            .max(crop_reserve(logical_actual, actual_bpp, actual_alpha, config, budget.total().saturating_sub(raw.len() as u64)));
+        let scan = scan_reserve(logical_actual, actual_alpha, actual_bpp > 4, config,
+            budget.total().saturating_sub(raw.len() as u64));
+        let post_full = stage_need.max(scan).saturating_add(raw.len() as u64);
         if post_full > budget.total() {
             return Err(mem_too_large_err(post_full, budget.total()));
         }
@@ -5906,8 +6131,8 @@ fn run_pipeline(
         if !is_svg && pf.dct_n.is_none() && actual != native {
             pf = preflight_with_orient(can_scale_jpeg(raw), config, false, actual, raw_orient);
         }
-        let stage_need =
-            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
+        let stage_need = post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config)
+            .max(crop_reserve(logical_actual, actual_bpp, actual_alpha, config, budget.total().saturating_sub(raw.len() as u64)));
         let post_full = stage_need.saturating_add(raw.len() as u64);
         let need = additional_need(post_full, held.map(|p| p.need));
         if need > permit.need
@@ -5918,9 +6143,11 @@ fn run_pipeline(
     }
 
     let mut stage_budget = StageBudget {
+        retain: None,
         input: path,
         permit: &mut permit,
         held_already: held.map_or(0, |p| p.need),
+        input_bytes: raw.len() as u64,
         evictor: None,
     };
     let (mut decoded, upscale) = finish_pipeline_stages(
@@ -5943,10 +6170,26 @@ fn run_pipeline_owned_with_evict(
     raw: Vec<u8>,
     config: &Config,
     path: &Path,
+    svg: Option<crate::decode::ParsedSvg>,
+    svg_render: Option<((u32, u32), bool)>,
+    file_permit: MemPermit<'static>,
+    evictor: Option<&dyn MemEvictor>,
+) -> Result<(Decoded, Option<UpscaleNote>)> {
+    run_pipeline_retaining_source(raw, config, path, svg, svg_render, file_permit, evictor, None)
+}
+
+type RetainedSource = (image::DynamicImage, MemPermit<'static>);
+
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline_retaining_source(
+    raw: Vec<u8>,
+    config: &Config,
+    path: &Path,
     mut svg: Option<crate::decode::ParsedSvg>,
     mut svg_render: Option<((u32, u32), bool)>,
     file_permit: MemPermit<'static>,
     evictor: Option<&dyn MemEvictor>,
+    mut retain: Option<&mut Option<RetainedSource>>,
 ) -> Result<(Decoded, Option<UpscaleNote>)> {
     let jxl_dims = JxlPrepared::prepare(&raw).map(|j| j.dims());
     let (mut native, mut dims_known) = if let Some(s) = &svg {
@@ -5973,6 +6216,7 @@ fn run_pipeline_owned_with_evict(
         is_svg,
         config,
     )
+    .max(svg_raster_peak(svg.as_ref(), decode_dims))
     .saturating_add(raw.len() as u64);
 
     let budget = mem_budget();
@@ -5991,11 +6235,10 @@ fn run_pipeline_owned_with_evict(
             PermitUpgrade::Kept(p) => p,
             PermitUpgrade::Reacquired(mut p) => {
                 let reread = read_file_into_permit(path, &mut p, evictor)?;
-                svg = if looks_like_svg(&reread) {
-                    Some(parse_svg_for_render(&reread, Some(path))?)
-                } else {
-                    None
-                };
+                let prepared = prepare_input(path, reread, p, None, evictor)?;
+                p = prepared.permit;
+                let reread = prepared.raw;
+                svg = prepared.svg;
                 svg_render = svg
                     .as_ref()
                     .map(|s| parsed_svg_dims(s, config));
@@ -6027,6 +6270,7 @@ fn run_pipeline_owned_with_evict(
                         svg.is_some(),
                         config,
                     )
+                    .max(svg_raster_peak(svg.as_ref(), r_decode_dims))
                     .saturating_add(reread.len() as u64);
                     if r_full_need > p.need {
                         if r_full_need > budget.total()
@@ -6080,8 +6324,11 @@ fn run_pipeline_owned_with_evict(
         // waiting cannot form a hold-and-wait deadlock with other workers.
         drop(permit);
         pf = preflight_with_orient(was_jpeg, config, is_svg_now, actual, raw_orient);
-        let stage_need =
-            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
+        let stage_need = post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config)
+            .max(crop_reserve(logical_actual, actual_bpp, actual_alpha, config, budget.total()));
+        let stage_need = stage_need.max(scan_reserve(
+            logical_actual, actual_alpha, actual_bpp > 4, config, budget.total(),
+        ));
         if !acquire_budget_with_evict(budget, stage_need, evictor) {
             return Err(mem_too_large_err(stage_need, budget.total()));
         }
@@ -6093,8 +6340,8 @@ fn run_pipeline_owned_with_evict(
         if !is_svg_now && pf.dct_n.is_none() && actual != native {
             pf = preflight_with_orient(was_jpeg, config, false, actual, raw_orient);
         }
-        let stage_need =
-            post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config);
+        let stage_need = post_decode_stage_need(logical_actual, pf.target, actual_bpp, actual_alpha, config)
+            .max(crop_reserve(logical_actual, actual_bpp, actual_alpha, config, budget.total()));
         if stage_need > permit.need
             && (stage_need > budget.total()
                 || !try_grow_permit_with_evict(&mut permit, stage_need, evictor))
@@ -6104,9 +6351,11 @@ fn run_pipeline_owned_with_evict(
     }
 
     let mut stage_budget = StageBudget {
+        retain: retain.as_deref_mut(),
         input: Some(path),
         permit: &mut permit,
         held_already: 0,
+        input_bytes: 0,
         evictor,
     };
     let (mut decoded, upscale) = finish_pipeline_stages(
@@ -6119,7 +6368,10 @@ fn run_pipeline_owned_with_evict(
         &mut stage_budget,
     )?;
     let encode_need = output_encode_need(&decoded.img, config.format);
-    adjust_permit_for_encode(&mut permit, encode_need, 0, evictor)?;
+    if let Err(e) = adjust_permit_for_encode(&mut permit, encode_need, 0, evictor) {
+        if retain.and_then(Option::take).is_none() { return Err(e); }
+        adjust_permit_for_encode(&mut permit, encode_need, 0, evictor)?;
+    }
     decoded.permit = Some(permit);
     Ok((decoded, upscale))
 }
@@ -6243,6 +6495,56 @@ fn read_input_with_evict(
     Ok((raw, permit))
 }
 
+struct PreparedInput {
+    raw: Vec<u8>,
+    permit: MemPermit<'static>,
+    svg: Option<decode::ParsedSvg>,
+    page: Option<crate::pdf::PdfPage>,
+}
+
+// Resource dimensions become known during usvg resolution, before the
+// regular image preflight. Retry only a refused reservation. The failed
+// attempt drops its tree and permit, then we drop the bytes before waiting.
+fn prepare_input(
+    path: &Path, mut raw: Vec<u8>, mut permit: MemPermit<'static>,
+    vector: Option<&Config>, evictor: Option<&dyn MemEvictor>,
+) -> Result<PreparedInput> {
+    let budget = mem_budget();
+    loop {
+        if !looks_like_svg(&raw) {
+            return Ok(PreparedInput { raw, permit, svg: None, page: None });
+        }
+        let previous = permit.need;
+        let parsed = decode::parse_svg_charged(&raw, Some(path), permit, raw.len() as u64)
+            .and_then(|(svg, permit)| {
+                svg.validate_images()?;
+                let live = svg.retained.saturating_add(raw.len() as u64);
+                let space = decode::SvgSpace::new(permit, live);
+                let page = vector.and_then(|c| {
+                    let render = parsed_svg_dims(&svg, c);
+                    vector_pdf_page(Some(&svg), Some(render), c, &space)
+                });
+                let (permit, _) = space.finish()?;
+                Ok((svg, permit, page))
+            });
+        match parsed {
+            Ok((svg, permit, page)) => return Ok(PreparedInput { raw, permit, svg: Some(svg), page }),
+            Err(err) => {
+                let Some(&decode::SvgPressure(peak)) = err.downcast_ref() else { return Err(err) };
+                if peak > budget.total() { return Err(mem_too_large_err(peak, budget.total())); }
+                // A later resource can require a larger workspace. Ensure bounded
+                // progress even if the document changes between reads.
+                if peak <= previous { return Err(err); }
+                let need = peak.max(previous.saturating_mul(2).min(budget.total()));
+                drop(raw);
+                if !acquire_budget_with_evict(budget, need, evictor) { return Err(err); }
+                permit = MemPermit { budget, need };
+                raw = read_file_into_permit(path, &mut permit, evictor)?;
+            }
+        }
+    }
+}
+
 fn process_image(
     input: &Path,
     config: &Config,
@@ -6264,29 +6566,27 @@ fn process_image(
         anyhow::bail!("{}", msg().err_output_is_dir.replacen("{}", &out_path.display().to_string(), 1));
     }
 
-    let svg = if looks_like_svg(&raw) {
-        Some(parse_svg_for_render(&raw, Some(input))?)
-    } else { None };
+    let vector = (config.format == ImageFormat::Pdf).then_some(config);
+    let PreparedInput { raw, permit: file_permit, svg, page } =
+        prepare_input(input, raw, file_permit, vector, None)?;
     let svg_render = svg
         .as_ref()
         .map(|s| parsed_svg_dims(s, config));
 
     let auto_named = !config.allows_explicit_replace();
-    if config.format == ImageFormat::Pdf {
-        if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
-            ensure_dir(&out_path)?;
-            let bytes = crate::pdf::page_pdf(page)?;
-            let published = if auto_named {
-                atomic_write_no_replace(&out_path, &bytes)?
-            } else {
-                atomic_write(&out_path, &bytes)?;
-                out_path
-            };
-            if config.profile {
-                eprintln!("  ⏱ vector-pdf {:.2} s", t_total.elapsed().as_secs_f64());
-            }
-            return Ok((published, None));
+    if let Some(page) = page {
+        ensure_dir(&out_path)?;
+        let bytes = crate::pdf::page_pdf(page)?;
+        let published = if auto_named {
+            atomic_write_no_replace(&out_path, &bytes)?
+        } else {
+            atomic_write(&out_path, &bytes)?;
+            out_path
+        };
+        if config.profile {
+            eprintln!("  ⏱ vector-pdf {:.2} s", t_total.elapsed().as_secs_f64());
         }
+        return Ok((published, None));
     }
 
     let t_pipeline = std::time::Instant::now();
@@ -6690,6 +6990,24 @@ fn resize_dynamic(
     opts: ResizeOptions,
     stage_budget: &mut Option<&mut StageBudget<'_>>,
 ) -> Result<image::DynamicImage> {
+    let resized = resize_borrowed(&img, w, h, opts, stage_budget)?;
+    if let Some(slot) = stage_budget.as_deref_mut().and_then(|s| s.retain.take()) {
+        let budget = mem_budget();
+        let need = raster_storage(&img);
+        if need <= budget.total() / 4 && budget.try_acquire(need) {
+            *slot = Some((img, MemPermit { budget, need }));
+        }
+    }
+    Ok(resized)
+}
+
+fn resize_borrowed(
+    img: &image::DynamicImage,
+    w: u32,
+    h: u32,
+    opts: ResizeOptions,
+    stage_budget: &mut Option<&mut StageBudget<'_>>,
+) -> Result<image::DynamicImage> {
     let bpp = u64::from(img.color().bytes_per_pixel()).max(1);
     if img.pixel_type().is_none() {
         check_fallback_resize_peak(img.width(), img.height(), w, h, bpp, stage_budget)?;
@@ -6697,7 +7015,7 @@ fn resize_dynamic(
     }
     let mut dst = image::DynamicImage::new(w, h, img.color());
     let mut resizer = Resizer::new();
-    if resizer.resize(&img, &mut dst, &opts).is_ok() {
+    if resizer.resize(img, &mut dst, &opts).is_ok() {
         Ok(dst)
     } else {
         drop(resizer);
@@ -6997,12 +7315,13 @@ fn vector_pdf_page(
     svg: Option<&crate::decode::ParsedSvg>,
     render: Option<((u32, u32), bool)>,
     config: &Config,
+    space: &decode::SvgSpace<'_>,
 ) -> Option<crate::pdf::PdfPage> {
     if config.sharpen || config.scan || config.crop || config.cut || config.trim.is_some() {
         return None;
     }
     let ((w, h), true) = render? else { return None };
-    let mut vector = crate::svg_pdf::build_svg_page(svg?, w, h, config.grayscale)?;
+    let mut vector = crate::svg_pdf::build_svg_charged(svg?, w, h, config.grayscale, space)?;
     apply_vector_bg(&mut vector, config);
     let mut page = crate::pdf::PdfPage::Vector(vector);
     page.apply_print_page(config);
@@ -7018,7 +7337,10 @@ fn process_bytes(raw: &[u8], config: &Config, held: Option<&MemPermit<'_>>) -> R
         .map(|s| parsed_svg_dims(s, config));
 
     if config.format == ImageFormat::Pdf {
-        if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
+        let space = decode::SvgSpace::default();
+        let page = vector_pdf_page(svg.as_ref(), svg_render, config, &space);
+        let (_permit, _) = space.finish()?;
+        if let Some(page) = page {
             return crate::pdf::page_pdf(page);
         }
     }
@@ -7040,10 +7362,10 @@ fn apply_orient(img: image::DynamicImage, orientation: Option<u32>) -> image::Dy
         Some(2) => img.fliph(),
         Some(3) => img.rotate180(),
         Some(4) => img.flipv(),
-        Some(5) => img.fliph().rotate270(),
-        Some(6) => img.rotate90(),
-        Some(7) => img.fliph().rotate90(),
-        Some(8) => img.rotate270(),
+        Some(5) => quarter_turn::rotate(&img.fliph(), false),
+        Some(6) => quarter_turn::rotate(&img, true),
+        Some(7) => quarter_turn::rotate(&img.fliph(), true),
+        Some(8) => quarter_turn::rotate(&img, false),
         _ => img,
     }
 }
@@ -7062,8 +7384,46 @@ fn banner(config: &Config) {
     banner_with(config, &[]);
 }
 
-fn banner_with(config: &Config, extra: &[(&str, String)]) {
+fn print_banner_frame(cut: bool, pairs: &[(&str, String)]) {
     let m = msg();
+    let title = if cut { m.banner_title_cut } else { m.banner_title };
+    let by_line = format!("{} Version: {}", m.banner_by, env!("CARGO_PKG_VERSION"));
+    const EMAIL: &str = "🖂  seamaestro@proton.me";
+    const URL: &str = "⎇  https://github.com/SeaMaestro/SeaMaestroResize";
+
+    let label_w = pairs
+        .iter()
+        .map(|(l, _)| crate::help::text_width(l))
+        .max()
+        .unwrap_or(0)
+        .max(13)
+        + 1;
+    let mut inner = 58usize;
+    for s in [title, m.banner_tagline, by_line.as_str(), EMAIL, URL] {
+        inner = inner.max(crate::help::text_width(s));
+    }
+    for (_, v) in pairs {
+        inner = inner.max(label_w + crate::help::text_width(v));
+    }
+
+    let top = "═".repeat(inner + 4);
+    eprintln!("  ╔{}╗", top);
+    eprintln!("  ║  {}  ║", pad_right(title, inner));
+    eprintln!("  ║  {}  ║", pad_right(m.banner_tagline, inner));
+    eprintln!("  ║  {}  ║", pad_right(&by_line, inner));
+    eprintln!("  ║  {}  ║", pad_right(EMAIL, inner));
+    eprintln!("  ║  {}  ║", pad_right(URL, inner));
+    if !pairs.is_empty() {
+        eprintln!("  ╠{}╣", "─".repeat(inner + 4));
+    }
+    for (label, value) in pairs {
+        let pad = " ".repeat(label_w.saturating_sub(crate::help::text_width(label)));
+        eprintln!("  ║  {}{}{}  ║", label, pad, pad_right(value, inner - label_w));
+    }
+    eprintln!("  ╚{}╝", top);
+}
+
+fn banner_size_value(config: &Config, m: &lang::Messages) -> String {
     let size_str = match &config.target_size {
         Some(Size::Width(w)) => m.size_wide.replacen("{}", &w.to_string(), 1),
         Some(Size::Height(h)) => m.size_tall.replacen("{}", &h.to_string(), 1),
@@ -7074,7 +7434,7 @@ fn banner_with(config: &Config, extra: &[(&str, String)]) {
         Some(Size::Percent(p)) => m.size_percent.replacen("{:.0}", &format!("{:.0}", p * 100.0), 1),
         None => m.size_original.to_string(),
     };
-    let size_str = match (config.print_w_cm, config.print_h_cm) {
+    match (config.print_w_cm, config.print_h_cm) {
         (Some(w), Some(h)) => m
             .size_cm_both
             .replacen("{}", &crate::util::fmt_num3(w), 1)
@@ -7092,7 +7452,12 @@ fn banner_with(config: &Config, extra: &[(&str, String)]) {
             .replacen("{}", &config.dpi.to_string(), 1)
             .replacen("{}", &size_str, 1),
         (None, None) => size_str,
-    };
+    }
+}
+
+fn banner_with(config: &Config, extra: &[(&str, String)]) {
+    let m = msg();
+    let size_str = banner_size_value(config, m);
     let fmt_str = match config.format {
         ImageFormat::Png if config.motion.apng => "APNG".to_string(),
         ImageFormat::WebP if config.lossless => m.fmt_webp_lossless.to_string(),
@@ -7102,11 +7467,6 @@ fn banner_with(config: &Config, extra: &[(&str, String)]) {
         ImageFormat::Pdf if !config.lossless => "PDF · JPEG Progressive".to_string(),
         f => f.extension().to_uppercase(),
     };
-    let title = if config.cut { m.banner_title_cut } else { m.banner_title };
-    let by_line = format!("{} Version: {}", m.banner_by, env!("CARGO_PKG_VERSION"));
-    const EMAIL: &str = "🖂  seamaestro@proton.me";
-    const URL: &str = "⎇  https://github.com/SeaMaestro/SeaMaestroResize";
-
     let mut pairs: Vec<(&str, String)> = Vec::new();
     pairs.extend_from_slice(extra);
     pairs.push((m.label_size, size_str));
@@ -7184,34 +7544,7 @@ fn banner_with(config: &Config, extra: &[(&str, String)]) {
         pairs.push((m.label_hard, m.on.to_string()));
     }
 
-    let label_w = pairs
-        .iter()
-        .map(|(l, _)| crate::help::text_width(l))
-        .max()
-        .unwrap_or(0)
-        .max(13)
-        + 1;
-    let mut inner = 58usize;
-    for s in [title, m.banner_tagline, by_line.as_str(), EMAIL, URL] {
-        inner = inner.max(crate::help::text_width(s));
-    }
-    for (_, v) in &pairs {
-        inner = inner.max(label_w + crate::help::text_width(v));
-    }
-
-    let top = "═".repeat(inner + 4);
-    eprintln!("  ╔{}╗", top);
-    eprintln!("  ║  {}  ║", pad_right(title, inner));
-    eprintln!("  ║  {}  ║", pad_right(m.banner_tagline, inner));
-    eprintln!("  ║  {}  ║", pad_right(&by_line, inner));
-    eprintln!("  ║  {}  ║", pad_right(EMAIL, inner));
-    eprintln!("  ║  {}  ║", pad_right(URL, inner));
-    eprintln!("  ╠{}╣", "─".repeat(inner + 4));
-    for (label, value) in &pairs {
-        let pad = " ".repeat(label_w.saturating_sub(crate::help::text_width(label)));
-        eprintln!("  ║  {}{}{}  ║", label, pad, pad_right(value, inner - label_w));
-    }
-    eprintln!("  ╚{}╝", top);
+    print_banner_frame(config.cut, &pairs);
     if config.shanty { eprintln!("  {}", next_shanty()); }
     if matches!(config.format, ImageFormat::Avif) && !crate::encode::avx2_available() {
         eprintln!("  {}", msg().warn_avif_no_avx2);
@@ -7258,14 +7591,21 @@ fn captain_log(total: usize) {
 
 fn format_elapsed(d: std::time::Duration) -> String {
     let total = d.as_secs_f64();
-    if total < 60.0 {
-        format!("{:.1}s", total)
+    let cyrillic = matches!(*LANG.read().unwrap(), lang::Lang::Ru | lang::Lang::Uk);
+    if total < 0.1 {
+        let unit = if cyrillic { "мс" } else { "ms" };
+        if d.as_millis() == 0 { format!("<1 {unit}") } else { format!("{} {unit}", d.as_millis()) }
+    } else if total < 60.0 {
+        if cyrillic { format!("{total:.1} с").replace('.', ",") } else { format!("{total:.1}s") }
     } else {
         let secs = d.as_secs();
         let h = secs / 3600;
         let m = (secs % 3600) / 60;
         let s = secs % 60;
-        if h > 0 {
+        if cyrillic {
+            let (hr, min) = if *LANG.read().unwrap() == lang::Lang::Uk { ("год", "хв") } else { ("ч", "мин") };
+            if h > 0 { format!("{h} {hr} {m} {min} {s} с") } else { format!("{m} {min} {s} с") }
+        } else if h > 0 {
             format!("{}h {}m {}s", h, m, s)
         } else {
             format!("{}m {}s", m, s)
@@ -7341,9 +7681,11 @@ fn short_name(name: &str, max: usize) -> String {
 
 // ── random_funny_message ───────────────────────────────────────
 
-fn random_funny_message() -> String {
+fn random_funny_message(smaller: bool) -> &'static str {
     let m = msg();
-    m.funny[fastrand::usize(..m.funny.len())].to_string()
+    let extra = if smaller { m.funny_smaller.as_slice() } else { &[] };
+    let i = fastrand::usize(..m.funny.len() + extra.len());
+    m.funny.get(i).copied().unwrap_or_else(|| extra[i - m.funny.len()])
 }
 
 struct MergeGroup<'a> {
@@ -7689,8 +8031,15 @@ fn merge_output_path(path: &Path, written: usize, total: usize) -> PathBuf {
 
 fn report_partial_pdf(path: &Path, written: usize, total: usize) {
     if written < total {
-        note_partial_output(format!("{} — {} {written}/{total}", path.display(), msg().incomplete_pdf));
+        note_partial_output(path, format!("{} — {} {written}/{total}", path.display(), msg().incomplete_pdf));
     }
+}
+
+#[derive(Default)]
+struct PublishedPdfs {
+    documents: usize,
+    pages: usize,
+    failed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7703,7 +8052,7 @@ fn merge_groups_to_pdfs(
     stat_out: &AtomicU64,
     total: usize,
     error_list: &mut Vec<(String, String)>,
-) -> bool {
+) -> PublishedPdfs {
     let m = msg();
     let mut flat: Vec<FlatMergeItem<'_>> = Vec::new();
     for (g_idx, grp) in planned_groups.iter().enumerate() {
@@ -7719,7 +8068,7 @@ fn merge_groups_to_pdfs(
     }
     let total_flat = flat.len();
     if total_flat == 0 {
-        return false;
+        return PublishedPdfs::default();
     }
 
     let workers = merge_chunk_workers(total_flat, config);
@@ -7732,8 +8081,9 @@ fn merge_groups_to_pdfs(
     let window = &window;
     let flat_ref = &flat;
     let mut active: Option<ActiveMergeSink> = None;
-    let mut had_errors = false;
+    let mut saved = PublishedPdfs::default();
 
+    let print_order = Mutex::new(());
     let run_worker_item = |flat_idx: usize| -> (PdfTaskResult, u64) {
         let item = &flat_ref[flat_idx];
         let entry = item.entry;
@@ -7747,6 +8097,7 @@ fn merge_groups_to_pdfs(
         let res = run_safely(|| process_one_to_pdf(entry, config))
             .map_err(|e| format!("{:#}", e));
 
+        let printing = print_order.lock().unwrap_or_else(|e| e.into_inner());
         let current = progress.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(ref pb) = pb {
             pb.inc(1);
@@ -7756,17 +8107,6 @@ fn merge_groups_to_pdfs(
             Ok((page, note)) => {
                 let out_size = page.size_hint() as u64;
                 let pct = (out_size as f64 / in_size as f64) * 100.0;
-                let remark = if pct < 20.0 {
-                    m.remark_great
-                } else if pct < 50.0 {
-                    m.remark_good
-                } else if pct < 80.0 {
-                    m.remark_ok
-                } else if pct < 100.0 {
-                    m.remark_bail
-                } else {
-                    m.remark_gain
-                };
                 let change_pct =
                     ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
                 let diff_str = if out_size < in_size {
@@ -7788,7 +8128,7 @@ fn merge_groups_to_pdfs(
                         human_size(in_size).to_string(),
                         human_size(out_size).to_string(),
                         diff_str.to_string(),
-                        remark.to_string(),
+                        file_remark(&entry.file, pct, config),
                     ],
                 );
                 match pb {
@@ -7823,6 +8163,7 @@ fn merge_groups_to_pdfs(
             }
         }
 
+        drop(printing);
         let page_bytes = res.as_ref().map_or(0, |(p, _)| p.size_hint() as u64);
         (res, page_bytes)
     };
@@ -7853,7 +8194,7 @@ fn merge_groups_to_pdfs(
                 },
                 Err(e) => {
                     eprintln!("  {:#}", e);
-                    had_errors = true;
+                    saved.failed = true;
                     ActiveMergeSink {
                         out_file,
                         sink: None,
@@ -7876,7 +8217,7 @@ fn merge_groups_to_pdfs(
                                     act.sink.take();
                                     act.guard.take();
                                     eprintln!("  {:#}", e);
-                                    had_errors = true;
+                                    saved.failed = true;
                                     act.failed = true;
                                 }
                             }
@@ -7886,7 +8227,7 @@ fn merge_groups_to_pdfs(
                 drop(page);
             }
             Err(e) => {
-                had_errors = true;
+                saved.failed = true;
                 let name = item.entry.file.file_name().unwrap_or_default().to_string_lossy();
                 let line = format!("  MAYDAY! {} — {}", name, e);
                 if let Some(pb) = pb {
@@ -7914,12 +8255,14 @@ fn merge_groups_to_pdfs(
                                             Ok(published) => {
                                                 guard.disarm();
                                                 report_partial_pdf(&published, act.written, expected);
+                                                saved.documents += 1;
+                                                saved.pages += act.written;
                                                 stat_out.fetch_add(size, Ordering::Relaxed);
                                             }
                                             Err(e) => {
                                                 drop(guard);
                                                 eprintln!("  {:#}", e);
-                                                had_errors = true;
+                                                saved.failed = true;
                                             }
                                         }
                                     }
@@ -7928,7 +8271,7 @@ fn merge_groups_to_pdfs(
                                     drop(sink);
                                     act.guard.take();
                                     eprintln!("  {:#}", e);
-                                    had_errors = true;
+                                    saved.failed = true;
                                 }
                             }
                         }
@@ -7986,7 +8329,7 @@ fn merge_groups_to_pdfs(
         }
     });
 
-    had_errors
+    saved
 }
 
 fn resolve_merge_out_dir(
@@ -7999,7 +8342,10 @@ fn resolve_merge_out_dir(
     let any_removable = is_on_removable_drive(root);
     let is_loose = root_entries.iter().all(|e| e.direct_file);
     let logical_base = if any_removable {
-        exe_dir().join("SeaMaestroMerged")
+        match relocate_dir {
+            Some(dest) => dest.to_owned(),
+            None => desktop::removable_dir()?,
+        }.join("SeaMaestroMerged")
     } else if is_loose {
         root.join("SeaMaestroMerged")
     } else {
@@ -8048,11 +8394,6 @@ fn process_merge_with_dirs(
     }
 
     captain_log(total);
-
-    let pb = make_progress_bar(total, config.cut);
-    if let Some(bar) = pb.as_ref().filter(|_| !config.cut) {
-        bar.set_message(msg().progress_pdf);
-    }
 
     let progress = AtomicUsize::new(0);
     let stat_in = AtomicU64::new(0);
@@ -8115,7 +8456,12 @@ fn process_merge_with_dirs(
         }
     }
 
-    if merge_groups_to_pdfs(
+    let pb = make_progress_bar(total, config.cut);
+    if let Some(bar) = pb.as_ref().filter(|_| !config.cut) {
+        bar.set_message(msg().progress_pdf);
+    }
+
+    let published = merge_groups_to_pdfs(
         &planned_groups,
         config,
         &pb,
@@ -8124,7 +8470,8 @@ fn process_merge_with_dirs(
         &stat_out,
         total,
         &mut error_list,
-    ) {
+    );
+    if published.failed {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
 
@@ -8136,53 +8483,22 @@ fn process_merge_with_dirs(
     let in_total = stat_in.load(Ordering::Relaxed);
     let out_total = stat_out.load(Ordering::Relaxed);
 
-    eprintln!("\n  ═══════════════════════════════════════════════");
-    eprintln!("  {}", m.voyage_complete.replacen("{}", &total.to_string(), 1).replacen("{}", &format_elapsed(start.elapsed()), 1));
-    if !error_list.is_empty() {
-        eprintln!("  {}", m.voyage_errors.replacen("{}", &error_list.len().to_string(), 1));
-    }
-
-    let (diff_str, pct_total, arrow) = if in_total > out_total {
-        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_discharged.replacen("{}", &human_size(in_total - out_total), 1), pct, "-")
-    } else if out_total > in_total {
-        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
-        (m.cargo_took_on.replacen("{}", &human_size(out_total - in_total), 1), pct, "+")
-    } else {
-        (String::new(), 0.0, "=")
-    };
-
-    let arrow = if config.cut {
-        if in_total > out_total { "-" } else { "+" }
-    } else {
-        arrow
-    };
-    if in_total == out_total {
-        eprintln!("  {}", m.cargo_line_nochange
-            .replacen("{}", &human_size(in_total), 1)
-            .replacen("{}", &human_size(out_total), 1));
-    } else {
-        eprintln!("  {}", m.cargo_line
-            .replacen("{}", &human_size(in_total), 1)
-            .replacen("{}", &human_size(out_total), 1)
-            .replacen("{}", &diff_str, 1)
-            .replacen("{}", arrow, 1)
-            .replacen("{:.0}", &format!("{:.0}", pct_total), 1));
-    }
+    let summary = console_text::pdf_result(config.lang, published.documents, published.pages);
+    voyage_summary(Voyage::Saved(summary), start.elapsed(), error_list.len(), Some((in_total, out_total)));
 
     let mut printed_dirs = HashSet::new();
     for unique in base_to_unique.values() {
         if printed_dirs.insert(unique.clone()) {
-            eprintln!("  {}", m.output_label.replacen("{}", &unique.display().to_string(), 1));
+            eprintln!("  {}", m.output_label.replacen("{}", &output_location(unique), 1));
         }
     }
     if printed_dirs.is_empty() {
         if let Some(out) = &global_out_dir {
-            eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
+            eprintln!("  {}", m.output_label.replacen("{}", &output_location(out), 1));
         }
     }
 
-    finish_voyage(config.cut, error_list.is_empty());
+    finish_voyage(config.cut, error_list.is_empty(), out_total < in_total);
     if !error_list.is_empty() {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -8206,16 +8522,13 @@ fn process_one_to_pdf_path_with_cache(
         return Ok((page, None));
     }
 
-    let svg = if looks_like_svg(&raw) {
-        Some(parse_svg_for_render(&raw, Some(path))?)
-    } else {
-        None
-    };
+    let PreparedInput { raw, permit: file_permit, svg, page } =
+        prepare_input(path, raw, file_permit, Some(config), evictor)?;
     let svg_render = svg
         .as_ref()
         .map(|s| parsed_svg_dims(s, config));
 
-    if let Some(page) = vector_pdf_page(svg.as_ref(), svg_render, config) {
+    if let Some(page) = page {
         return Ok((page, None));
     }
 
@@ -8251,12 +8564,7 @@ fn encode_pdf_page_from_cache(
     let encode_need = encode_need_for(w, h, ImageFormat::Pdf);
     let budget = mem_budget();
     if !budget.acquire_with_evict(encode_need, || cache.cache_gen(), || cache.evict_one()) {
-        anyhow::bail!(
-            "{}",
-            msg().err_mem_too_large
-                .replacen("{}", &(encode_need / (1024 * 1024)).to_string(), 1)
-                .replacen("{}", &(crate::decode::budget_total() / (1024 * 1024)).to_string(), 1)
-        );
+        return Err(mem_too_large_err(encode_need, budget.total()));
     }
     let encode_permit = MemPermit {
         budget,
@@ -9694,22 +10002,10 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
 
     captain_log(total);
 
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let pb: Option<ProgressBar> = if stderr_is_tty {
-        let pb = ProgressBar::new(total as u64);
-        pb.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed}] {msg} {wide_bar:.cyan/blue} {pos}/{len} ({percent}%) {eta}",
-            )
-            .unwrap()
-            .progress_chars("█▓▒░ "),
-        );
-        pb.enable_steady_tick(std::time::Duration::from_millis(100));
-        pb.set_message(m.progress_pdf);
-        Some(pb)
-    } else {
-        None
-    };
+    let pb = make_progress_bar(total, false);
+    if let Some(bar) = &pb {
+        bar.set_message(m.progress_pdf);
+    }
 
     let staging_anchor = global_out_dir
         .clone()
@@ -9748,17 +10044,6 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
                     let in_size = p.in_bytes.max(1);
                     let out_size = p.out_bytes;
                     let pct = (out_size as f64 / in_size as f64) * 100.0;
-                    let remark = if pct < 20.0 {
-                        m.remark_great
-                    } else if pct < 50.0 {
-                        m.remark_good
-                    } else if pct < 80.0 {
-                        m.remark_ok
-                    } else if pct < 100.0 {
-                        m.remark_bail
-                    } else {
-                        m.remark_gain
-                    };
                     let change_pct =
                         ((in_size as f64 - out_size as f64) / in_size as f64 * 100.0).abs();
                     let diff_str = if out_size < in_size {
@@ -9780,7 +10065,7 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
                             human_size(p.in_bytes),
                             human_size(out_size),
                             diff_str,
-                            remark.to_string(),
+                            file_remark(input, pct, config),
                         ],
                     );
                     eprintln!("{}", line);
@@ -9814,60 +10099,9 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
     let in_total = outcome.in_total;
     let out_total = outcome.out_total;
 
-    eprintln!("\n  ═══════════════════════════════════════════════");
-    eprintln!(
-        "  {}",
-        m.voyage_complete
-            .replacen("{}", &total.to_string(), 1)
-            .replacen("{}", &format_elapsed(start.elapsed()), 1)
-    );
     let total_errors = outcome.error_list.len().saturating_add(outcome.reencode_errors);
-    if total_errors > 0 {
-        eprintln!(
-            "  {}",
-            m.voyage_errors
-                .replacen("{}", &total_errors.to_string(), 1)
-        );
-    }
-
-    let (diff_str, pct_total, arrow) = if in_total > out_total {
-        let pct = (in_total as f64 - out_total as f64) / in_total as f64 * 100.0;
-        (
-            m.cargo_discharged
-                .replacen("{}", &human_size(in_total - out_total), 1),
-            pct,
-            "-",
-        )
-    } else if out_total > in_total {
-        let pct = (out_total as f64 - in_total as f64) / in_total as f64 * 100.0;
-        (
-            m.cargo_took_on
-                .replacen("{}", &human_size(out_total - in_total), 1),
-            pct,
-            "+",
-        )
-    } else {
-        (String::new(), 0.0, "=")
-    };
-
-    if in_total == out_total {
-        eprintln!(
-            "  {}",
-            m.cargo_line_nochange
-                .replacen("{}", &human_size(in_total), 1)
-                .replacen("{}", &human_size(out_total), 1)
-        );
-    } else {
-        eprintln!(
-            "  {}",
-            m.cargo_line
-                .replacen("{}", &human_size(in_total), 1)
-                .replacen("{}", &human_size(out_total), 1)
-                .replacen("{}", &diff_str, 1)
-                .replacen("{}", arrow, 1)
-                .replacen("{:.0}", &format!("{:.0}", pct_total), 1)
-        );
-    }
+    let summary = console_text::pdf_result(config.lang, outcome.ok_pdfs, outcome.ok_pages);
+    voyage_summary(Voyage::Saved(summary), start.elapsed(), total_errors, Some((in_total, out_total)));
 
     if outcome.ok_pdfs > 0 {
         show_mixed_quality(outcome.groups.iter().filter(|g| g.staged_pdf_path.is_some()).flat_map(page_qualities));
@@ -9900,18 +10134,18 @@ fn process_merge_with_max(entries: &[InputEntry], config: &Config, max_bytes: u6
         if printed_dirs.insert(unique.clone()) {
             eprintln!(
                 "  {}",
-                m.output_label.replacen("{}", &unique.display().to_string(), 1)
+                m.output_label.replacen("{}", &output_location(unique), 1)
             );
         }
     }
     if printed_dirs.is_empty() {
         if let Some(out) = &global_out_dir {
-            eprintln!("  {}", m.output_label.replacen("{}", &out.display().to_string(), 1));
+            eprintln!("  {}", m.output_label.replacen("{}", &output_location(out), 1));
         }
     }
 
     let failed = !outcome.error_list.is_empty() || outcome.reencode_errors > 0 || !outcome.limit_met;
-    finish_voyage(config.cut, !failed);
+    finish_voyage(config.cut, !failed, out_total < in_total);
     if failed {
         HAD_ERRORS.store(true, Ordering::Relaxed);
     }
@@ -11786,6 +12020,152 @@ mod max_tests {
     }
 
     #[test]
+    fn dev9_rgb8_reserves_sharpen_at_admission_and_after_scan() {
+        let mut cfg = config_default();
+        cfg.sharpen = true;
+        cfg.format = ImageFormat::Jpeg;
+        let dims = (4000, 3000);
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+        let bytes = 4000 * 3000u64;
+        let initial = |c: &Config| compute_need_inner(&jpeg, 4000, 3000, 4000, 3000, dims, false, c);
+        assert_eq!(initial(&cfg), bytes * 7);
+        cfg.scan = true;
+        cfg.crop = true;
+        assert_eq!(initial(&cfg), bytes * 11);
+        assert_eq!(post_decode_stage_need(dims, dims, 3, false, &cfg), bytes * 7);
+        cfg.grayscale = true;
+        assert_eq!(sharpen_peak(4000, 3000, 3, false, &cfg), bytes * 5);
+    }
+
+    #[test]
+    fn dev9_crop_accounts_for_source_conversion_and_warp() {
+        let mut cfg = config_default();
+        cfg.crop = true;
+        for (bpp, alpha, expected) in [(1, false, 7), (3, false, 6), (4, true, 8), (6, false, 12), (8, true, 16)] {
+            let reserve = crop_reserve((800, 600), bpp, alpha, &cfg, u64::MAX);
+            assert_eq!(reserve, 480000 * expected);
+        }
+        assert_eq!(crop_reserve((u32::MAX, u32::MAX), 8, true, &cfg, 4096), 4096);
+        cfg.crop = false;
+        assert_eq!(crop_reserve((800, 600), 3, false, &cfg, u64::MAX), 0);
+    }
+
+    #[test]
+    fn dev9_memory_pressure_does_not_call_the_total_budget_free() {
+        assert_eq!(mem_too_large_err(32 << 20, 128 << 20).to_string(), msg().err_memory_pressure);
+        let too_big = mem_too_large_err(512 << 20, 128 << 20).to_string();
+        assert!(too_big.contains("512") && too_big.contains("128"));
+    }
+
+    #[test]
+    fn dev8_scan_reserves_the_full_source_before_resize_and_caps_only_the_filter() {
+        let mut cfg = config_default();
+        cfg.scan = true;
+        cfg.grayscale = true;
+        cfg.target_size = Some(Size::LongEdge(1500));
+        let dims = (6240, 4160);
+        let pixels = 6240 * 4160u64;
+        assert_eq!(scan_reserve(dims, false, false, &cfg, u64::MAX), pixels * 11);
+        assert_eq!(scan_reserve(dims, false, false, &cfg, 1000), 1000);
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+        let need = |c| compute_need_inner(&jpeg, 6240, 4160, 6240, 4160, dims, false, c);
+        assert!(need(&cfg) >= (pixels * 11).min(mem_budget().total() - jpeg.len() as u64));
+        cfg.format = ImageFormat::Png;
+        assert_eq!(scan_reserve(dims, true, true, &cfg, u64::MAX), pixels * 24);
+        assert_eq!(scan_reserve((u32::MAX, u32::MAX), true, true, &cfg, 500), 500);
+        cfg.scan = false;
+        assert_eq!(scan_reserve(dims, false, true, &cfg, u64::MAX), 0);
+    }
+
+    #[test]
+    fn dev8_source_cache_matches_disk_after_grayscale_flatten_and_alpha_resize() {
+        use image::ColorType::*;
+        let dir = TempTestDir::new("cached_effects");
+        let input = dir.path().join("sample.png");
+        image::RgbaImage::from_fn(257, 155, |x, y| {
+            image::Rgba([x as u8, (y * 3) as u8, (x + y) as u8, (x ^ y) as u8])
+        }).save(&input).unwrap();
+        for (bw, bg, format, expected) in [
+            (true, None, ImageFormat::Jpeg, L8),
+            (false, Some("red"), ImageFormat::Jpeg, Rgb8),
+            (false, None, ImageFormat::Png, Rgba8),
+        ] {
+            let path = |name| dir.path().join(format!("{expected:?}-{name}"));
+            let mut cfg = config_default();
+            cfg.quality_explicit = true;
+            cfg.grayscale = bw;
+            cfg.bg_color = bg.map(String::from);
+            cfg.format = format;
+            cfg.target_size = Some(Size::LongEdge(211));
+            let cache = Stage4Cache { point: CachePoint::BeforeResize, ..Stage4Cache::new(mem_budget()) };
+            let first = process_image_staged_with_cache(
+                &input, &path("dest"), &path("first"), &cfg, None, Some((&cache, 0)), Some(&cache),
+            ).unwrap();
+            {
+                let cached = cache.get_borrow(&0).unwrap();
+                let image = &cached.decoded().img;
+                assert_eq!(image.color(), expected);
+                if bg.is_some() {
+                    assert_eq!(image.as_rgb8().unwrap().get_pixel(0, 0).0, [255, 0, 0]);
+                }
+            }
+            cfg.target_size = Some(Size::LongEdge(137));
+            encode_staged_from_cache(&first, &path("hit"), &cfg, &cache, 0, Some(137)).unwrap().unwrap();
+            process_image_staged(&input, &path("dest"), &path("disk"), &cfg, Some(137)).unwrap();
+            assert_eq!(fs::read(path("hit")).unwrap(), fs::read(path("disk")).unwrap());
+        }
+    }
+
+    #[test]
+    fn dev7_source_quota_accounts_for_capacity_and_releases_on_eviction() {
+        use image::{ColorType::*, DynamicImage};
+        for color in [L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, Rgb32F, Rgba32F] {
+            let img = DynamicImage::new(37, 19, color);
+            assert_eq!(raster_storage(&img), 37 * 19 * u64::from(color.bytes_per_pixel()));
+        }
+        let budget = MemBudget::new_for_test(16_000);
+        let cache = Stage4Cache { point: CachePoint::BeforeResize, ..Stage4Cache::new(&budget) };
+        let mut buf = Vec::<u16>::with_capacity(3000);
+        buf.resize(30, 0);
+        let oversized = DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(5, 2, buf).unwrap());
+        assert!(!cache.try_insert_parts(0, oversized, None, None, None));
+        assert_eq!(budget.used(), 0);
+        assert!(cache.try_insert_parts(1, DynamicImage::new(10, 25, Rgba16), None, None, None));
+        assert_eq!(budget.used(), 2000);
+        assert!(cache.evict_one());
+        assert_eq!(budget.used(), 0);
+        assert!(cache.dims(&1).is_none());
+    }
+
+    #[test]
+    fn dev7_fixed_quality_restarts_each_cap_from_the_unscaled_source() {
+        let dir = TempTestDir::new("source_cache");
+        let path = |name| dir.path().join(name);
+        let input = path("noise.png");
+        make_noisy_png(&input, 913, 691, 711);
+        let mut cfg = config_default();
+        cfg.quality_explicit = true;
+        cfg.target_size = Some(Size::LongEdge(731));
+        assert!(!stage4_cache_enabled(&cfg));
+        let cache = Stage4Cache { point: CachePoint::BeforeResize, ..Stage4Cache::new(mem_budget()) };
+        let first = process_image_staged_with_cache(
+            &input, &path("dest.jpg"), &path("pass0.jpg"), &cfg, None, Some((&cache, 0)), Some(&cache),
+        ).unwrap();
+        assert_eq!(cache.dims(&0), Some((913, 691)));
+        for cap in [526, 601] {
+            cfg.target_size = Some(Size::LongEdge(cap));
+            let out = dir.path().join(format!("hit-{cap}.jpg"));
+            let disk = dir.path().join(format!("reference-{cap}.jpg"));
+            let hit = encode_staged_from_cache(&first, &out, &cfg, &cache, 0, Some(cap)).unwrap().unwrap();
+            let direct = process_image_staged(&input, &path("dest.jpg"), &disk, &cfg, Some(cap)).unwrap();
+            assert_eq!((hit.out_w, hit.out_h), (direct.out_w, direct.out_h));
+            assert_eq!(fs::read(out).unwrap(), fs::read(disk).unwrap());
+        }
+        assert!(cache.evict_one());
+        assert!(encode_staged_from_cache(&first, &path("missing.jpg"), &cfg, &cache, 0, Some(601)).unwrap().is_none());
+    }
+
+    #[test]
     fn stage4_cache_enforces_quota_shrinks_permit_and_releases_budget_on_drop() {
         let budget = MemBudget::new_for_test(400_000);
         // Default quota is budget.total() / 4 = 100_000 bytes.
@@ -12056,6 +12436,19 @@ mod max_tests {
     }
 
     #[test]
+    fn dev17_result_labels_and_nautical_signoff() {
+        use lang::Lang::*;
+        for language in [En, Ru, Uk, De, Es, Fr, El, Fil] {
+            let result = console_text::pdf_result(language, 3, 12);
+            let heading = console_text::voyage_result(language, &result, "4s");
+            assert!(heading.starts_with("🏁 ") && heading.contains("3 PDF") && heading.contains("12") && heading.ends_with("4s"));
+            let messages = lang::messages(language);
+            assert_eq!(messages.funny.len() + messages.funny_smaller.len(), 12);
+            assert!(messages.funny.iter().all(|s| !s.contains('📉')));
+        }
+    }
+
+    #[test]
     fn cross_group_merge_and_max_merge_handle_many_small_folders_and_corrupt_files() {
         let dir = TempTestDir::new("cross_group_merge");
         let root = dir.path().join("Tree");
@@ -12134,7 +12527,7 @@ mod max_tests {
         let stat_in = AtomicU64::new(0);
         let stat_out = AtomicU64::new(0);
         let mut error_list = Vec::new();
-        let had_err = merge_groups_to_pdfs(
+        let saved = merge_groups_to_pdfs(
             &planned_groups,
             &normal_cfg,
             &None,
@@ -12144,7 +12537,8 @@ mod max_tests {
             entries.len(),
             &mut error_list,
         );
-        assert!(had_err, "corrupt files must report errors");
+        assert_eq!(saved.documents, 9);
+        assert!(saved.failed, "corrupt files must report errors");
         assert_eq!(error_list.len(), 3, "expected exactly 3 corrupt-file errors");
         assert_eq!(progress.load(Ordering::Relaxed), entries.len());
         assert!(stat_out.load(Ordering::Relaxed) > 0);
@@ -14581,6 +14975,34 @@ mod sprint_b_tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn dev11_single_clip_and_photo_use_the_same_volume_rule() {
+        let tmp = TestDir::new("clip_route");
+        let downloads = desktop::removable_dir().unwrap();
+        assert!(downloads.is_absolute() && downloads.ends_with("SeaMaestro"));
+        let mut cfg = config_default();
+        cfg.format = ImageFormat::WebP;
+        for name in ["still.png", "movie.gif", "animated.png", "clip.webp", "screen.mp4"] {
+            let source = [InputEntry {
+                file: tmp.path().join(name), root: tmp.path().to_owned(), direct_file: true,
+            }];
+            for removable in [false, true] {
+                let (jobs, base) = plan_pool_tasks_inner(
+                    &source, &cfg, &mut HashSet::new(), &mut HashSet::new(),
+                    |_| removable, desktop::removable_dir,
+                ).unwrap();
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].1.parent(), Some(base.as_path()));
+                if removable {
+                    assert_eq!(base.parent(), Some(downloads.as_path()));
+                } else {
+                    assert_eq!(base, tmp.path());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn f04_removable_drive_relocation_preserves_layout_under_output_dir() {
         let dir = TestDir::new("f04_removable_synthetic");
         let dest = dir.path().join("dest");
@@ -14600,7 +15022,7 @@ mod sprint_b_tests {
         let mut up1 = HashSet::new();
         let mut ud1 = HashSet::new();
         let (t1, b1) =
-            plan_pool_tasks_inner(&single, &cfg, &mut up1, &mut ud1, |_| true, exe_dir).unwrap();
+            plan_pool_tasks_inner(&single, &cfg, &mut up1, &mut ud1, |_| true, desktop::removable_dir).unwrap();
         assert_eq!(t1[0].1, dest.join("SeaMaestroResized").join("photo.png"));
         assert_eq!(b1, dest.join("SeaMaestroResized"));
 
@@ -14613,7 +15035,7 @@ mod sprint_b_tests {
         let mut up1b = HashSet::new();
         let mut ud1b = HashSet::new();
         let (t1b, _) =
-            plan_pool_tasks_inner(&single, &cfg_file, &mut up1b, &mut ud1b, |_| true, exe_dir)
+            plan_pool_tasks_inner(&single, &cfg_file, &mut up1b, &mut ud1b, |_| true, desktop::removable_dir)
                 .unwrap();
         assert_eq!(t1b[0].1, explicit);
 
@@ -14626,7 +15048,7 @@ mod sprint_b_tests {
         let mut up2 = HashSet::new();
         let mut ud2 = HashSet::new();
         let (t2, b2) =
-            plan_pool_tasks_inner(&flat_folder, &cfg, &mut up2, &mut ud2, |_| true, exe_dir)
+            plan_pool_tasks_inner(&flat_folder, &cfg, &mut up2, &mut ud2, |_| true, desktop::removable_dir)
                 .unwrap();
         assert_eq!(
             t2[0].1,
@@ -14650,7 +15072,7 @@ mod sprint_b_tests {
         let mut up3 = HashSet::new();
         let mut ud3 = HashSet::new();
         let (t3, b3) =
-            plan_pool_tasks_inner(&loose, &cfg, &mut up3, &mut ud3, |_| true, exe_dir).unwrap();
+            plan_pool_tasks_inner(&loose, &cfg, &mut up3, &mut ud3, |_| true, desktop::removable_dir).unwrap();
         assert_eq!(b3, dest.join("SeaMaestroResized"));
         let out3: HashSet<PathBuf> = t3.into_iter().map(|(_, p)| p).collect();
         assert!(out3.contains(&dest.join("SeaMaestroResized").join("a.png")));
@@ -14671,7 +15093,7 @@ mod sprint_b_tests {
         let mut up4 = HashSet::new();
         let mut ud4 = HashSet::new();
         let (t4, _) =
-            plan_pool_tasks_inner(&nested_rem, &cfg_obs, &mut up4, &mut ud4, |_| true, exe_dir)
+            plan_pool_tasks_inner(&nested_rem, &cfg_obs, &mut up4, &mut ud4, |_| true, desktop::removable_dir)
                 .unwrap();
         let rel4: Vec<String> = t4[0]
             .1
@@ -14727,7 +15149,7 @@ mod sprint_b_tests {
             },
         ];
 
-        // 1. Without --output (default removable routing relative to exe_dir):
+        // 1. Without --output (default removable routing under the injected anchor):
         //    distinct loose roots share one SeaMaestroResized directory and output_base.
         let mut cfg_default = config_default();
         cfg_default.format = ImageFormat::Png;
@@ -14739,7 +15161,7 @@ mod sprint_b_tests {
             &mut up,
             &mut ud,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         let expected_def = fake_exe.join("SeaMaestroResized");
@@ -14759,7 +15181,7 @@ mod sprint_b_tests {
             &mut up_c,
             &mut ud_c,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         assert_eq!(b_col, expected_def);
@@ -14784,7 +15206,7 @@ mod sprint_b_tests {
             &mut up2,
             &mut ud2,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         let expected_out = dest_out.join("SeaMaestroResized");
@@ -14803,7 +15225,7 @@ mod sprint_b_tests {
             &mut up2c,
             &mut ud2c,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         assert_eq!(b_out_col, expected_out);
@@ -14824,7 +15246,7 @@ mod sprint_b_tests {
             &mut up3,
             &mut ud3,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         assert!(b_occ
@@ -14880,7 +15302,7 @@ mod sprint_b_tests {
             &mut up4,
             &mut ud4,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         let expected_mix = dest_mix.join("SeaMaestroResized");
@@ -14909,7 +15331,7 @@ mod sprint_b_tests {
             &mut up4b,
             &mut ud4b,
             |_| true,
-            || fake_exe_occ.clone(),
+            || Ok(fake_exe_occ.clone()),
         )
         .unwrap();
         let exe_occ_parent = fake_exe_occ.join("SeaMaestroResized");
@@ -14939,7 +15361,7 @@ mod sprint_b_tests {
             &mut up4b_c,
             &mut ud4b_c,
             |_| true,
-            || fake_exe_occ.clone(),
+            || Ok(fake_exe_occ.clone()),
         )
         .unwrap();
         let out_map_def_c: HashMap<PathBuf, PathBuf> = t_mix_occ_def_c.into_iter().collect();
@@ -14969,7 +15391,7 @@ mod sprint_b_tests {
             &mut up4c,
             &mut ud4c,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         let out_occ_parent = dest_mix_occ.join("SeaMaestroResized");
@@ -14998,7 +15420,7 @@ mod sprint_b_tests {
             &mut up4c_c,
             &mut ud4c_c,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         let out_map_out_c: HashMap<PathBuf, PathBuf> = t_mix_occ_out_c.into_iter().collect();
@@ -15027,7 +15449,7 @@ mod sprint_b_tests {
             &mut up4d,
             &mut ud4d,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         assert!(b_mix_file
@@ -15068,7 +15490,7 @@ mod sprint_b_tests {
             &mut up_p,
             &mut ud_p,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         let (tp2, bp2) = plan_pool_tasks_inner(
@@ -15077,7 +15499,7 @@ mod sprint_b_tests {
             &mut up_p,
             &mut ud_p,
             |_| true,
-            || fake_exe.clone(),
+            || Ok(fake_exe.clone()),
         )
         .unwrap();
         assert_eq!(bp1, dest_pools.join("SeaMaestroResized"));
@@ -15091,6 +15513,27 @@ mod sprint_b_tests {
         let out_p2: HashSet<PathBuf> = tp2.into_iter().map(|(_, p)| p).collect();
         assert_eq!(out_p1, HashSet::from([bp1.join("a.png"), bp1.join("b.png")]));
         assert_eq!(out_p2, HashSet::from([bp2.join("c.png"), bp2.join("d.png")]));
+    }
+
+    #[test]
+    fn dev14_short_probe_preserves_small_non_animation_formats() {
+        let dir = TestDir::new("short_probe");
+        for (name, bytes, rejected) in [
+            ("header.gif", &b"GIF87a"[..], true),
+            ("header.png", b"\x89PNG\r\n\x1a\n", true),
+            ("header.webp", b"RIFF\x08\0\0\0", true),
+            ("empty.jpg", b"", true),
+            ("small.pbm", b"P1\n1 1\n0\n", false),
+            ("small.svg", b"<svg/>", false),
+        ] {
+            let file = dir.path().join(name);
+            fs::write(&file, bytes).unwrap();
+            let result = animation::clip_summary(&file);
+            assert_eq!(result.is_err(), rejected, "{name}");
+            if !rejected {
+                assert!(result.unwrap().is_none());
+            }
+        }
     }
 
     #[test]
@@ -15137,7 +15580,7 @@ mod sprint_b_tests {
             });
         let mut entries = Vec::new();
         let mut errors = 0;
-        collect_jwalk_entries(
+        let root_error = collect_jwalk_entries(
             &root,
             &root,
             &root.to_string_lossy(),
@@ -15146,6 +15589,7 @@ mod sprint_b_tests {
             &mut entries,
             &mut errors,
         );
+        assert!(root_error.is_none());
         assert!(
             errors == 1,
             "jwalk Ok(entry) with read_children_error must set had_errors"
@@ -15157,7 +15601,7 @@ mod sprint_b_tests {
         let missing_root = dir.path().join("missing_walk_root");
         let mut err_entries = Vec::new();
         let mut had_walk_err = 0;
-        collect_jwalk_entries(
+        let root_error = collect_jwalk_entries(
             &missing_root,
             &missing_root,
             &missing_root.to_string_lossy(),
@@ -15166,6 +15610,7 @@ mod sprint_b_tests {
             &mut err_entries,
             &mut had_walk_err,
         );
+        assert!(root_error.is_some());
         assert!(had_walk_err == 1, "jwalk Err item must set had_errors");
         assert!(err_entries.is_empty());
     }
@@ -15418,7 +15863,7 @@ mod audit2_regressions {
             let stat_out = AtomicU64::new(0);
             let mut error_list = Vec::new();
 
-            let had_err = merge_groups_to_pdfs(
+            let saved = merge_groups_to_pdfs(
                 &planned,
                 &cfg,
                 &None,
@@ -15428,7 +15873,8 @@ mod audit2_regressions {
                 entries.len(),
                 &mut error_list,
             );
-            assert!(had_err, "malformed inputs in merge ({tag}) must report errors");
+            assert_eq!((saved.documents, saved.pages), (1, 2));
+            assert!(saved.failed, "malformed inputs in merge ({tag}) must report errors");
             assert_eq!(progress.load(Ordering::Relaxed), 5);
             assert_eq!(
                 error_list.len(),
@@ -15605,7 +16051,7 @@ mod audit2_regressions {
             let stat_out = AtomicU64::new(0);
             let mut error_list = Vec::new();
 
-            let had_err = merge_groups_to_pdfs(
+            let saved = merge_groups_to_pdfs(
                 &planned,
                 &cfg,
                 &None,
@@ -15615,7 +16061,8 @@ mod audit2_regressions {
                 entries.len(),
                 &mut error_list,
             );
-            assert!(had_err, "invalid sampling/MCU inputs ({tag}) must report errors");
+            assert_eq!((saved.documents, saved.pages), (1, 2));
+            assert!(saved.failed, "invalid sampling/MCU inputs ({tag}) must report errors");
             assert_eq!(progress.load(Ordering::Relaxed), 5);
             assert_eq!(
                 error_list.len(),

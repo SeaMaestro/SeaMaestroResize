@@ -1,7 +1,48 @@
-use std::process::Command;
+mod common;
 
-fn exe() -> &'static str {
-    env!("CARGO_BIN_EXE_SeaMaestro")
+use common::exe;
+
+#[test]
+fn scan_reports_partial_output_when_one_filter_exceeds_the_budget() {
+    use std::fs;
+    // 12 Mi pixels of RGB16 need 72 MiB for the page and 192 MiB for
+    // noise reduction. Decode, resize and encode fit the 256 MiB budget.
+    let dir = std::env::temp_dir().join(format!("sm_scan_{:016x}", fastrand::u64(..)));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("paper.png");
+    let output = dir.join("scan.png");
+    // Keep a real colour gradient on the sheet. A uniform sheet turns
+    // completely white and the lossless PNG optimizer can reduce its depth.
+    image::ImageBuffer::from_fn(4096, 3072, |x, y| {
+        let pixel = if (1024..3072).contains(&x) && (768..2304).contains(&y) {
+            [5100u16, (12000 + x * 10) as u16, 56000]
+        } else {
+            [43000, 45000, 50000]
+        };
+        image::Rgb(pixel)
+    }).save(&source).unwrap();
+    let mut cmd = common::command(exe());
+    #[cfg(feature = "bg")]
+    cmd.arg("--nocut");
+    let run = cmd.current_dir(&dir)
+        .env("SEAMAESTRO_RAM_MB", "400")
+        .args(["paper.png", "--scan", "--size", "25%", "--format", "png",
+               "--nopause", "--lang", "en", "--output", "scan.png"])
+        .output().unwrap();
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{log}");
+    assert!(log.contains("Incomplete operations"), "{log}");
+    assert_eq!(log.matches("paper.png — Scan skipped colour noise reduction").count(), 2, "{log}");
+    let image = image::open(&output).unwrap();
+    assert_eq!((image.width(), image.height()), (1024, 768));
+    assert_eq!(image.color(), image::ColorType::Rgb16);
+    let rgb = image.as_rgb16().unwrap();
+    assert!(rgb.get_pixel(64, 64).0.iter().all(|&v| v > 64000));
+    assert!((360..660).any(|x| rgb.get_pixel(x, 380)[1] % 257 != 0));
+    assert!(rgb.get_pixel(660, 380)[1] > rgb.get_pixel(360, 380)[1]);
+    fs::remove_file(output).unwrap();
+    fs::remove_file(source).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 #[test]
@@ -17,7 +58,7 @@ fn transparent_background_allows_parallel_opaque_rgba16_sharpen() {
         fs::copy(&src, input.join(name)).unwrap();
     }
     let out = dir.join("out");
-    let run = Command::new(exe()).current_dir(&dir)
+    let run = common::command(exe()).current_dir(&dir)
         .env("SEAMAESTRO_RAM_MB", "710")
         .args(["input", "--format", "png", "--sharpen", "--bg", "transparent",
                "--nopause", "--lang", "en", "--output", "out"]).output().unwrap();
@@ -36,7 +77,7 @@ fn transparent_background_allows_parallel_opaque_rgba16_sharpen() {
     let mut alpha = image::ImageBuffer::from_pixel(32, 32, pixel);
     alpha.get_pixel_mut(0, 0)[3] = 65534;
     alpha.save(&src).unwrap();
-    let run = Command::new(exe()).current_dir(&dir).arg(&src)
+    let run = common::command(exe()).current_dir(&dir).arg(&src)
         .args(["--format", "PNG", "--sharpen", "--bg", "none", "--nopause",
                "--lang", "en", "--output", "alpha.png"]).output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
@@ -59,7 +100,7 @@ fn cut_cpu_fails_promptly_if_no_runtime_can_load() {
     fs::write(&input, include_bytes!("fixtures/8x8.png")).unwrap();
     fs::write(&output, b"original").unwrap();
     // Both routes must fail. A regular file cannot hold the embedded runtime.
-    let mut child = Command::new(exe())
+    let mut child = common::command(exe())
         .env("ONNXRUNTIME_DLL", &input)
         .env("SEAMAESTRO_RUNTIME_DIR", &input)
         .arg(&input)
@@ -96,7 +137,7 @@ fn smoke_png_to_jpeg() {
     std::fs::write(&input, include_bytes!("fixtures/8x8.png")).unwrap();
     let _ = std::fs::remove_file(&out);
 
-    let status = Command::new(exe())
+    let status = common::command(exe())
         .arg(&input)
         .arg("--output")
         .arg(&out)
@@ -136,7 +177,7 @@ fn jxl_encode_need_growth_after_trim_is_enforced_under_tight_ram_budget() {
     }
     img.save_with_format(&input, image::ImageFormat::Png).unwrap();
 
-    let out = Command::new(exe())
+    let out = common::command(exe())
         .env("SEAMAESTRO_RAM_MB", "1200")
         .arg(&input)
         .arg("--trim=0")
@@ -162,4 +203,46 @@ fn jxl_encode_need_growth_after_trim_is_enforced_under_tight_ram_budget() {
         !output_exists,
         "refused JXL output file must not be published"
     );
+}
+
+#[test]
+fn dev10_no_implicit_short_options() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("sm_cli_{:016x}", fastrand::u64(..)));
+    fs::create_dir(&dir).unwrap();
+    let src = dir.join("-photo.png");
+    image::RgbImage::new(30, 20).save(&src).unwrap();
+    let original = fs::read(&src).unwrap();
+    fs::copy(&src, dir.join("second.png")).unwrap();
+    for (key, value, hint) in [("-o", "second.png", "--output"), ("-q", "60", "--quality"),
+        ("-f", "png", "--format"), ("-s", "100", "--size"), ("-x", "other", "-x")] {
+        let out = common::command(exe()).current_dir(&dir).args(["second.png",key,value]).output().unwrap();
+        assert!(!out.status.success(), "{key}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(hint));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+    for sep in [false,true] {
+        let mut cmd = common::command(exe());
+        if sep {cmd.arg("--");}
+        let out=cmd.current_dir(&dir).arg("-photo.png").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(fs::read_dir(&dir).unwrap().any(|f| f.unwrap().path().extension().is_some_and(|e|e=="jpg")));
+    }
+    assert_eq!(fs::read(&src).unwrap(), original);
+    assert_eq!(fs::read(dir.join("second.png")).unwrap(), original);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dev10_redirected_photo_without_flags_is_a_real_jpeg() {
+    use std::{io::Write, process::Stdio};
+    let mut child = common::command(exe()).stdin(Stdio::piped()).stdout(Stdio::piped())
+        .stderr(Stdio::piped()).spawn().unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(30, 20).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    child.stdin.take().unwrap().write_all(bytes.get_ref()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(image::guess_format(&out.stdout).unwrap(),image::ImageFormat::Jpeg);
+    assert_eq!(image::load_from_memory(&out.stdout).unwrap().width(),30);
 }

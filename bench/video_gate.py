@@ -30,7 +30,8 @@ class Conversion(unittest.TestCase):
         self.gif = self.clip.with_suffix(".gif")
 
     def run_app(self, *args, success=True, app=None):
-        result = subprocess.run([app or self.exe, *args], cwd=self.root, timeout=60,
+        env = dict(os.environ, LOCALAPPDATA=str(self.root / "profile"))
+        result = subprocess.run([app or self.exe, *args], cwd=self.root, timeout=60, env=env,
                                 stdin=subprocess.DEVNULL, capture_output=True)
         log = result.stderr.decode("utf8", "replace").replace(str(self.root), "<test>")
         self.assertEqual(result.returncode, 0 if success else 1, log)
@@ -363,6 +364,24 @@ class Conversion(unittest.TestCase):
             self.assertIn("--video · link", self.run_app("--video", path, success=False))
         self.assertFalse(list(real.glob("*.gif")))
 
+    def test_whole_by_default_and_start_to_end(self):
+        movie = FIX / "clock.mp4"
+        renamed = self.root / "SeaMaestro_video.exe"
+        shutil.copyfile(self.exe, renamed)
+        self.run_app(movie, "--output", self.gif, app=renamed)
+        self.frames(self.gif, (160, 90), 35500)
+        for fmt in ("gif", "webp", "apng"):
+            default = self.root / ("start." + fmt)
+            explicit = self.root / ("all." + fmt)
+            args = ("--video", movie, "--format", fmt, "--start", "1.5")
+            self.run_app(*args, "--output", default)
+            self.run_app(*args, "--duration", "all", "--output", explicit)
+            self.assertEqual(digest(default), digest(explicit))
+            if fmt == "gif":
+                self.frames(default, (160, 90), 34000)
+            else:
+                self.animation(default, 34000, size=(160, 90))
+
     def test_folder_and_explicit_batch(self):
         src = self.root / "input"
         (src / "nested").mkdir(parents=True)
@@ -370,11 +389,16 @@ class Conversion(unittest.TestCase):
         Image.new("RGB", (12, 8), "lime").save(src / "still.png")
         long = src / "long.mp4"
         shutil.copyfile(FIX / "clock.mp4", long)
-        msg = self.run_app("--video", "--nopause", src, success=False)
-        self.assertIn("--duration", msg)
+        msg = self.run_app("--video", "--nopause", src)
+        self.assertNotIn("--duration all", msg)
         short = self.root / "SeaMaestroResized" / "input_Resized" / "nested_Resized" / "short.gif"
-        self.assertEqual(list(self.root.rglob("*.gif")), [short])
+        complete = short.parent.parent / "long.gif"
+        self.assertCountEqual(self.root.rglob("*.gif"), [short, complete])
         self.frames(short, (320, 180), 1000)
+        self.frames(complete, (160, 90), 35500)
+        control = self.root / "explicit.gif"
+        self.run_app("--video", long, "--duration", "all", "--output", control)
+        self.assertEqual(digest(complete), digest(control))
         out = self.root / "batch"
         self.run_app("--video", self.clip, long, "--duration", "2", "--output", out)
         self.assertEqual(sorted(f.name for f in out.rglob("*.gif")), ["long.gif", self.gif.name])

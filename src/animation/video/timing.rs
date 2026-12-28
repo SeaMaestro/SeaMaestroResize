@@ -4,7 +4,6 @@
 use super::*;
 
 pub(super) const SEC: i64 = 10_000_000;
-pub(super) const AUTO: i64 = 30 * SEC;
 
 pub(super) fn parse_time(raw: &str) -> Option<i64> {
     let field = |s: &str| {
@@ -31,7 +30,7 @@ pub(super) fn parse_time(raw: &str) -> Option<i64> {
     secs.checked_mul(SEC)?.checked_add(frac)
 }
 
-pub(super) fn clock(t: i64) -> String {
+pub(crate) fn clock(t: i64) -> String {
     let s = t / SEC;
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -42,9 +41,20 @@ pub(super) fn clock(t: i64) -> String {
     )
 }
 
+#[derive(Debug)]
+pub(super) struct Back;
+
+impl std::fmt::Display for Back {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("-")
+    }
+}
+
+impl std::error::Error for Back {}
+
 // The word "all" at the first prompt means the whole recording. At the
 // second prompt it keeps the chosen start and runs through the end.
-fn choose(
+pub(super) fn choose(
     shortest: i64,
     preset: Option<i64>,
     total: i64,
@@ -68,7 +78,8 @@ fn choose(
     writeln!(out, "  {} · 6 / 6,5 / 6.5 / 0:06 / 00:00:06", text.units)?;
     let mut ask =
         |label: &str, default: i64, hint: &str, min: i64, max: i64| -> Result<Option<i64>> {
-            writeln!(out, "  {hint}")?;
+            let ui = crate::console_text::labels(*LANG.read().unwrap());
+            writeln!(out, "  {hint}\n  [-] {}    {}", ui.back, ui.help_link())?;
             loop {
                 check_cancel()?;
                 write!(out, "  {label} [{default}] > ")?;
@@ -77,6 +88,16 @@ fn choose(
                 ensure!(input.read_line(&mut line)? > 0, "Ctrl+C");
                 check_cancel()?;
                 let value = line.trim();
+                if value == "-" {
+                    return Err(Back.into());
+                }
+                if value == "?" {
+                    let lang = *LANG.read().unwrap();
+                    let ui = crate::console_text::labels(lang);
+                    writeln!(out, "{}", crate::help::interactive(lang, cfg!(feature="bg")))?;
+                    writeln!(out, "  ↑ {}\n  {hint}", ui.scroll)?;
+                    continue;
+                }
                 if value.eq_ignore_ascii_case("all") {
                     return Ok(None);
                 }
@@ -115,39 +136,13 @@ fn choose(
     Ok((start, duration))
 }
 
-pub(super) fn interval(
-    settings: &Settings,
-    total: i64,
-    ask: bool,
-    strings: &Strings,
-    gif: bool,
-) -> Result<(i64, i64, i64)> {
-    let mut start = settings.start.unwrap_or(0);
-    let mut duration = settings.duration;
-    if total > 0 {
-        ensure!(start < total, "--start < {}", clock(total));
-    }
-    if !settings.all && duration.is_none() && (total <= 0 || total - start > AUTO) {
-        ensure!(
-            ask,
-            "{} · --start 0 --duration 15 / --duration all",
-            strings.long
-        );
-        // The shortest interval whose rounded output is at least 20 ms.
-        let shortest = i64::from(settings.speed.unwrap_or(1000)) * if gif { 150 } else { 195 };
-        (start, duration) = choose(
-            shortest,
-            settings.start,
-            total,
-            strings,
-            std::io::stdin().lock(),
-            std::io::stderr().lock(),
-        )?;
-    }
+pub(super) fn interval(settings: &Settings, total: i64) -> Result<(i64, i64, i64)> {
+    let start = settings.start.unwrap_or(0);
+    let duration = settings.duration;
     let stop = if total > 0 { total } else { i64::MAX };
     ensure!(start < stop, "--start < {}", clock(stop));
     // Presentation duration can be a demuxer estimate. It is useful for
-    // the prompt and progress, but only the user's requested end cuts a clip.
+    // progress, but only the user's requested end cuts a clip.
     let limit = duration.map_or(i64::MAX, |d| start.saturating_add(d));
     let end = limit.min(stop);
     ensure!(end > start, "--duration > 0");
@@ -247,6 +242,19 @@ mod tests {
     }
 
     #[test]
+    fn dev11_clip_help_keeps_selected_start() {
+        let l = strings(lang::Lang::En);
+        let mut log = Vec::new();
+        let chosen = choose(150_000, None, 60 * SEC, &l,
+                            &b"?\n12.5\n?\n6\n"[..], &mut log).unwrap();
+        assert_eq!(chosen, (125 * SEC / 10, Some(6 * SEC)));
+        let text = String::from_utf8(log).unwrap();
+        assert_eq!(text.matches("50p / 50pct").count(), 2);
+        assert!(crate::help::manual(lang::Lang::En, false, false).contains("--size"));
+        assert_eq!(text.matches("Duration [15]").count(), 2);
+    }
+
+    #[test]
     fn video_prompt_explains_choices_and_retries_only_the_invalid_field() {
         let l = strings(lang::Lang::En);
         let mut log = Vec::new();
@@ -308,6 +316,14 @@ mod tests {
             assert_eq!(run(None, "\n\n"), (0, Some(15 * SEC)));
             assert_eq!(run(None, "1:20\nall\n"), (80 * SEC, None));
             assert_eq!(run(Some(SEC), "all\n"), (SEC, None));
+        }
+    }
+
+    #[test]
+    fn dev13_user_can_leave_either_clip_prompt() {
+        for input in ["-\n","1\n-\n"] {
+            let result = choose(150_000,None,0,&strings(lang::Lang::En),input.as_bytes(),Vec::new());
+            assert!(result.unwrap_err().is::<Back>());
         }
     }
 

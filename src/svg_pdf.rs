@@ -21,7 +21,7 @@ pub(crate) struct PatternRes {
     pub in_form: bool,
 }
 
-use crate::decode::{mem_budget, MAX_SVG_DEPTH, MemPermit, vector_peak_cap, vector_peak_estimate};
+use crate::decode::{SvgSpace, MAX_SVG_DEPTH, vector_peak_cap, vector_peak_estimate};
 use crate::util::fmt_num;
 pub(crate) struct VectorPage {
     pub width: u32,
@@ -102,16 +102,23 @@ struct PageImages<'a> {
 
 #[cfg(test)]
 pub(crate) fn build_vector_page(tree: &usvg::Tree, target_w: u32, target_h: u32, grayscale: bool) -> Option<VectorPage> {
-    build_page(tree, &Default::default(), target_w, target_h, grayscale)
+    build_page(tree, &Default::default(), target_w, target_h, grayscale, &SvgSpace::default())
 }
 
-pub(crate) fn build_svg_page(svg: &crate::decode::ParsedSvg, w: u32, h: u32, grayscale: bool) -> Option<VectorPage> {
+#[cfg(test)]
+fn build_svg_page(svg: &crate::decode::ParsedSvg, w: u32, h: u32, grayscale: bool) -> Option<VectorPage> {
+    build_svg_charged(svg, w, h, grayscale, &SvgSpace::default())
+}
+
+pub(crate) fn build_svg_charged(
+    svg: &crate::decode::ParsedSvg, w: u32, h: u32, grayscale: bool, space: &SvgSpace<'_>,
+) -> Option<VectorPage> {
     if !svg.images_valid { return None; }
-    build_page(&svg.tree, &svg.cmyk, w, h, grayscale)
+    build_page(&svg.tree, &svg.cmyk, w, h, grayscale, space)
 }
 
 fn build_page(tree: &usvg::Tree, cmyk: &crate::decode::CmykSources,
-              target_w: u32, target_h: u32, grayscale: bool) -> Option<VectorPage> {
+              target_w: u32, target_h: u32, grayscale: bool, space: &SvgSpace<'_>) -> Option<VectorPage> {
     let size = tree.size();
     let sw = size.width();
     if sw <= 0.0 || size.height() <= 0.0 {
@@ -152,12 +159,7 @@ fn build_page(tree: &usvg::Tree, cmyk: &crate::decode::CmykSources,
     if vec_need > vector_peak_cap() {
         return None;
     }
-    let budget = mem_budget();
-    if !budget.try_acquire(vec_need) {
-        eprintln!("  {}", crate::msg().note_mem_skip);
-        return None;
-    }
-    let _permit = MemPermit { budget, need: vec_need };
+    space.claim(vec_need, false)?;
     let text_glyphs = plan.glyphs;
     for (font_id, texts) in &text_glyphs {
         if let Some(r) = tree.font(*font_id).and_then(|face| subset_font(face, texts)) {

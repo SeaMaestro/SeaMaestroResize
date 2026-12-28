@@ -337,7 +337,13 @@ pub(crate) fn try_apply_single(config: &mut Config, token: &str) -> bool {
 
 impl Config {
     pub(crate) fn from_stem(stem: &str) -> Result<Self> {
+        Self::from_stem_with_language(stem, Lang::En)
+    }
+
+    // Parse the name normally, including explicit English and glued codes.
+    pub(crate) fn from_stem_with_language(stem: &str, fallback: Lang) -> Result<Self> {
         let mut config = crate::config_default();
+        config.lang = fallback;
 
         let tokens = stem_tokens(stem);
 
@@ -442,6 +448,30 @@ pub(crate) fn lang_from_glued_stem(stem: &str) -> Option<Lang> {
     None
 }
 
+// The interactive menu must not silently apply part of a misspelled preset,
+// or repeat the EXE's warnings for independent jobs chosen in the menu.
+pub(crate) fn take_menu_codes(stem: &str, packaged: bool) -> Option<String> {
+    let unknown = std::mem::take(&mut *IGNORED_TOKENS.lock().ok()?);
+    if !unknown.is_empty() {
+        return None;
+    }
+    menu_codes(stem, packaged)
+}
+
+pub(crate) fn menu_codes(stem: &str, packaged: bool) -> Option<String> {
+    if packaged {
+        return None;
+    }
+    let mut tokens = stem_tokens(stem);
+    if stem.to_ascii_lowercase().starts_with("seamaestrocut") {
+        if let Some(first) = tokens.first_mut().filter(|s| !s.starts_with("cutout")) {
+            *first = first.strip_prefix("cut")?.to_owned();
+        }
+    }
+    tokens.retain(|s| !s.is_empty() && Lang::from_code(s).is_none());
+    (!tokens.is_empty()).then(|| tokens.join(" "))
+}
+
 fn cut_format_default(config: &mut Config, format_named: bool) {
     if config.cut && !format_named {
         config.format = ImageFormat::Png;
@@ -481,7 +511,7 @@ pub(crate) fn parse_mm_to_cm(num: &str) -> Option<f64> {
     (MIN_PRINT_MM..=MAX_PRINT_MM).contains(&mm).then_some(mm / 10.0)
 }
 
-fn apply_token(config: &mut Config, token: &str) -> Result<bool> {
+pub(crate) fn apply_token(config: &mut Config, token: &str) -> Result<bool> {
     if try_apply_single(config, token) {
         return Ok(true);
     }
@@ -857,6 +887,7 @@ mod tests {
             merge: false,
             missing_pages: Default::default(),
             output_is_dir: false,
+            menu_job: false,
             cut: false,
             #[cfg(feature = "bg")]
             cut_progress: None,

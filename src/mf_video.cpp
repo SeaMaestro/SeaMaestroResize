@@ -77,7 +77,6 @@ struct Layout {
 };
 
 struct Reader {
-    HMODULE plat = nullptr, rw = nullptr;
     decltype(&MFShutdown) shutdown = nullptr;
     bool com = false, started = false, reading = false, eof = false, fixed = false;
     ComPtr<Callback> cb;
@@ -95,8 +94,6 @@ struct Reader {
         cb.Reset();
         if (started) shutdown();
         if (com) CoUninitialize();
-        if (rw) FreeLibrary(rw);
-        if (plat) FreeLibrary(plat);
     }
 
     bool can_nv12() const {
@@ -174,8 +171,11 @@ struct Reader {
     HRESULT open(const wchar_t *path) {
         CHECK(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
         com = true;
-        plat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        rw = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // COM cleanup can still read mfreadwrite after the reader is gone.
+        // Load on the first video only and keep one reference per process.
+        // Each reader still balances its own MFStartup and CoInitializeEx.
+        static const HMODULE plat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static const HMODULE rw = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!plat || !rw) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
 #define GET(lib, fn) auto p##fn = reinterpret_cast<decltype(&fn)>(GetProcAddress(lib, #fn)); \
         if (!p##fn) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)
