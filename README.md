@@ -1,133 +1,119 @@
 # 🔱 SeaMaestro
 
-**Remove a background with one drop. Convert a whole folder just as easily.**
+**Pick files in Windows, choose a result and let SeaMaestro do the work.**
+Resize photos, remove backgrounds, turn scans into a PDF or make a GIF from
+a screen recording. Everything runs locally on Windows 10 or 11 (x64).
 
-Drag photos onto the EXE. SeaMaestro saves new files and keeps your originals.
-Everything runs offline on Windows 10 or 11 (x64). No installer, account or upload.
+**[What's new in 2.6.0](release_notes.md)** · [Menu codes](#menu-codes) · [Command line](#cli) · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
 
 ## Download
 
-| Pick one | Best for |
+| Portable edition | What you get |
 |---|---|
-| **[Download Cut](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe)** · ~290 MiB | Background removal and everything in Light. The AI model is included. |
-| **[Download Light](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe)** · ~37 MiB | Fast batch resizing, photo conversion, document scans and PDFs. |
+| **[Download Light](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestro.exe)** · ~38 MiB | Photo conversion, resizing, document scans, PDFs, animations and video to GIF, WebP or APNG. |
+| **[Download SeaMaestroCut](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest/download/SeaMaestroCut.exe)** · ~290 MiB | Everything in Light plus background removal. The AI model is included. |
 
-Look for the turquoise ring on Light and the open amber ring on Cut.
-Both EXEs are unsigned. Windows may show a SmartScreen warning.
-[Verify your download](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest) · [System requirements](#requirements)
+Light has a turquoise ring. SeaMaestroCut has an open amber ring.
+These portable downloads need no installation. Both EXEs are unsigned.
+Windows may show a SmartScreen warning.
+[Verify your download](https://github.com/SeaMaestro/SeaMaestroResize/releases/latest) · [System requirements](#requirements) · [Privacy](PRIVACY.md)
 
-**Try Cut.** Drop a photo onto `SeaMaestroCut.exe` to get a transparent PNG.
+## Quick start
 
-<img src="docs/Cut.gif" width="720" alt="A photo dropped onto SeaMaestroCut.exe becomes a transparent PNG">
+**New in 2.6.0 · An interactive menu with graphical file and folder pickers.**
+Double-click the EXE or open the installed app from Start. The menu runs in
+a console window. Type a choice and press **Enter**. No commands required.
 
-**Make your own preset.** Rename `SeaMaestro.exe` to `SeaMaestro_w800_webp.exe`.
-Drop a folder onto it to get WebP copies 800 pixels wide.
+```text
+⚓ Captain, what shall we take aboard?
+Drop files or folders here, or paste a path.
 
-> Relax, SeaMaestro is doing the heavy lifting...
+[1] Choose files…
+[2] Choose folders…
+[3] Paste all files and folders from Explorer (Ctrl+C → 3 → Enter)
 
-**[What's new in 2.6.0](release_notes.md)** · [Ask a question](https://github.com/SeaMaestro/SeaMaestroResize/discussions)
+[Enter] Exit    [?] Help    [L] Language
+```
 
-<details>
-<summary><b><ins>Open the full guide · Examples, formats, commands and system requirements</ins></b></summary>
+1. **Drag a file or folder from Explorer into the open SeaMaestro window**
+   and press Enter. You can also paste a path or enter `1` or `2` to open a
+   Windows dialog. If you see several groups, choose which one to process first.
+2. **Check the save folder.** Look below the choices on the first screen
+   after selection. Enter `8` to choose a different folder or `9` to restore
+   automatic placement. You can skip this step.
+3. **Choose the result.** Enter a number, type [short codes](#menu-codes)
+   or press Enter for the action shown beside it. For example, in Light's
+   photo menu, enter `1` for WebP at the original size, or type `800 webp`
+   for a WebP with an 800 px long edge.
+
+| Screen | What Enter does with no text |
+|---|---|
+| First screen or **Another voyage?** | Exit |
+| Photos in Light | Save one JPEG per photo at quality 85 |
+| Photos in SeaMaestroCut | Remove the background and save one transparent PNG per photo |
+| Existing animations | Save each as a separate animated WebP at quality 85 |
+| Videos | Save one full-length GIF per video at 10 fps. Four videos give four GIFs. |
+
+Default conversions keep the original dimensions. Enter `?` for help
+or `-` to go back. Choose `L` at the first prompt to [switch languages](#languages).
+
+**Dragging several items?** Check the displayed counts. Some terminals
+pass only one path. To import the entire selection, go back with `-`,
+press Ctrl+C in Explorer and enter `3` at the source prompt. This also
+works for a mix of files and folders.
+
+[Run immediately with a portable preset](#portable-presets) · [Make an animation](#video) · [Merge a folder into a PDF](#merge-to-pdf)
 
 ## Contents
 
-**Get started**
-
-- [How it works](#how-it-works) · [Cut](#cut-build-behaviour) · [Merge to PDF](#merge-to-pdf)
-- [Print size in cm](#print-size-in-cm)
-- [Speed test](#benchmark) · [What to expect](#what-to-expect)
-
-**Reference**
-
-- [Features](#features) · [Supported formats](#supported-formats)
-- [CLI options & EXE rename](#cli-options--exe-rename) — every flag
-- [Size limit (`--max`)](#size-limit---max) · [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim)
-- [Examples](#examples)
-- [PDF & merge](#pdf--merge)
-- [SVG & PDF](#svg--pdf)
-- [EXIF behavior](#exif-behavior) · [Languages](#languages)
-- [Diagnostics](#diagnostics) — timings and cut runtime logs
-- [Requirements](#requirements) — RAM, GPU and codec notes
-
-**For developers**
-
-- [Build from source](#build-from-source)
-- [License](#license) · [Code signing policy](#code-signing-policy) · [Third-party codecs](#third-party-codecs) · [Author](#author)
+- **Getting started** · [How it works](#how-it-works) · [Where files go](#where-files-go) · [Portable presets](#portable-presets) · [Languages](#languages)
+- **Reference** · [Menu codes](#menu-codes) · [CLI options & EXE rename](#cli) · [Supported formats](#supported-formats) · [Examples](#examples)
+- **Photos** · [Features](#features) · [Cut](#cut-build-behaviour) · [Print size](#print-size-in-cm) · [Size limit](#max) · [Trim](#trim) · [EXIF](#exif-behavior)
+- **Documents** · [Photographing documents](#photographing-documents) · [Merge to PDF](#merge-to-pdf) · [PDF naming](#pdf-naming) · [SVG & PDF](#svg-export)
+- **Motion** · [Video to animation](#video) · [Slideshows, animations and frames](#animation)
+- **Technical guide** · [Requirements](#requirements) · [Diagnostics](#diagnostics) · [Benchmark](#benchmark) · [Build from source](#build-from-source)
+- **Project** · [License](#license) · [Code signing policy](#code-signing-policy) · [Third-party codecs](#third-party-codecs) · [Author](#author)
 
 ## How it works
 
-SeaMaestro needs no configuration file. Only an explicit language choice is saved.
+**One selection, several jobs.** A folder can contain photos, existing
+animations and videos. The menu counts a file only once if you also picked
+it individually. Choose a group to see its actions. After processing a mixed set,
+enter `4` at **Another voyage?** to return to that selection.
+Newly saved files stay out of this list. Choose new inputs for a fresh scan.
 
-**Interactive start.** Open Light or Cut from Start or double-click
-the portable EXE. Paste a path, drag files into the window or use the Windows
-pickers for files (`1`) and folders (`2`). Some consoles accept only one
-path per drop or paste. To import a whole selection, press Ctrl+C in Explorer,
-then type `3` and press Enter at the source prompt. This imports the selected
-files and folders together. If Ctrl+V or a drop passed only one path, use
-`-` to return to the source prompt and choose `3`. Check the displayed groups
-before choosing an action. A path alone never triggers a clipboard read.
+- **Photos.** In Light, `4` merges photos into a PDF per folder. In
+  SeaMaestroCut, `4` keeps the background and saves JPEGs. For a document
+  pack in SeaMaestroCut, type `nocut crop scan merge`.
+- **Slideshows.** When offered, `5` previews the frame count, canvas,
+  timing and looping for a GIF per folder. On the group screen it can
+  combine photos and animations. For animated WebP or APNG, type
+  `animate webp` or `animate png` directly in the photo menu.
+- **Existing animations.** Keep the motion, or choose numbered PNG or
+  JPEG frames. See [how direct conversion differs](#animation).
+- **Videos.** Choose `1` for a GIF with a 1280 px long edge, `2` for WebP,
+  `3` for APNG or `4` to set a time range before choosing the format.
+  A selection with just photos and videos also lets you switch groups with `6`.
 
-An empty Enter at the source prompt exits. If the selection includes several
-kinds of media, choose a group first. Files selected both directly and through
-a folder count once in this menu. After conversion you can return to the same
-selection with `4` without including newly saved files. Each action menu shows
-what Enter will produce. The full settings banner appears when the job starts.
-In a color terminal, the green `[?] Help` link matches the word “Help” in
-the settings hint. Press `?` and Enter for short codes you can type in that menu.
-Use `--help` in a terminal for command-line options. The Store package omits
-portable filename and shortcut instructions.
+Only the explicit Explorer import reads the copied file list. Entering
+an unknown code keeps the selection so you can correct it. Enter `?` to
+see the guide and return to the current prompt. The Help link and the matching hint appear in green in colour terminals.
+The full banner shows the settings when the job starts.
 
-For several presets of one portable EXE, create Windows shortcuts to the same
-program. Append options after the closing quote in each shortcut’s Target
-field, for example `--size 1280 --format webp`. Drop files on the shortcut.
-The options come from the Target field, independently of the shortcut name.
+### Where files go
 
-**Language.** At the source prompt, type `L` and press Enter. Select a number
-or type a language code. A blank Enter here returns without changing anything.
-The menu and Help switch immediately. The next launch remembers your choice.
-See [Languages](#languages) for overrides.
+Automatic placement keeps results near the source on fixed disks, including
+external HDDs and SSDs reported as fixed, and on network drives for supported
+inputs. Drives Windows reports as removable, such as many USB sticks and SD
+cards, use **SeaMaestro** inside your Windows **Downloads** folder. This
+also applies to animations and video. Video input must be local.
 
-**Where files go.** The first menu after selecting inputs shows the source
-above the choices and the save folder below them. Choose an action to use
-that folder, or enter `8` to select another folder. Cancel keeps the previous
-choice. Enter `9` to restore automatic
-placement. A chosen folder stays with this selection across groups and
-slideshows, including when you return with `4`. New inputs start on automatic.
-The chosen folder is a base. A batch may create a subfolder such as
-`SeaMaestroResized`, `SeaMaestroCut` or `SeaMaestroMerged`. The final summary shows the
-output location, including any suffix needed to avoid a collision. For video
-jobs the summary counts separate animations and frames. For PDF Merge it
-counts saved documents and pages. Use `--output PATH` on the command
-line for an explicit file name.
-
-- **Photos.** Enter saves an original-size JPEG at quality 85 in Light.
-  In Cut it removes the background and saves a PNG. Use `nocut webp` in
-  Cut to keep the background. For a slideshow, choose `5` to review the
-  frame count, timing, loop and canvas before starting. Each folder produces
-  its own GIF. The first frame determines its dimensions. For an animated
-  WebP or APNG, type `animate webp` or `animate png` directly in the photo
-  menu. The slideshow preview under `5` only makes GIFs.
-- **Existing animations.** Enter keeps each animation together in a separate
-  animated WebP. Choose GIF or APNG to keep motion, or explicitly extract
-  PNG or JPEG frames. In a mixed selection, choose `5` on the group screen
-  to combine photos and animations. You can omit animations in the preview.
-- **Videos.** Enter saves one full-length GIF per video at the original size
-  and 10 fps. Choose `1` for a 1280 px long edge, `2` for WebP or `3` for
-  APNG. Choose `4` to set a time range before choosing the output format.
-  In a photo and video selection, `6` also switches between these groups.
-
-Double-clicking a renamed portable EXE picks up its language. Choose `7`
-to apply the settings from its name. This choice appears only for a matching
-preset outside the Store package. For example, in `SeaMaestro_2000.exe`,
-`7` applies 2000 px, `1` keeps each photo's size and saves WebP, and
-`2000 webp` does both. Dropping files directly onto that EXE still applies
-its preset immediately.
-
-Codes ignore case and accept spaces, hyphens and underscores. Use `?` for
-help or `-` alone to go back. Unknown codes leave your selection in place
-for correction. After each job, press Enter to exit or select another
-source. Settings reset for each job. Cut reuses a compatible warm session.
+A folder chosen with `8` stays with the selection across groups and submenus.
+New inputs return to automatic placement. A chosen folder is a base. Batches
+can create subfolders such as `SeaMaestroResized`, `SeaMaestroCut` or
+`SeaMaestroMerged`. The summary shows the actual output location, elapsed
+time and sizes, plus page or frame counts when applicable. To specify a
+file name, use `--output PATH` on the command line.
 
 **If an input cannot be read.** Check any path you entered and reselect an
 inaccessible source. If an image fails the initial check within a folder,
@@ -139,31 +125,197 @@ a readable folder for a combined document or slideshow. Individual conversions
 remain available. Select the source again after correcting a problem to refresh
 the list.
 
-You can also start a job directly in any of these three ways.
+### Portable presets
 
-**1. Drag and drop.** Drop a photo onto the exe — it is resized in the same
-folder. Drop several photos — they land in a `SeaMaestroResized` folder next to
-them. Drop a folder — the whole tree is rebuilt under `SeaMaestroResized`,
-preserving the folder structure.
+**Drop on the EXE to run immediately.** A drop inside the open window
+lets you choose the action first. A drop on the `SeaMaestroCut.exe` icon
+removes the background straight away and saves a transparent PNG.
+
+<img src="docs/Cut.gif" width="720" alt="A photo dropped onto SeaMaestroCut.exe becomes a transparent PNG">
+
+A single photo dropped onto `SeaMaestro.exe` becomes a JPEG at the
+original size. Drop several photos to create a `SeaMaestroResized` folder. Drop a folder to process its contents
+recursively and preserve the tree. Check the source before repeating a run.
+The next folder scan also includes supported files you previously saved there.
 
 <img src="docs/Resize.gif" width="720" alt="Drag photos onto the Light EXE to resize and convert them">
 
-**2. Rename the exe.** Bake your settings into the file name. Rename
-`SeaMaestro.exe` to `SeaMaestro_q80_w800_webp.exe`, drop a photo on it — you get
-an 800px wide WebP at quality 80. Same exe, different name, different output.
+**Rename the portable EXE** to `SeaMaestro_q80_w800_webp.exe` and drop a
+photo on it for an 800 px wide WebP at quality 80. Double-clicking the same
+EXE opens the menu and picks up only the language automatically. Choose `7`
+to use its preset. This choice appears only for a matching preset.
 
-**3. Command line.** Full control, plus `stdin → stdout` piping:
+**Use one EXE for several presets.** Create Windows shortcuts (`.lnk`) to
+Light or SeaMaestroCut. Append options after the closing quote in each
+shortcut's **Target** field, for example `--size 1280 --format webp`. Drop
+files on the shortcut. Its name has no effect. Store help omits portable
+EXE naming and shortcut instructions.
 
-```text
-SeaMaestro.exe holiday.jpg --size 1600 --format webp --quality 90
-SeaMaestroCut.exe portrait.jpg --format png        # transparent PNG
-SeaMaestro.exe scans\ --format pdf --scan --merge  # documents -> one PDF
-cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
-```
+Prefer a terminal? See [command-line options](#cli)
+and [examples](#examples), including redirected input.
+
+## Menu codes
+
+At an action prompt, enter a number or combine codes from `?`. Codes
+ignore case. Separate them with spaces, hyphens or underscores. For a
+single-digit long edge, use `l8` for 8 px to avoid the numbered choices.
+Running a command? See [CLI options](#cli).
+
+| Code | Result |
+|---|---|
+| **Parameters** | **Size, format and appearance** |
+| `800` or `l800` | Set the long edge to 800 px. Enlarges or reduces. |
+| `w800` or `h600` | Set the width or height and keep the proportions. |
+| `800x600` or `w800_h600` | Fill 800 × 600 px with a centre crop. |
+| `50pct` or `50p` | Scale both dimensions to 50%. Also accepts `50%`. |
+| `0` | Keep the original size. |
+| `jpg`, `png`, `webp`, `avif`, `jxl` | Choose a [photo format](#supported-formats). For JPEG with background removal, add `bgwhite` or another colour. |
+| `q85` | Set quality from 1 to 100. Default 85. |
+| `lossless` | Use lossless WebP, JPEG XL or PDF compression. |
+| `baseline` | Write JPEG for older readers. Progressive is the default. |
+| `max17mb` | Aim for a [total size limit](#max). In SeaMaestroCut add `nocut`. |
+| `bw` | Convert to grayscale. Also accepts `gray`, `grey`, `mono` or `grayscale`. |
+| `sharp` | Sharpen after resizing. |
+| `trim` or `trim20px` | [Trim transparent margins](#trim). Leave 2% by default or specify a margin. |
+| `bgwhite`, `bg#336699`, `bgnone` | Add a solid background or keep transparency in a compatible format. |
+| `exif` | Keep supported camera metadata, which may include GPS coordinates. |
+| **Print** | **Physical dimensions** |
+| `w20cm` or `h100mm` | Set one side and keep the proportions. |
+| `w20cm_h10cm` | Print at exactly 20 × 10 cm with a centre crop. |
+| `dpi300` | Set print resolution. Default 300 dpi. |
+| **Documents** | **Use `nocut` in SeaMaestroCut to keep the page background** |
+| `scan` | Even out lighting and lighten the paper. |
+| `crop` | Find the page and straighten it. |
+| `pdf` or `merge` | Save one PDF per input or merge pages into one PDF per folder. |
+| **Cut** | **SeaMaestroCut only** |
+| `cut` or `cutout` | Remove the background. Choose PNG or WebP for transparency. |
+| `nocut` | Keep the background for ordinary conversion. |
+| `soft` or `hard` | Keep soft edges by default or choose crisp edges for flat artwork. |
+| `plain` | Keep the original edge colour and skip halo cleanup. |
+| `norefine` | Use only the global mask. Try this on fine netting. |
+| `epauto`, `epcpu`, `epdml` | Choose automatic device selection, CPU or DirectML. |
+| `threads4` | Use four CPU threads for Cut. Omit this code for automatic selection. |
+| `tile` | Process large frames in tiles. This can take longer. |
+| **Output** | **[Where files go](#where-files-go)** |
+| `name` | Keep the original base name without settings suffixes. |
+| `8` or `9` | On the first menu after selecting inputs, choose a folder or restore automatic placement. |
+| **Misc** | **For this job only** |
+| `nopause` | Exit after this job without waiting for Enter. |
+| `shanty` | Show sea shanties while processing. |
+| `ru` | Use Russian for this job. See [all eight codes](#languages). |
+| **Formats** | [Input formats](#input-formats) · [Output formats](#output-formats) |
+| **Animation from photos** | **Type these in the photo menu. The preview under `5` makes GIF only.** |
+| `gif` | Make a GIF slideshow per folder. |
+| `animate webp` or `animate png` | Make an animated WebP or APNG. |
+| `delay500` | Show each frame for 500 ms. Photos default to 1000 ms. GIF uses 10 ms steps. |
+| `loop0` or `loop3` | Repeat forever or play three times. |
+| **Existing animations** | **Keep motion** |
+| `webp`, `gif` or `apng` | Save each animation separately. Enter defaults to animated WebP Q85. |
+| `cut` | In SeaMaestroCut, explicitly request background removal on every frame. |
+| **Frames from animations** | **Export numbered pictures** |
+| `frames` or `frames png` | Save each frame as a PNG. |
+| `frames jpg` or `frames webp` | Save each frame as a JPEG or WebP. |
+| **Video → animation** | **One silent file per recording** |
+| `gif`, `webp` or `apng` | Choose an animation format. Here `png` also means APNG. |
+| `fps15` | Sample 15 frames per second. Range 1–30, default 10. |
+| `speed2x` | Play at double speed. Range 0.01–100×, default 1×. |
+| `4` | In the video menu, choose a clip before selecting the format. Default is full length. |
+
+<a id="cli"></a>
+
+## CLI options & EXE rename
+
+Run `.\SeaMaestro.exe --help` or `.\SeaMaestroCut.exe --help` for the
+command-line guide. Put paths containing spaces in quotes. The Store Light
+alias is `seamaestro`. Use full option names such as `--output`, `--quality`,
+`--size` and `--format`. Put `--` before a file name that looks like an option.
+
+For a [portable preset](#portable-presets), use the short codes above in
+the EXE name. `SeaMaestro GIF delay500.exe`, `SeaMaestro-GIF-delay500.exe`,
+`SeaMaestro_GIF_delay500.exe` and `SeaMaestroGIFdelay500.exe` are equivalent.
+Separate adjacent numbers (`loop3_640`). `100png` means 100 px and PNG,
+while `100pctPNG` means 100% and PNG. Add `video` for recordings.
+Do not copy menu numbers such as `8` into a preset. In a file name, `8` is a size.
+
+| Option | Result |
+|---|---|
+| **Parameters** | **Size, format and appearance** |
+| `--size 800` | Set the long edge to 800 px. Also accepts `l800`. |
+| `--size w800` or `--size h600` | Set one side, keeping the proportions. |
+| `--size 800x600` | Fill the rectangle with a centre crop. Also accepts `w800_h600`. |
+| `--size 50pct` or `--size 0` | Scale to 50% or keep the original dimensions. |
+| `--format jpeg` | Choose a [format](#supported-formats). For photos, set the format explicitly even when naming the output. |
+| `--quality 85` | Quality 1–100. JPEG XL at 100 uses lossless compression. |
+| `--lossless` | Lossless WebP, JPEG XL or PDF. JPEG and AVIF stay lossy. |
+| `--baseline` | Use Baseline JPEG in images or newly compressed PDF pages. `--progressive` selects the default. |
+| `--max 17MB` | Limit total output size in decimal KB or MB. A bare number means MB. [Restrictions](#max) |
+| `--bw` | Convert to grayscale. |
+| `--sharpen` | Sharpen after resize with alpha weighting. Sigma 1.0, threshold 3 at 8 bits or 771 at 16 bits. |
+| `--trim` or `--trim 20px` | Crop transparent margins. Default padding 2%. Also accepts `--trim=20px`. |
+| `--bg white` | Set a background. Also accepts `black`, `"#336699"` or `none`. |
+| `--exif` | Keep [supported EXIF](#exif-behavior). Alias `--keep-exif`. |
+| **Print** | **[Print size in cm or mm](#print-size-in-cm)** |
+| `--size w20cm` | Set the width to 20 cm and keep the proportions. |
+| `--size w20cm_h10cm` | Request an exact physical size with a centre crop. |
+| `--dpi 300` | Set resolution for print sizes and physical trim margins. Range 1–10000. |
+| `--preview DIR` | Also save print previews in DIR, up to 2000 px without enlargement. |
+| **Documents** | **Use `--nocut` to keep the background in SeaMaestroCut** |
+| `--scan` | Improve readability and even out lighting. |
+| `--crop` | Find and straighten the page before resizing. |
+| `--merge` | Write one PDF per folder. Implies `--format pdf`. |
+| **Cut** | **SeaMaestroCut only** |
+| `--cut` or `--nocut` | Remove the background or disable removal, including a preset's Cut setting. |
+| `--soft` or `--hard` | Soft edges by default, or crisp edges. Aliases `--raw-alpha` and `--alpha-levels`. |
+| `--plain` | Skip halo cleanup. Alias `--no-de-fringe`. |
+| `--norefine` | Skip edge refinement. Alias `--no-refine`. |
+| `--ep auto`, `--ep cpu`, `--ep dml` | Automatic, CPU or DirectML. Omit with `--nocut`. |
+| `--threads 4` | Set Cut's CPU thread count. Default 0 selects automatically. |
+| `--tile` | Process large frames tile by tile. |
+| **Output** | **[Where files go](#where-files-go)** |
+| `--name` | Omit settings suffixes from file names. Automatic names avoid collisions. |
+| `--output PATH` | Name a file for one input, a [frame series](#animation) or a destination directory for a batch. |
+| **Misc** | **Terminal controls** |
+| `--nopause` | Do not wait for Enter on exit. Alias `--no-pause`. |
+| `--shanty` | Show sea shanties while processing. |
+| `--help` or `--version` | Show help or version. Also `-h` and `-V`. |
+| `--lang ru` | Use Russian for this launch. [Language codes](#languages) |
+| `--profile` | Print [stage timings](#diagnostics). Hidden in Help. Preset code `profile`. |
+| **Formats** | [Input formats](#input-formats) · [Output formats](#output-formats) |
+| **Animation from photos** | **Create a slideshow** |
+| `--format gif` | One GIF per folder. |
+| `--animate --format webp` | Create an animated WebP. Use `--animate --format png` for APNG. |
+| `--delay 500` | Set milliseconds per frame. Photos default to 1000 ms. |
+| `--loop 3` | Play three times. Use 0 for continuous playback. |
+| **Existing animations** | **Direct conversion has different defaults from the menu** |
+| `--animate --format webp` | Keep motion in WebP. Use `--format apng` for animated PNG. |
+| `--format gif` | Keep a single clip animated or assemble a GIF per folder. |
+| `--cut` | In SeaMaestroCut, explicitly remove the background on each frame. |
+| **Frames from animations** | **A size alone exports numbered JPEGs at quality 85** |
+| `--frames` | Export PNG frames. Use `--frames --format jpeg` or `--frames --format webp` for other formats. Alias `--extract-frames`. |
+| `--format png` or `--format webp` | Without `--animate` these export still frames from an animation. |
+| **Video → animation** | **Local recordings only** |
+| `--video` | Convert each video to a silent GIF by default. Use `--format webp` or `--format png` for animated WebP or APNG. |
+| `--fps 15` | Output frame rate, 1–30 fps. Default 10. |
+| `--speed 2` | Double the playback speed. Range 0.01–100×. |
+| `--start 1:20` | Start at 80 seconds in the original recording. |
+| `--duration 15` | Take up to 15 seconds. Use `all` or omit the option to continue to the end. |
+
+**Explicit output.** An existing folder or a trailing slash selects directory
+mode. A destination directory relocates the normal output tree. For a batch
+with `--merge`, use a directory. A new path ending in `.pdf` is rejected
+unless you add a trailing slash. A single explicit file path can replace
+an existing result. Never use an input as the output.
+
+**Other spellings.** Compact forms such as `--bgwhite`, `--epcpu`, `--threads4`,
+`--max17mb` and `--trim20px` also work. Use [examples](#examples) for complete
+commands. To select a clip, use the video menu or the CLI. Start and
+duration cannot be set in the EXE name.
 
 ## Merge to PDF
 
-Put `merge` in the exe name, or pass `--merge`. One PDF per folder, folder tree preserved.
+Enter `merge` in Light's photo menu or `nocut merge` in SeaMaestroCut.
+For direct conversion use a `merge` preset or `--merge`. Each folder produces
+its own PDF. See [where the documents go](#pdf-naming).
 If a page fails, the remaining pages stay in order. A partial PDF carries a
 suffix such as `_INCOMPLETE_2-of-3.pdf`. The console lists the failure and the
 program returns exit code 1. A folder with no readable pages produces no PDF.
@@ -177,10 +329,10 @@ Ask for the physical size instead of pixels: put `w20cm`, `w200mm`, `h10cm` or
 pass the same tokens to `--size`. `--dpi` (default 300, range 1..10000) — or
 `dpi150` in the exe name — sets the print resolution.
 
-```text
-SeaMaestro.exe poster.jpg --size w20cm --dpi 150
-SeaMaestro_w20cm_h10cm.exe poster.jpg
-SeaMaestro.exe scan.jpg --size w210mm_h297mm --dpi 300 --format pdf
+```powershell
+.\SeaMaestro.exe poster.jpg --size w20cm --dpi 150
+.\SeaMaestro_w20cm_h10cm.exe poster.jpg
+.\SeaMaestro.exe scan.jpg --size w210mm_h297mm --dpi 300 --format pdf
 ```
 
 One side follows the image ratio. Two sides give exactly that physical size with
@@ -193,17 +345,19 @@ says so once.
 
 ## What to expect
 
-SeaMaestro runs on Windows x64. Use drag and drop, a renamed EXE or the
-command line. There is no graphical editor. The Cut download includes the
-model and inference libraries. Both downloads are unsigned.
+The interactive menu, portable presets and command line use the same
+conversion tools. Each new job starts with fresh settings. SeaMaestroCut
+can reuse a loaded model for compatible jobs in the same window.
 
 ## Changes in 2.6.0
 
-Open Light or Cut to choose files, set the output folder and run another
-batch in the same window. Press L at the first prompt to save your language.
-Turn each [video](#video) into a GIF, animated WebP or animated PNG (APNG).
-Large batches of photos and documents now share memory more reliably during
-cropping, scanning, sharpening and SVG conversion.
+Both editions now offer a [menu with Windows pickers](#quick-start) and
+[video conversion](#video). Large batches share memory more reliably during
+Crop, Scan, Sharpen and SVG conversion. See the [release notes](release_notes.md)
+for performance improvements, fixes and changes since 2.5.11.
+
+<details>
+<summary>Upgrading from 2.5.10 or earlier</summary>
 
 ## Changes in 2.5.11
 
@@ -218,25 +372,32 @@ cropping, scanning, sharpening and SVG conversion.
   before updating a script. A broken clip now affects only its own GIF album.
 - **Cut.** The status shows the active engine. Cut considers the model's memory
   needs when deciding how many photos to process together.
-- **JPEG and size limits.** Try `--baseline` for older printers. [Max](#size-limit---max)
+- **JPEG and size limits.** Try `--baseline` for older printers. [Max](#max)
   uses measured file sizes to make better use of the available space.
 - **Documents.** Merge marks incomplete PDFs. Scan preserves 16-bit samples
   and transparency. SVG export improves gradients and text opacity.
 
 See the [release notes](release_notes.md) for compatibility changes and earlier versions.
 
+</details>
+
 ## Cut build behaviour
 
-For still photos, the `cut` in `SeaMaestroCut.exe` turns on background removal
-by default. To cut every frame of an animation, add `--cut` or a separate
+In the photo menu, SeaMaestroCut defaults to background removal regardless
+of the EXE name. For direct runs the `cut` in `SeaMaestroCut.exe` enables it.
+To cut every frame of an animation, add `--cut` or a separate
 `_cut` token, as in `SeaMaestroCut_cut_apng.exe`. Each frame runs through
 the model, so try a short clip first.
 
-For ordinary conversion, pass `--nocut` or rename the Cut build without
-`cut` or `cutout`, for example `SeaMaestro.exe`. This skips loading the
-inference engine. Renaming Light cannot add background removal.
+For ordinary photo conversion use `nocut` in the menu or `--nocut` on
+the command line. For a direct drop you can also rename the Cut build
+without `cut` or `cutout`. These jobs skip inference. Background removal
+requires SeaMaestroCut.
 
 ## Features
+
+<details>
+<summary>Photo processing, performance, metadata and memory use</summary>
 
 - **Batch & parallel** processing with recursive directory scan (Rayon).
 - **Resize modes**: long edge (`800`), exact width (`w800`), exact height
@@ -296,21 +457,40 @@ inference engine. Renaming Light cannot add background removal.
   Ελληνικά, Filipino.
 - **Sea shanties** while it works (`--shanty`).
 
+</details>
+
 ## Supported formats
 
-**Input**
+### Input formats
 
-- Standard: `JPG/JPEG`, `PNG`, `APNG`, `GIF`, `WEBP`, `AVIF`, `JXL`, `HEIC/HEIF/HIF`,
-  `TIF/TIFF`, `ICO`, `BMP`, `QOI`
-- Vector: `SVG`, `SVGZ`
-- Specialized: `TGA`, `HDR`, `EXR`, `DDS`, `PNM/PBM/PGM/PPM/PAM`,
-  `Farbfeld (FF)`
-- RAW: `CR2`, `CR3`, `CRW`, `NEF`, `NRW`, `ARW`, `SRF`, `SR2`, `DNG`, `RAF`,
-  `ORF`, `PEF`, `RW2`, `MRW`, `MEF`, `ERF`, `KDC`, `DCS`, `DCR`, `SRW`, `IIQ`,
-  `3FR`, `MOS`, `X3F`, `ARI`
+| Input | Formats |
+|---|---|
+| Images | JPG, JPEG, PNG, APNG, WebP, AVIF, JXL, ICO, TIFF, TIF, QOI, BMP, GIF, HEIC, HEIF, HIF |
+| Vector images | SVG, SVGZ |
+| Other images | TGA, PNM, PBM, PGM, PPM, PAM, DDS, HDR, EXR, FF (Farbfeld) |
+| Camera RAW | CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, DNG, RAF, ORF, PEF, RW2, MRW, MEF, ERF, KDC, DCS, DCR, SRW, IIQ, 3FR, MOS, X3F, ARI |
+| [Existing animations](#animation) | GIF, APNG, animated WebP |
+| [Local video](#video) **for animation output only** | MP4, M4V, MOV, MKV, AVI, WebM, WMV, ASF, TS, M2TS, MTS, 3GP, 3G2, MPG, MPEG |
 
-These are the extensions SeaMaestro looks for when scanning a folder. PDF is
-an output format only. For RAW, the camera and recording mode also matter.
+Video support depends on Windows Media Foundation and the installed codecs.
+Start with MP4/H.264. HDR (PQ/HLG) and changing frame sizes are unsupported.
+
+### Output formats
+
+| Output | Formats |
+|---|---|
+| Images | JPEG (JPG), PNG, WebP, AVIF, JXL, TIFF (TIF), ICO, QOI, BMP, single-frame GIF |
+| Documents | PDF |
+| Animations | GIF, APNG (animated PNG, saved as `.png`), animated WebP |
+| Numbered frames from existing animations | JPEG, PNG, WebP |
+
+Video input produces one silent animation per recording. SeaMaestro does
+not encode video files or export individual frames directly from video.
+
+### Reading photos and RAW files
+
+Folder scans use the listed input extensions. PDF is output only.
+For RAW, the camera and recording mode also matter.
 SeaMaestro tries the built-in **LibRaw** decoder first. If it cannot develop
 the file, **Rawler 0.8.0** is the fallback. Sigma X3F uses LibRaw only.
 Memory and image size limits still apply. If a recognized RAW file cannot be
@@ -322,17 +502,12 @@ Use `--profile` to see the decoder and developed dimensions. RAW development
 can look darker or have different colours than the camera's processed JPEG.
 Check a few photos from your camera before converting a batch. Keep your originals.
 
-**Output**
-
-`jpeg`/`jpg` (default), `webp`, `avif`, `png`, `jxl`, `ico`, `tiff`/`tif`,
-`qoi`, `bmp`, `gif`, `apng` (animated PNG), `pdf`.
-
 **JPEG compatibility**
 
 SeaMaestro Light saves **Progressive JPEG at quality 85** by default. A size
 preset alone keeps this format. If an older printer or viewer cannot read the
-file, use `SeaMaestro_baseline.exe` or `--baseline`. For Cut, select JPEG too
-(`SeaMaestroCut_jpg_baseline.exe`). JPEG flattens transparency.
+file, use `SeaMaestro_baseline.exe` or `--baseline`. For background removal, choose a solid colour
+(`SeaMaestroCut_jpg_baseline_bgwhite.exe`). JPEG flattens transparency.
 
 - Baseline changes how JPEG is written. Both modes use lossy compression.
   You can still set quality, resize or export individual animation frames.
@@ -370,7 +545,12 @@ file, use `SeaMaestro_baseline.exe` or `--baseline`. For Cut, select JPEG too
 <details>
 <summary><b>Video • make one animation per recording</b></summary>
 
-Rename a copy to `SeaMaestro_video.exe` and drop a short MP4 onto it.
+**In the menu**, drag a local recording into the open window and press
+Enter. Choose the video group if prompted. Press Enter at the action menu
+for a GIF, or choose WebP or APNG. Each video makes its own animation.
+
+**For a portable preset**, rename a copy to `SeaMaestro_video.exe` and
+drop a short MP4 onto it.
 `demo.mp4` makes `demo.gif` next to it. If the name is taken, the next
 automatic name is `demo_1.gif`. For smaller files try `SeaMaestro_video_1280.exe`.
 For more motion try `SeaMaestroCut_video_960_fps15.exe`. Both editions use the
@@ -420,8 +600,9 @@ select the format in the EXE name or with `--format` even when using `--output`.
   size. When duration is unknown the spinner omits the percentage and ETA.
   A low disk space warning does not interrupt the job. Press Ctrl+C to stop.
   Completed files stay in place.
-- **Folders keep the usual output layout.** Only explicit video mode looks
-  for movies in folders. It ignores photos there and rejects an explicit mix
+- **Folders keep the usual output layout.** The interactive menu separates
+  media groups. For direct conversion, select video mode with `--video` or
+  a `video` preset. It ignores photos in folders and rejects an explicit mix
   of images and movies. A batch takes an output directory. A single explicit
   output file can replace a previous result. Keep original inputs separate.
 - **Change speed.** Choose the start and duration in the source recording.
@@ -475,8 +656,14 @@ select the format in the EXE name or with `--format` even when using `--output`.
 <details>
 <summary><b>Animation • resize, create and extract frames</b></summary>
 
-Choose the result by renaming the EXE, then drop your files onto it. The
-same choices work from the command line.
+**In the menu**, Enter keeps each existing animation moving as a separate
+WebP. Use `frames png` or `frames jpg` to export stills. To create a
+slideshow, select photos and use `5` for GIF or enter `animate webp` or
+`animate png` in the photo menu.
+
+**With a direct drop or CLI**, a size alone exports individual JPEGs.
+The following examples use Light. For motion, specify the format and add
+`--animate` for animated WebP or PNG.
 
 | What you drop | EXE name | CLI options | Result |
 |---|---|---|---|
@@ -492,13 +679,13 @@ same choices work from the command line.
 | An animation | `SeaMaestro_animate_png.exe` | `--animate --format png` | One animated PNG |
 
 ```powershell
-SeaMaestro.exe photos\ --format gif
-SeaMaestro.exe clip.gif --format png --output stills\
-SeaMaestro.exe clip.gif --output voyage.jpg
-SeaMaestro.exe clip.gif --animate --output voyage.webp
-SeaMaestro.exe clip.webp --format apng --size 150pct
-SeaMaestro.exe photos\ --animate --format webp --lossless --delay 500 --loop 3
-SeaMaestroCut.exe clip.gif --cut --format apng --size 320
+.\SeaMaestro.exe photos\ --format gif
+.\SeaMaestro.exe clip.gif --format png --output stills\
+.\SeaMaestro.exe clip.gif --output voyage.jpg
+.\SeaMaestro.exe clip.gif --animate --output voyage.webp
+.\SeaMaestro.exe clip.webp --format apng --size 150pct
+.\SeaMaestro.exe photos\ --animate --format webp --lossless --delay 500 --loop 3
+.\SeaMaestroCut.exe clip.gif --cut --format apng --size 320
 ```
 
 **One clip, one name or a numbered series?** For a single animation on disk,
@@ -588,80 +775,11 @@ means a directory.
 - GIF, ICO and QOI cannot store a DPI value. With a cm size the banner says so
   once, and the file keeps the pixel dimensions only.
 
-## CLI options & EXE rename
+## Photographing documents
 
-Many options have both a CLI flag (`--flag`) and a matching EXE name token
-(`flag`). Video start and duration are command-line options only.
-Use spaces, hyphens, underscores or no separator. For example,
-`SeaMaestro GIF delay500.exe`, `SeaMaestro-GIF-delay500.exe`,
-`SeaMaestro_GIF_delay500.exe` and `SeaMaestroGIFdelay500.exe` all set the
-same half-second interval. You can mix styles and letter case.
-Keep adjacent numbers separate. Use `loop3_640` or `loop3w640` to distinguish
-the number of plays from the image size. `100png` means 100 pixels and PNG,
-while `100pctPNG` means 100 percent and PNG.
-
-| CLI flag | EXE token | Description |
-| --- | --- | --- |
-| `--size 800` / `l800` / `w800` / `h600` / `800x600` / `w800_h600` / `50pct` / `w20cm` / `w200mm` / `w210mm_h297mm` / `0` | same tokens (`50p`, `50%` too) | 800/l800 = long edge, w800 = width, h600 = height, 800x600 / w800_h600 = cover crop, 50pct = percentage, 0 = original; w20cm/w200mm/h10cm = one side in cm/mm (the other follows the ratio); w20cm_h10cm / w210mm_h297mm = exact physical size with a centre crop |
-| `--max <SIZE>` | `max17`, `max17mb`, `max500kb`, `max1.5mb` | Max total output size in decimal KB/MB (bare number = MB; also `--max17mb`) — see [Size limit (`--max`)](#size-limit---max) |
-| `--dpi <1..10000>` | `dpi150` | Print resolution used by cm/mm sizes and `--trim` mm/cm margins (default 300) |
-| `--quality <1..100>` | `q85` | Quality, default 85. JPEG XL at 100 uses lossless compression. |
-| `--format webp\|jpg\|png\|apng\|avif\|jxl\|ico\|tiff\|qoi\|bmp\|gif\|pdf` | same token (`jpeg`, `tif` too) | Output format; jpeg by default, png with `cut` |
-| `--video` | `video` | One animation per local movie, GIF by default, also WebP or APNG |
-| `--fps 15` | `fps15` | Output samples per second, 1–30, default 10 |
-| `--speed 2.6` | `speed2.6x` | Playback speed, 0.01–100, default 1 |
-| `--start 1:20.5` | — | Start at 80.5 seconds |
-| `--duration 6` / `--duration all` | — | Up to 6 seconds or the remaining video |
-| `--animate` | `animate` | Create a slideshow or request animated WebP or PNG |
-| `--delay 1000` | `delay1000` | Milliseconds per frame. Photos default to 1000 ms (1 second). GIF step 10 ms |
-| `--loop 3` | `loop3` | Play three times. Use 0 for continuous playback |
-| `--frames` | `frames` | Optional PNG extraction shortcut. Choosing PNG, JPEG or WebP already extracts frames |
-| `--bw` | `bw`, `gray`, `grey`, `mono`, `grayscale` | Grayscale |
-| `--lossless` | `lossless` | Lossless WebP / JXL / PDF (JPEG & AVIF stay lossy) |
-| `--baseline` | `baseline` | Write Baseline JPEG for older devices. The default is Progressive. Also applies to JPEG compression in PDF. |
-| `--sharpen` | `sharp` | Sharpen after resize (sigma 1.0, threshold 3 at 8 bits or 771 at 16 bits). Transparent edges use alpha weighting. |
-| `--scan` | `scan` | Smart Scan filter for document photos (combine with `pdf`/`merge`) |
-| `--crop` | `crop` | Auto-crop & deskew a scanned page |
-| `--trim` / `--trim=<MARGIN>` | `trim`, `trim0`, `trim20`, `trim20px`, `trim5p`, `trim5mm`, `trim1cm` | Auto-trim transparent margins with symmetric padding (default `2%`; also `--trim 20px`, `--trim 1cm`, `--trim20px`) — see [Trim transparent margins (`--trim`)](#trim-transparent-margins---trim) |
-| `--cut` | `cut`, `cutout` | Background cut (cut build): remove background, keep transparency |
-| `--soft` / `--hard` | `soft` / `hard` | Edge style: soft = raw model alpha (default; alias `--raw-alpha`), hard = crisp flat art (alias `--alpha-levels`) |
-| `--plain` | `plain` | Keep raw edge colour, no halo cleanup (alias `--no-de-fringe`) |
-| `--nocut` | `nocut` | Resize only, even when the exe name or a flag asks for a cut |
-| `--tile` | `tile` | Tiled inference for very large frames (off by default) |
-| `--norefine` | `norefine` | Skip the edge refine: global mask only — nets, webbing, thin strands (alias `--no-refine`) |
-| `--epauto` / `--epcpu` / `--epdml` | `epauto` / `epcpu` / `epdml` | Cut only. Select auto (default), CPU or DirectML. Omit this option in Light and with `--nocut`. |
-| `--threads4` | `threads4` | Use four CPU threads for Cut. The default `--threads 0` selects the thread count automatically. |
-| `--bgwhite` / `--bgnone` / `--bg#rrggbb` | same tokens | Backdrop: needed for jpeg/pdf, mattes any format once set; `bgnone` keeps alpha |
-| `--exif` | `exif` | Keep EXIF metadata (cleared by default; alias `--keep-exif`) |
-| `--merge` | `merge` | One PDF per folder, mirroring the tree (Path Compression; implies `--format pdf`) |
-| `--name` | `name` | Keep the original file names — no `_cut`/`_w800`/`_q85` suffix (a clash gets `_1`) |
-| `--output <FILE\|DIR>` | — | File, numbered frame name for one clip, or directory. An existing directory or trailing slash selects folder mode. For a batch with `--merge`, supply a directory. A new path ending in `.pdf` is rejected unless you add a trailing slash. |
-| `--preview <DIR>` | — | Also write a print preview per frame into `DIR` (matted, max 2000 px, no upscale) |
-| `--nopause` | `nopause` | Do not wait for Enter on exit (alias `--no-pause`) |
-| `--shanty` | `shanty` | Sea shanties while working |
-| `--lang <CODE>` | `_en`, `_ru`, `_uk`, `_de`, `_es`, `_fr`, `_el`, `_fil` | Interface language (default English) |
-| `-h`, `--help` | — | Print CLI usage and options |
-| `-V`, `--version` | — | Print program version |
-| `--profile` | `profile` *(hidden)* | Print per-stage timings — see [Diagnostics](#diagnostics) |
-
-Format names are case-insensitive. For a photo, choose the format explicitly
-when changing the extension, e.g. `photo.jpg --format WebP --output pic.webp`.
-For a clip, `clip.gif --output pic.webp` exports numbered WebP frames.
-Add `--animate` for one animated WebP.
-
-Spaced and one-word forms (`--bg white`, `--ep cpu`, `--threads 4`, `--max17mb`, `--trim 20px`, `--trim=20px`) all work.
-
-Usage:
-
-```text
-SeaMaestro [OPTIONS] <FILES...>
-```
-
-### Photographing documents
-
-```text
-SeaMaestro.exe page.jpg --crop --format png
-SeaMaestro.exe scans\ --crop --scan --merge --max 3MB
+```powershell
+.\SeaMaestro.exe page.jpg --crop --format png
+.\SeaMaestro.exe scans\ --crop --scan --merge --max 3MB
 ```
 
 `--crop` looks for the paper boundary using colour, brightness, printed detail
@@ -684,6 +802,8 @@ Leave a little background visible around all four corners when possible.
 Clipped edges, low contrast, shadows and overlapping sheets can still lead to
 extra background, a missed crop or a clipped margin. Check important documents
 before sharing. To keep the entire photo, omit `--crop`.
+
+<a id="max"></a>
 
 ## Size limit (`--max`)
 
@@ -737,6 +857,8 @@ reads the file again.
   In `SeaMaestroCut.exe` (where `cut` is enabled by the file name), simply add
   `--nocut` — or put `nocut` (or remove `cut`) in the exe name — to use `--max`.
 
+<a id="trim"></a>
+
 ## Trim transparent margins (`--trim`)
 
 Auto-crops empty transparent borders around a subject using exact row-wise
@@ -781,34 +903,65 @@ the BEN2 mask are also suppressed at physical frame edges before upscaling.
 
 ## Examples
 
+### In the open window
+
+Select the appropriate group, then type the code at the action prompt.
+
+| Code | Result |
+|---|---|
+| `800 webp q85` | In Light, convert photos to WebP with an 800 px long edge. |
+| `nocut crop scan merge` | In SeaMaestroCut, straighten and clean up pages and make one PDF per folder. |
+| `gif delay500 loop0` | In the photo menu, make a looping GIF at half a second per photo. |
+| `frames jpg` | In existing animations, export numbered JPEG frames. |
+| `720 fps15 speed2x` | In video, make one GIF per recording at 720 px on the long edge, 15 fps and double speed. |
+
+### In PowerShell
+
+Run these from the folder containing the portable EXEs. Substitute your own paths.
+
 ```powershell
-SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg
-SeaMaestro.exe --size 1024x768 --format jpeg --baseline photo.jpg
-SeaMaestro.exe --size 50pct --format avif photo.heic
-SeaMaestro.exe --max 17MB photos\
-SeaMaestro.exe --merge --max 17MB --scan scans\
-SeaMaestro.exe --trim 1cm --size w200mm --dpi 300 --format png logo.png
-SeaMaestroCut.exe --trim 5% --size 800 portrait.jpg
-SeaMaestro.exe poster.jpg --size w20cm --dpi 150
-SeaMaestro.exe scan.jpg --size w210mm_h297mm --dpi 300 --format pdf
-SeaMaestro.exe --size 300 --format png --bw --output result.png photo.jpg
-SeaMaestro.exe --format pdf photo.jpg
-SeaMaestro.exe --merge vacation_folder
-cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
-SeaMaestro.exe --format pdf logo.svg
+.\SeaMaestro.exe --size 800 --format webp --quality 80 photo.jpg
+.\SeaMaestro.exe --size 1024x768 --format jpeg --baseline photo.jpg
+.\SeaMaestro.exe --size 50pct --format avif photo.heic
+.\SeaMaestro.exe --max 17MB photos\
+.\SeaMaestro.exe --merge --max 17MB --scan scans\
+.\SeaMaestro.exe --trim 1cm --size w200mm --dpi 300 --format png logo.png
+.\SeaMaestroCut.exe --trim 5% --size 800 portrait.jpg
+.\SeaMaestro.exe poster.jpg --size w20cm --dpi 150
+.\SeaMaestro.exe scan.jpg --size w210mm_h297mm --dpi 300 --format pdf
+.\SeaMaestro.exe --size 300 --format png --bw --output result.png photo.jpg
+.\SeaMaestro.exe --format pdf photo.jpg
+.\SeaMaestro.exe --merge vacation_folder
+.\SeaMaestro.exe --format pdf logo.svg
+.\SeaMaestro.exe photos\ --format gif --delay 500
+.\SeaMaestro.exe clip.gif --animate --format webp
+.\SeaMaestro.exe clip.gif --frames --format jpeg
+.\SeaMaestro.exe --video demo.mp4 --start 10 --duration 6 --format webp
 ```
+
+### With redirected input and output
+
+Use the Windows command processor for binary redirection. Choose a new
+output path. The shell can overwrite an existing file before SeaMaestro runs.
+
+```powershell
+cmd.exe /d /c "SeaMaestro.exe --format webp < photo.jpg > out.webp"
+```
+
+<a id="pdf-naming"></a>
 
 ## PDF & merge
 
 ```text
 SeaMaestro.exe --format pdf photo.jpg             → photo_q85.pdf
 SeaMaestro.exe --format pdf --lossless photo.jpg  → photo.pdf (FlateDecode)
-SeaMaestro.exe --merge vacation_folder             → vacation_folder_Merged\ (one PDF per folder)
-SeaMaestro.exe --merge --lossless --bw folder      → folder_Merged\ (FlateDecode, grayscale)
+SeaMaestro.exe --merge scans                      → SeaMaestroMerged\scans_Merged_q85.pdf
+SeaMaestro.exe --merge --lossless --bw scans      → SeaMaestroMerged\scans_Merged_bw.pdf
 ```
 
-`--merge` builds one document per folder; a folder that contains a single image
-simply produces a one-page PDF (it does not need the merge path).
+The Merge examples use a folder of images with no subfolders and a free
+destination. Each command starts with an empty output location. `--merge`
+builds one document per folder. One image gives a one-page PDF.
 
 If a missing or unreadable page can be traced to a folder, Merge marks any
 partial PDF with the page count, for example `Trip_INCOMPLETE_2-of-3.pdf`.
@@ -824,11 +977,13 @@ Single PDF keeps the normal output name, e.g. `photo_q85.pdf`.
 `--merge` rebuilds the folder tree next to the source: each folder becomes one
 PDF. **Path Compression** drops the shared prefix, keeps branches with several
 children as real subfolders, and folds single-child paths into the PDF name
-(`Trip`/`Day1` → `Trip_Day1_q85.pdf`). Over-long names are capped to ~120
+(`Trip/Day1` can become `Trip_Day1_Merged_q85.pdf`). Over-long names are capped to ~120
 characters (`first_..._last_<hash>`), and paths beyond 260 characters are handled
 via the `\\?\` prefix. Pages are sorted, generated chunked and in parallel, and
 written to a temp file first, so an interrupted run leaves no half-written PDF
 behind.
+
+<a id="svg-export"></a>
 
 ## SVG & PDF
 
@@ -978,7 +1133,7 @@ also show whether antivirus blocked a library during extraction.
   with less. Large images and other running apps can increase memory needs.
 - Allow about 290 MiB for Cut and another 40 MiB in
   `%LOCALAPPDATA%\SeaMaestro\ort\` for the runtime on first use. Light takes
-  about 37 MiB and does not unpack the inference runtime.
+  about 38 MiB and does not unpack the inference runtime.
 - **Cut runtime.** Cut uses the system's Microsoft Visual C++ x64 libraries
   when they work with the bundled engine. If they are missing or incompatible,
   Cut unpacks a private copy (about 0.9 MiB) into its cache and reuses it.
@@ -993,7 +1148,8 @@ also show whether antivirus blocked a library during extraction.
   failure. Performance varies with the GPU, driver and image.
 - **Cut progress.** The console shows elapsed time, the current photo and the
   active device. During edge refinement it also shows the current region.
-  The first file can take longer while the model loads.
+  On some GPUs, preparing DirectML can take about a minute or longer.
+  Later starts are usually faster.
 - AVIF encoding needs a CPU with AVX2. On older CPUs the
   tool says so instead of failing with a codec error.
 - JPEG encoding uses Jpegli with runtime SIMD selection, including SSE2 on x64.
@@ -1005,11 +1161,10 @@ also show whether antivirus blocked a library during extraction.
   allocations, but the CPU can still need several GiB of system RAM.
   On machines with frequent GPU failures, use `--epcpu` or put
   `epcpu` in the executable name.
-- **AVIF alpha in viewers.** Some system viewers on Windows (including some
-  versions of *Photos* and Explorer thumbnails) draw AVIF on a white or black
-  background and do not show the transparency, while the file itself carries a
-  correct alpha channel — check it in Chrome, Edge or Firefox, which render AVIF
-  transparency correctly. PNG and WebP are always shown as expected.
+- **Video.** Decoding uses Windows Media Foundation and installed codecs.
+  Windows N may need the Media Feature Pack. [Video compatibility](#video)
+- **AVIF transparency.** A viewer or Explorer thumbnail can show a white or
+  black background. Check the file in another viewer before converting again.
 
 ## Benchmark
 
@@ -1108,6 +1263,13 @@ To repeat the same offline checks that run on both built EXEs before publication
 python -I .github/scripts/smoke_release.py dist/SeaMaestro.exe dist/SeaMaestroCut.exe
 ```
 
+For local development, `cargo test --locked --all-targets` runs the Light
+tests. With a prepared model, `.\test_cut.bat --all-targets` sets the paths
+for Cut tests and `.\clippy_cut.bat` does the same for Clippy. Keep the
+small [test files](tests/fixtures/) in the checkout. The [regression guide](bench/GATES.md)
+covers the console, video, memory and release checks, including which ones
+need a private reference set.
+
 Local build commands with a prepared model
 
 ```bat
@@ -1130,9 +1292,10 @@ Both executables carry the same version, but their file metadata differs:
 `SeaMaestroCut.exe` reports *SeaMaestro Multiformat Image Resizer + Background
 Cut*, so the two builds can be told apart in Explorer.
 
-GitHub Actions builds both: run the `CI` workflow manually to get the two
-binaries with their SHA-256 in the job summary and as artifacts; pushing a `v*`
-tag creates a release with both files and `checksums.txt`.
+On a branch push, [CI](.github/workflows/ci.yml) builds and tests Light.
+A push to `main` or a manual CI run also builds and checks the pair. The
+[release workflow](.github/workflows/release.yml) runs on `v*` tags and checks
+both executables before publishing them with checksums and license notices.
 
 ## License
 
@@ -1169,7 +1332,5 @@ The full list of third-party licenses is in
 ## Author
 
 Captain Volodymyr Gumanyuk — seamaestro@proton.me
-
-</details>
 
 [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md) · [Captain Volodymyr Gumanyuk](https://github.com/SeaMaestro)

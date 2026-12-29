@@ -1,6 +1,6 @@
 # Privacy Policy for SeaMaestro (Light) and SeaMaestroCut
 
-Last updated December 25, 2026
+Last updated December 29, 2026
 
 This policy covers SeaMaestro (SeaMaestro Light) and SeaMaestroCut,
 the two Windows apps in the SeaMaestroResize project.
@@ -22,6 +22,11 @@ In video mode, Windows Media Foundation decodes the selected local video.
 The GIF, WebP or animated PNG contains the displayed images and playback timing. Audio is excluded.
 A screen recording can show private messages, names or notifications.
 
+In version 2.6.0, importing from Explorer at the source prompt (option `3`)
+reads the list of copied files and folders from the clipboard. A paste
+shortcut sent directly to the app can request the same import. Entering a
+path alone does not ask the app to read the clipboard.
+
 The apps can read camera settings and orientation to process photos.
 By default, they do not copy the original EXIF data to the output. If you
 enable `--exif`, supported outputs may retain personal information such as
@@ -34,6 +39,11 @@ You control which files to process and where to save the results. You can
 inspect or delete saved files in Windows. The apps use temporary files
 during processing. Interrupted operations may leave temporary files behind.
 SeaMaestroCut also keeps reusable runtime libraries in your local app data folder.
+
+In version 2.6.0, selecting a language with `L` saves a short language code
+in the app's local data for your Windows user account. Portable copies use
+`%LOCALAPPDATA%\SeaMaestro\language.txt`. You can change the preference
+with `L`. A language specified for a single job does not change it.
 
 Access to these files depends on Windows and your folder permissions.
 For private material, use a folder only you can access. If you use a network
